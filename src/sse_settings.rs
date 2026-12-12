@@ -8,7 +8,6 @@ use crate::audit::{AuditContext, AuditEvent, write_standalone};
 use crate::runtime_config::{RuntimeConfig, load_namespace, persist_with_actor};
 
 pub(crate) const NAMESPACE: &str = "sse";
-const MAX_CONNECTIONS: u32 = 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +20,7 @@ pub struct SseLimits {
 impl Default for SseLimits {
     fn default() -> Self {
         Self {
-            per_session: 15,
+            per_session: 32,
             per_instance: 512,
         }
     }
@@ -29,12 +28,7 @@ impl Default for SseLimits {
 
 impl SseLimits {
     fn validate(&self) -> Result<(), String> {
-        if !(1..=MAX_CONNECTIONS).contains(&self.per_session)
-            || !(1..=MAX_CONNECTIONS).contains(&self.per_instance)
-        {
-            return Err("SSE 连接上限必须是 1 到 4096 之间的整数".into());
-        }
-        if self.per_session > self.per_instance {
+        if self.per_instance != 0 && self.per_session > self.per_instance {
             return Err("每会话连接上限不能超过每实例连接总上限".into());
         }
         Ok(())
@@ -81,11 +75,11 @@ pub(crate) async fn refresh(
 #[derive(Debug, Args)]
 #[group(required = true, multiple = true)]
 pub struct SseLimitsPatch {
-    /// 每个登录会话在同一服务实例中的并发 SSE 连接上限
-    #[arg(long, alias = "per-user", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CONNECTIONS)))]
+    /// 每个登录会话在同一服务实例中的并发 SSE 连接上限（0 不限）
+    #[arg(long, alias = "per-user")]
     per_session: Option<u32>,
-    /// 每个服务实例的并发 SSE 连接总上限
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CONNECTIONS)))]
+    /// 每个服务实例的并发 SSE 连接总上限（0 不限）
+    #[arg(long)]
     per_instance: Option<u32>,
 }
 
@@ -158,14 +152,17 @@ mod tests {
     #[test]
     fn validates_connection_budgets() {
         assert_eq!(
-            parse(json!({"per_session": 15, "per_instance": 512})),
+            parse(json!({"per_session": 32, "per_instance": 512})),
             Ok(SseLimits::default())
         );
         assert!(parse(json!({"per_session": 4096, "per_instance": 4096})).is_ok());
+        for (session, instance) in [(0, 512), (32, 0), (0, 0), (5000, 100000), (0, u32::MAX)] {
+            assert!(parse(json!({"per_session":session,"per_instance":instance})).is_ok());
+        }
         for document in [
-            json!({"per_session": 0, "per_instance": 512}),
+            json!({"per_session": -1, "per_instance": 512}),
             json!({"per_session": 16, "per_instance": 8}),
-            json!({"per_session": 8, "per_instance": 4097}),
+            json!({"per_session": 8, "per_instance": 4294967296_u64}),
             json!({"per_session": 8.5, "per_instance": 512}),
             json!({"per_session": 8, "per_instance": 512, "unlimited": true}),
         ] {
@@ -194,9 +191,22 @@ mod tests {
         };
         assert_eq!(patch.per_session, Some(24));
         assert_eq!(patch.per_instance, None);
+        assert!(
+            Clis::try_parse_from([
+                "networkm",
+                "sse",
+                "set",
+                "--per-session",
+                "0",
+                "--per-instance",
+                "100000"
+            ])
+            .is_ok()
+        );
         assert!(Clis::try_parse_from(["networkm", "sse", "set"]).is_err());
         assert!(
-            Clis::try_parse_from(["networkm", "sse", "set", "--per-instance", "4097"]).is_err()
+            Clis::try_parse_from(["networkm", "sse", "set", "--per-instance", "4294967296"])
+                .is_err()
         );
     }
 }

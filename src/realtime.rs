@@ -176,8 +176,16 @@ pub(crate) struct ResourceEvents {
 
 #[derive(Default)]
 struct ConnectionCounts {
-    total: u32,
-    by_session: HashMap<[u8; 32], u32>,
+    total: u64,
+    by_session: HashMap<[u8; 32], SessionStreams>,
+}
+
+type HeartbeatCheck = tokio::sync::OnceCell<Result<SessionCheck, ()>>;
+
+#[derive(Default)]
+struct SessionStreams {
+    count: u64,
+    checking: std::sync::Weak<HeartbeatCheck>,
 }
 
 impl ResourceEvents {
@@ -195,22 +203,24 @@ impl ResourceEvents {
         let session_key = openssl::sha::sha256(session.as_bytes());
         let limits = self.limits.get().await.value;
         let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if connections.total >= limits.per_instance
-            || connections
-                .by_session
-                .get(&session_key)
-                .copied()
-                .unwrap_or(0)
-                >= limits.per_session
-        {
+        if limits.per_instance != 0 && connections.total >= u64::from(limits.per_instance) {
             return None;
         }
+        let session = connections.by_session.entry(session_key).or_default();
+        if limits.per_session != 0 && session.count >= u64::from(limits.per_session) {
+            return None;
+        }
+        session.count += 1;
         connections.total += 1;
-        *connections.by_session.entry(session_key).or_default() += 1;
         Some(Lease {
             session_key,
             connections: self.connections.clone(),
         })
+    }
+
+    pub(crate) fn usage(&self) -> serde_json::Value {
+        let counts = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!({"connections":counts.total,"sessions":counts.by_session.len()})
     }
 
     fn active(&self, resource: &str) -> bool {
@@ -249,12 +259,31 @@ struct Lease {
     session_key: [u8; 32],
     connections: Arc<Mutex<ConnectionCounts>>,
 }
+impl Lease {
+    // Share only an unfinished lookup. Every stream checks its own route and scope.
+    fn heartbeat_check(&self) -> Arc<HeartbeatCheck> {
+        let mut counts = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = counts.by_session.get_mut(&self.session_key) else {
+            return Arc::default();
+        };
+        if let Some(check) = session
+            .checking
+            .upgrade()
+            .filter(|check| check.get().is_none())
+        {
+            return check;
+        }
+        let check = Arc::default();
+        session.checking = Arc::downgrade(&check);
+        check
+    }
+}
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = connections.by_session.get_mut(&self.session_key) {
-            *count -= 1;
-            if *count == 0 {
+        if let Some(session) = connections.by_session.get_mut(&self.session_key) {
+            session.count -= 1;
+            if session.count == 0 {
                 connections.by_session.remove(&self.session_key);
             }
             connections.total -= 1;
@@ -675,10 +704,14 @@ async fn observe(
                 biased;
                 _ = state.heartbeat.tick() => {
                     let login = LoginToken { pool: state.pool.get_ref().clone() };
-                    let name = match login.check_token(&state.session, true).await {
+                    let check = state._lease.heartbeat_check();
+                    let result = check.get_or_init(|| async {
+                        login.check_token(&state.session, true).await.map_err(|_| ())
+                    }).await;
+                    let name = match result {
                         Ok(SessionCheck::Valid(auth)) => {
                             let allowed = auth.access.allows_route(&Method::GET, &state.query_path);
-                            state.user = auth.user;
+                            state.user = auth.user.clone();
                             if !allowed { "forbidden" }
                             else { match state.scope.permitted(&state.pool, &state.user, None).await {
                                 Ok(true)=>"heartbeat", Ok(false)=>"forbidden", Err(())=>"unavailable",
@@ -1754,7 +1787,7 @@ mod tests {
         let initial: serde_json::Value = test::call_and_read_body_json(&management, read()).await;
         assert_eq!(
             initial["data"]["document"],
-            serde_json::json!({"per_session": 15, "per_instance": 512})
+            serde_json::json!({"per_session": 32, "per_instance": 512})
         );
         let update = |per_session, per_instance| {
             test::TestRequest::post()
@@ -1879,6 +1912,57 @@ mod tests {
             None
         );
     }
+    #[tokio::test]
+    async fn unlimited_leases_count_connections_and_only_share_in_progress_checks() {
+        let config = RuntimeConfig::new(
+            SseLimits {
+                per_session: 0,
+                per_instance: 0,
+            },
+            1,
+        );
+        let events = ResourceEvents::new(config.clone());
+        let mut leases = Vec::new();
+        for _ in 0..5000 {
+            leases.push(events.lease("same").await.unwrap());
+        }
+        let other = events.lease("other").await.unwrap();
+        assert_eq!(
+            events.usage(),
+            serde_json::json!({"connections":5001,"sessions":2})
+        );
+        let pending = leases[0].heartbeat_check();
+        assert!(Arc::ptr_eq(&pending, &leases[1].heartbeat_check()));
+        assert!(!Arc::ptr_eq(&pending, &other.heartbeat_check()));
+        assert!(pending.get_or_init(|| async { Err(()) }).await.is_err());
+        assert!(!Arc::ptr_eq(&pending, &leases[1].heartbeat_check()));
+        config
+            .replace(
+                SseLimits {
+                    per_session: 1,
+                    per_instance: 0,
+                },
+                2,
+            )
+            .await;
+        assert!(events.lease("same").await.is_none());
+        assert!(events.lease("third").await.is_some());
+        config
+            .replace(
+                SseLimits {
+                    per_session: 0,
+                    per_instance: 2,
+                },
+                3,
+            )
+            .await;
+        assert!(events.lease("third").await.is_none());
+        drop(leases);
+        assert!(events.lease("other").await.is_some());
+        drop(other);
+        assert_eq!(events.usage()["sessions"], 0);
+    }
+
     #[tokio::test]
     async fn connection_leases_follow_live_session_and_instance_limits() {
         let config = RuntimeConfig::new(
