@@ -23,7 +23,7 @@ IP、域名、ASN、国家及地区在界面中可用逗号、空白或换行分
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/api/config-groups` | 当前账号的摘要列表，支持 `kind`、`search`、`limit`、`offset` |
+| GET | `/api/config-groups` | 当前账号的摘要列表，支持 `kind`、`search`、`limit`、`offset`、`preview_limit`（默认 3，范围 1–50） |
 | POST | `/api/config-groups` | 新建组 |
 | GET | `/api/config-groups/{id}` | 完整内容、版本、指定用户当前名称及状态 |
 | PUT | `/api/config-groups/{id}` | 编辑，必须提供 `expected_revision` |
@@ -32,6 +32,8 @@ IP、域名、ASN、国家及地区在界面中可用逗号、空白或换行分
 | GET | `/api/config-groups/asn-options` | 按 ASN 号码前缀或 AS 组织名称查询；空查询返回常用推荐，支持 `search`、`limit`、`offset` |
 | GET | `/api/config-groups/{id}/users` | 管理员分页匹配自己用户组的当前成员 |
 | POST | `/api/config-groups/resolve` | 批量验证归属、类型并合并内容 |
+
+应用中的组选择器使用 `preview_limit=50`，按可用宽度省略预览，并在尾部以灰色 soft badge 显示完整 `item_count`。预览少于总条数时追加省略号；管理列表继续使用默认摘要。预览查询最多读取指定数量的数组项，不遍历整组生成列表；每页 10 个候选最多传输 500 条预览内容，真实解析与引用规则不变。
 
 创建普通组：
 

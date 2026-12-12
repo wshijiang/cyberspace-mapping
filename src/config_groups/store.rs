@@ -41,19 +41,23 @@ pub(super) async fn list(
     search: &str,
     limit: i64,
     offset: i64,
+    preview_limit: i32,
 ) -> Result<Value> {
     authorize(user, kind.unwrap_or(Kind::Ip))?;
+    if !(1..=50).contains(&preview_limit) {
+        return Err(Error::bad("分页或搜索参数超出限制"));
+    }
     let client = pool.get().await?;
     let kind = kind.map(Kind::as_str);
     let rows = client.query(
         "SELECT g.id,g.kind,g.name,g.description,g.user_mode,g.revision,g.created_at,g.updated_at, \
-         jsonb_build_array(g.entries->0,g.entries->1,g.entries->2) AS preview, \
+         COALESCE((SELECT jsonb_agg(g.entries->p.i ORDER BY p.i) FROM generate_series(0,LEAST(jsonb_array_length(g.entries),$7::INT)-1) AS p(i)), '[]'::JSONB) AS preview, \
          CASE WHEN g.kind='user' THEN (SELECT COUNT(*) FROM user_config_group_member m WHERE m.group_id=g.id) \
               ELSE jsonb_array_length(g.entries)::BIGINT END AS item_count \
          FROM user_config_group g WHERE g.owner_id=$1 AND (g.kind<>'user' OR $2=1) \
          AND ($3::TEXT IS NULL OR g.kind=$3) AND strpos(lower(g.name),lower($4))>0 \
          ORDER BY g.created_at DESC,g.id DESC LIMIT $5 OFFSET $6",
-        &[&user.id,&user.role,&kind,&search,&(limit+1),&offset],
+        &[&user.id,&user.role,&kind,&search,&(limit+1),&offset,&preview_limit],
     ).await?;
     let has_more = rows.len() > limit as usize;
     let items: Vec<_> = rows.iter().take(limit as usize).map(|row| {

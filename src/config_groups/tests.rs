@@ -296,7 +296,7 @@ async fn storage_isolation_revisions_and_all_users_match_without_membership_writ
             .is_err()
     );
     assert_eq!(
-        store::list(&pool, &normal, Some(Kind::Domain), "", 20, 0)
+        store::list(&pool, &normal, Some(Kind::Domain), "", 20, 0, 3)
             .await
             .unwrap()["items"]
             .as_array()
@@ -429,7 +429,7 @@ async fn storage_isolation_revisions_and_all_users_match_without_membership_writ
             .is_err()
     );
     assert!(
-        store::list(&pool, &user(1, 2), None, "", 100, 0)
+        store::list(&pool, &user(1, 2), None, "", 100, 0, 3)
             .await
             .unwrap()["items"]
             .as_array()
@@ -457,6 +457,43 @@ async fn storage_isolation_revisions_and_all_users_match_without_membership_writ
             .configure(super::configure),
     )
     .await;
+    let addresses: Vec<String> = (0..2000)
+        .map(|index| format!("10.0.{}.{}/32", index / 256, index % 256))
+        .collect();
+    let mut large = input(Kind::Ip, &[]);
+    large.name = "Large IP preview".into();
+    large.values = addresses.clone();
+    store::save(&pool, &normal, None, large, &context)
+        .await
+        .unwrap();
+    for (query, expected) in [("", 3), ("&preview_limit=50", 50)] {
+        let response = http_test::call_service(
+            &app,
+            http_test::TestRequest::get()
+                .uri(&format!(
+                    "/api/config-groups?kind=ip&search=Large&limit=10{query}"
+                ))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = http_test::read_body_json(response).await;
+        let group = &body["data"]["items"][0];
+        assert_eq!(group["item_count"], 2000);
+        assert_eq!(group["preview"].as_array().unwrap().len(), expected);
+        assert_eq!(group["preview"][0], addresses[0]);
+        assert!(serde_json::to_vec(&body).unwrap().len() < 4096);
+    }
+    for count in [0, 51] {
+        let response = http_test::call_service(
+            &app,
+            http_test::TestRequest::get()
+                .uri(&format!("/api/config-groups?preview_limit={count}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     let response = http_test::call_service(
         &app,
         http_test::TestRequest::post()

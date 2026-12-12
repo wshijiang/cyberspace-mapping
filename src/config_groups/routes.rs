@@ -20,6 +20,7 @@ struct Query {
     search: String,
     limit: Option<i64>,
     offset: i64,
+    preview_limit: Option<i32>,
 }
 impl Query {
     fn bounds(&self) -> Result<(i64, i64)> {
@@ -27,6 +28,7 @@ impl Query {
         if !(1..=100).contains(&limit)
             || !(0..=1000000).contains(&self.offset)
             || self.search.chars().count() > 80
+            || !(1..=50).contains(&self.preview_limit.unwrap_or(3))
         {
             return Err(super::Error::bad("分页或搜索参数超出限制"));
         }
@@ -37,7 +39,16 @@ async fn list(pool: web::Data<Pool>, user: UserBaseI, query: web::Query<Query>) 
     respond(
         async {
             let (limit, offset) = query.bounds()?;
-            store::list(&pool, &user, query.kind, query.search.trim(), limit, offset).await
+            store::list(
+                &pool,
+                &user,
+                query.kind,
+                query.search.trim(),
+                limit,
+                offset,
+                query.preview_limit.unwrap_or(3),
+            )
+            .await
         }
         .await,
     )
