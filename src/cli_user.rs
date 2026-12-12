@@ -402,17 +402,25 @@ async fn manage_allowlist(pool: &Pool, command: &AllowlistCommand) -> CliResult 
             let username = validate_username(username)?;
             let client = pool.get().await?;
             let row = client.query_opt(
-                "SELECT login_ip_allowlist FROM users WHERE username=$1 AND role IN (1,2,3,4) AND deleted_at IS NULL",
+                "SELECT login_ip_allowlist,login_ip_group_ids FROM users WHERE username=$1 AND role IN (1,2,3,4) AND deleted_at IS NULL",
                 &[&username],
             ).await?.ok_or("用户不存在或已删除")?;
             let entries: Vec<IpCidr> = row.get("login_ip_allowlist");
-            if entries.is_empty() {
+            let groups: Vec<uuid::Uuid> = row.get("login_ip_group_ids");
+            if entries.is_empty() && groups.is_empty() {
                 println!("用户 {username} 未启用登录 IP 白名单。");
             } else {
                 for entry in display_login_allowlist(&entries) {
                     println!("{entry}");
                 }
-                println!("({} entries)", entries.len());
+                for group in &groups {
+                    println!("IP group: {group}");
+                }
+                println!(
+                    "({} direct entries, {} IP groups)",
+                    entries.len(),
+                    groups.len()
+                );
             }
             Ok(())
         }
@@ -589,11 +597,12 @@ async fn show_user(pool: &Pool, username: &str, sessions: SessionSelection) -> C
     let username = validate_username(username)?;
     let client = pool.get().await?;
     let row = client.query_opt(
-        "SELECT id,username,email,role,create_time,limit_login,enable_2fa,last_login_at,last_login_ip,login_ip_allowlist,disabled_at,deleted_at FROM users WHERE username=$1 AND role IN (1,2,3,4)",
+        "SELECT id,username,email,role,create_time,limit_login,enable_2fa,last_login_at,last_login_ip,login_ip_allowlist,login_ip_group_ids,disabled_at,deleted_at FROM users WHERE username=$1 AND role IN (1,2,3,4)",
         &[&username],
     ).await?.ok_or("用户不存在")?;
     let user_id: i32 = row.get("id");
     let allowlist: Vec<IpCidr> = row.get("login_ip_allowlist");
+    let ip_groups: Vec<uuid::Uuid> = row.get("login_ip_group_ids");
     let disabled: Option<DateTime<Utc>> = row.get("disabled_at");
     let deleted: Option<DateTime<Utc>> = row.get("deleted_at");
     println!("ID              : {user_id}");
@@ -647,10 +656,14 @@ async fn show_user(pool: &Pool, username: &str, sessions: SessionSelection) -> C
     );
     println!(
         "登录白名单      : {}",
-        if allowlist.is_empty() {
+        if allowlist.is_empty() && ip_groups.is_empty() {
             "未启用".into()
         } else {
-            display_login_allowlist(&allowlist).join(", ")
+            display_login_allowlist(&allowlist)
+                .into_iter()
+                .chain(ip_groups.iter().map(|id| format!("IP group: {id}")))
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     );
     if matches!(sessions, SessionSelection::None) {

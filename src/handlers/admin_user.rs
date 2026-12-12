@@ -266,7 +266,7 @@ pub async fn list_users(
     let list_sql = format!(
         "SELECT u.id, u.username, u.email, u.role, u.enable_2fa, u.create_time, \
          u.last_login_at, u.last_login_ip, u.disabled_at, u.deleted_at, \
-         cardinality(u.login_ip_allowlist) AS login_ip_allowlist_count, \
+         (cardinality(u.login_ip_allowlist) + cardinality(u.login_ip_group_ids)) AS login_ip_allowlist_count, \
          CASE WHEN u.deleted_at IS NOT NULL THEN 'deleted' \
               WHEN u.disabled_at IS NOT NULL THEN 'disabled' \
               WHEN u.limit_login THEN 'locked' ELSE 'active' END AS status, \

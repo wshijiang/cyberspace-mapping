@@ -29,6 +29,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS update_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS login_ip_allowlist CIDR[] NOT NULL DEFAULT ARRAY[]::CIDR[];
+ALTER TABLE users ADD COLUMN IF NOT EXISTS login_ip_group_ids UUID[] NOT NULL DEFAULT ARRAY[]::UUID[];
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_attempt_window TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_attempt_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_last_step BIGINT;
@@ -39,6 +40,12 @@ BEGIN
     ) THEN
         ALTER TABLE users ADD CONSTRAINT users_login_ip_allowlist_size_check
             CHECK (cardinality(login_ip_allowlist) <= 64);
+    END IF;
+END $$;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'users'::regclass AND conname = 'users_login_ip_groups_size_check') THEN
+        ALTER TABLE users ADD CONSTRAINT users_login_ip_groups_size_check CHECK (cardinality(login_ip_group_ids) <= 50 AND array_position(login_ip_group_ids, NULL) IS NULL);
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS idx_users_management_status

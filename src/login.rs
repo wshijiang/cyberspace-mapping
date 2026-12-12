@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::admin::{UserBaseI, get_session_ttl_seconds_from_database};
 use crate::identity::UserLoginInfo;
-use crate::login_allowlist::login_ip_is_allowed;
+use crate::login_allowlist::{load_login_allowlist, login_ip_is_allowed};
 use crate::logs::write::error_diagnostics;
 use crate::{
     clock::get_unix_epoch_ms, identity::get_password_and_id_from_database,
@@ -387,7 +387,8 @@ pub async fn user_login(
 
     // 当用户不存在或者是查找用户错误时使用提供的默认密文校验密码
     if verify_password(password, &pwd_hash) && identity_found {
-        if !login_ip_is_allowed(&user_login_info.login_ip_allowlist, source_ip) {
+        let allowlist = load_login_allowlist(pool, user_id).await?;
+        if !login_ip_is_allowed(&allowlist, source_ip) {
             return Err(Box::new(LoginIpNotAllowlisted { user_id }));
         }
         let start = Instant::now();

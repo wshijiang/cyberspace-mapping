@@ -4,8 +4,10 @@ use std::fmt;
 use std::net::IpAddr;
 
 use cidr::IpCidr;
-use deadpool_postgres::Pool;
+use deadpool_postgres::{GenericClient, Pool};
 use ipnet::{IpNet, Ipv4Net};
+use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::client_ip::normalize_ip;
 
@@ -29,14 +31,21 @@ impl Error for LoginAllowlistValidationError {}
 pub fn normalize_login_allowlist(
     entries: &[String],
 ) -> Result<Vec<IpCidr>, LoginAllowlistValidationError> {
+    normalize_entries(entries, MAX_LOGIN_ALLOWLIST_ENTRIES)
+}
+
+fn normalize_entries(
+    entries: &[String],
+    limit: usize,
+) -> Result<Vec<IpCidr>, LoginAllowlistValidationError> {
     let entries = entries
         .iter()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>();
-    if entries.len() > MAX_LOGIN_ALLOWLIST_ENTRIES {
+    if entries.len() > limit {
         return Err(LoginAllowlistValidationError(format!(
-            "登录白名单最多允许 {MAX_LOGIN_ALLOWLIST_ENTRIES} 条地址"
+            "登录白名单最多允许 {limit} 条地址"
         )));
     }
 
@@ -84,19 +93,108 @@ pub fn display_login_allowlist(allowlist: &[IpCidr]) -> Vec<String> {
     allowlist.iter().map(canonical_cidr).collect()
 }
 
+pub const MAX_LOGIN_IP_GROUPS: usize = 50;
+pub const MAX_EFFECTIVE_ENTRIES: usize = 10000;
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct IpGroup {
+    pub id: Uuid,
+    pub name: String,
+    pub values: Vec<String>,
+}
+pub(crate) struct LoginIpPolicy {
+    pub entries: Vec<IpCidr>,
+    pub group_ids: Vec<Uuid>,
+    pub groups: Vec<IpGroup>,
+}
+impl LoginIpPolicy {
+    pub fn effective(&self) -> Result<Vec<IpCidr>, LoginAllowlistValidationError> {
+        if self.group_ids.len() > MAX_LOGIN_IP_GROUPS {
+            return Err(LoginAllowlistValidationError(
+                "登录白名单最多允许 50 个 IP 组".into(),
+            ));
+        }
+        let ids: std::collections::BTreeSet<_> = self.group_ids.iter().collect();
+        let found: std::collections::BTreeSet<_> =
+            self.groups.iter().map(|group| &group.id).collect();
+        if ids != found || self.groups.iter().any(|group| group.values.is_empty()) {
+            return Err(LoginAllowlistValidationError(
+                "登录白名单 IP 组不存在、不可访问或为空，请移除失效引用".into(),
+            ));
+        }
+        let mut values = display_login_allowlist(&self.entries);
+        for group in &self.groups {
+            if values.len().saturating_add(group.values.len()) > MAX_EFFECTIVE_ENTRIES {
+                return Err(LoginAllowlistValidationError(
+                    "登录白名单合并前最多允许 10000 条地址".into(),
+                ));
+            }
+            values.extend(group.values.iter().cloned());
+        }
+        normalize_entries(&values, MAX_EFFECTIVE_ENTRIES)
+    }
+    pub fn response(&self, source_ip: Option<IpAddr>) -> serde_json::Value {
+        serde_json::json!({"success":true,"data":{
+            "enabled": !self.entries.is_empty() || !self.group_ids.is_empty(),
+            "entries":display_login_allowlist(&self.entries),"groupIds":self.group_ids,
+            "groups":self.group_ids.iter().map(|id| {
+                let group=self.groups.iter().find(|group| group.id==*id);
+                serde_json::json!({"id":id,"name":group.map(|group|group.name.as_str()).unwrap_or(""),"available":group.is_some_and(|group|!group.values.is_empty()),"item_count":group.map(|group|group.values.len()).unwrap_or(0)})
+            }).collect::<Vec<_>>(),
+            "valid":self.effective().is_ok(),"currentIp":crate::client_ip::display_ip(source_ip)
+        },"limits":{"maximumEntries":MAX_LOGIN_ALLOWLIST_ENTRIES,"maximumGroups":MAX_LOGIN_IP_GROUPS,"maximumEffectiveEntries":MAX_EFFECTIVE_ENTRIES}})
+    }
+}
+
+// One statement gives login and TOTP a consistent snapshot of direct entries,
+// references and group contents. Invalid/missing references never mean unrestricted.
+pub(crate) async fn read_policy<C: GenericClient + Sync>(
+    client: &C,
+    user_id: i32,
+    include_disabled: bool,
+) -> Result<Option<LoginIpPolicy>, Box<dyn Error>> {
+    let row = client.query_opt(
+        "SELECT u.login_ip_allowlist,u.login_ip_group_ids, \
+         (SELECT COALESCE(jsonb_agg(jsonb_build_object('id',g.id,'name',g.name,'values',g.entries)), '[]'::jsonb) \
+          FROM user_config_group g WHERE g.id=ANY(u.login_ip_group_ids) AND g.owner_id=u.id AND g.kind='ip') AS groups \
+         FROM users u WHERE u.id=$1 AND u.deleted_at IS NULL AND ($2 OR u.disabled_at IS NULL)",
+        &[&user_id,&include_disabled]).await?;
+    row.map(|row| {
+        Ok(LoginIpPolicy {
+            entries: row.get("login_ip_allowlist"),
+            group_ids: row.get("login_ip_group_ids"),
+            groups: serde_json::from_value(row.get("groups"))?,
+        })
+    })
+    .transpose()
+}
+
+pub(crate) async fn groups_for_save<C: GenericClient + Sync>(
+    client: &C,
+    user_id: i32,
+    ids: &[Uuid],
+) -> Result<Vec<IpGroup>, Box<dyn Error>> {
+    let rows=client.query("SELECT id,name,entries FROM user_config_group WHERE id=ANY($1) AND owner_id=$2 AND kind='ip' ORDER BY id FOR SHARE", &[&ids,&user_id]).await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(IpGroup {
+                id: row.get("id"),
+                name: row.get("name"),
+                values: serde_json::from_value(row.get("entries"))?,
+            })
+        })
+        .collect()
+}
+
 pub async fn load_login_allowlist(
     pool: &Pool,
     user_id: i32,
 ) -> Result<Vec<IpCidr>, Box<dyn Error>> {
-    let connection = pool.get().await?;
-    let row = connection
-        .query_opt(
-            "SELECT login_ip_allowlist FROM users WHERE id = $1 AND disabled_at IS NULL AND deleted_at IS NULL LIMIT 1;",
-            &[&user_id],
-        )
+    let client = pool.get().await?;
+    let policy = read_policy(&client, user_id, false)
         .await?
         .ok_or("用户不存在、已禁用或已删除")?;
-    Ok(row.get("login_ip_allowlist"))
+    Ok(policy.effective()?)
 }
 
 #[cfg(test)]
@@ -178,3 +276,6 @@ mod tests {
         assert!(schema.contains("cardinality(login_ip_allowlist) <= 64"));
     }
 }
+
+#[cfg(test)]
+mod groups_tests;

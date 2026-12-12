@@ -44,6 +44,8 @@ network_mapping_server user 2fa clear alice --yes       # 非交互环境
 
 登录白名单支持 IPv4、IPv6 和 CIDR：
 
+用户安全页还可引用账号自己的 IP 组，组变更影响后续登录。`allowlist list` 和用户详情会显示组 UUID，下面的 `add/remove` 仅增删直接地址，保留组引用；如需恢复失效组造成的限制，可由管理员在用户管理白名单入口移除引用。[组引用规则](CONFIG_GROUPS.md#登录-ip-白名单引用)
+
 ```sh
 network_mapping_server user allowlist list alice
 network_mapping_server user allowlist add alice 192.0.2.10 10.0.0.0/8 2001:db8::/32
