@@ -26,6 +26,8 @@ pub struct AuditQuery {
     end: Option<DateTime<Utc>>,
     page: Option<i64>,
     page_size: Option<i64>,
+    before_at: Option<DateTime<Utc>>,
+    before_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -292,6 +294,27 @@ fn csv_cell(value: &str) -> String {
 
 const AUDIT_EXPORT_HEADER: &str = "event_id,occurred_at,category,action,outcome,severity,actor_type,actor_id,actor_name,resource_type,resource_id,request_id,source_ip,user_agent,http_method,request_path,response_status,reason_code,changes,metadata\n";
 
+const EXPORT_BATCH: usize = 10_000;
+
+fn export_filter<'a>(
+    query: &'a AuditQuery,
+    categories: &'a Option<Vec<String>>,
+) -> Option<(String, Vec<&'a (dyn ToSql + Sync)>)> {
+    let (mut sql, mut params) = audit_filter(query, categories);
+    match (&query.before_at, &query.before_id) {
+        (None, None) => {}
+        (Some(at), Some(id)) => {
+            let n = params.len();
+            sql.push_str(if sql.is_empty() { " WHERE " } else { " AND " });
+            sql.push_str(&format!("(occurred_at, id) < (${}, ${})", n + 1, n + 2));
+            params.push(at);
+            params.push(id);
+        }
+        _ => return None,
+    }
+    Some((sql, params))
+}
+
 #[actix_web::route("/api/audit/export", method = "GET", method = "POST")]
 pub(crate) async fn export_audit_events(
     req: HttpRequest,
@@ -317,20 +340,34 @@ pub(crate) async fn export_audit_events(
             return HttpResponse::InternalServerError().finish();
         }
     };
-    let (filter_sql, params) = audit_filter(&query, &categories);
+    let Some((filter_sql, params)) = export_filter(&query, &categories) else {
+        return HttpResponse::BadRequest().finish();
+    };
     let sql = format!(
-        "SELECT event_id, occurred_at, category, action, outcome, severity, actor_type, actor_id, \
+        "SELECT id, event_id, occurred_at, category, action, outcome, severity, actor_type, actor_id, \
          actor_name, resource_type, resource_id, request_id, source_ip, \
          user_agent, http_method, request_path, response_status, reason_code, changes, metadata \
-         FROM audit_event{filter_sql} ORDER BY occurred_at DESC, id DESC LIMIT 10000"
+         FROM audit_event{filter_sql} ORDER BY occurred_at DESC, id DESC LIMIT {}",
+        EXPORT_BATCH + 1
     );
-    let rows = match client.query(&sql, &params).await {
+    let mut rows = match client.query(&sql, &params).await {
         Ok(rows) => rows,
         Err(error_value) => {
             error_logs_error(&req, "AuditExportError", "database_operation", &error_value);
             return HttpResponse::InternalServerError().finish();
         }
     };
+    let next = rows
+        .get(EXPORT_BATCH - 1)
+        .filter(|_| rows.len() > EXPORT_BATCH)
+        .map(|row| {
+            format!(
+                "{}|{}",
+                row.get::<_, DateTime<Utc>>("occurred_at").to_rfc3339(),
+                row.get::<_, i64>("id")
+            )
+        });
+    rows.truncate(EXPORT_BATCH);
     let count = rows.len();
     let mut csv = String::from(AUDIT_EXPORT_HEADER);
     for row in rows {
@@ -371,7 +408,8 @@ pub(crate) async fn export_audit_events(
     }
     let mut event = AuditEvent::user("audit", "audit.export", "success", &user);
     event.response_status = Some(200);
-    event.metadata = json!({"exported_count": count, "limit": 10000});
+    event.metadata =
+        json!({"exported_count": count, "limit": EXPORT_BATCH, "has_more": next.is_some()});
     if let Err(error_value) =
         crate::audit::write(&client, &AuditContext::from_request(&req), &event).await
     {
@@ -383,7 +421,11 @@ pub(crate) async fn export_audit_events(
         );
         return HttpResponse::InternalServerError().finish();
     }
-    HttpResponse::Ok()
+    let mut response = HttpResponse::Ok();
+    if let Some(cursor) = next {
+        response.insert_header(("X-Audit-Next", cursor));
+    }
+    response
         .insert_header(("Content-Type", "text/csv; charset=utf-8"))
         .insert_header((
             "Content-Disposition",
@@ -411,7 +453,30 @@ mod tests {
             end: None,
             page: None,
             page_size: None,
+            before_at: None,
+            before_id: None,
         }
+    }
+
+    #[test]
+    fn export_cursor_preserves_scope_and_requires_both_keys() {
+        let mut q = query();
+        q.before_id = Some(i64::MAX);
+        assert!(super::export_filter(&q, &None).is_none());
+        q.before_at = Some(chrono::Utc::now());
+        let scope = Some(vec!["audit".to_owned()]);
+        let (sql, params) = super::export_filter(&q, &scope).unwrap();
+        assert_eq!(
+            sql,
+            " WHERE category = ANY($1) AND (occurred_at, id) < ($2, $3)"
+        );
+        assert_eq!(params.len(), 3);
+        assert_eq!(
+            super::export_filter(&q, &None).unwrap().0,
+            " WHERE (occurred_at, id) < ($1, $2)"
+        );
+        q.before_id = None;
+        assert!(super::export_filter(&q, &None).is_none());
     }
 
     #[test]

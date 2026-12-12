@@ -602,7 +602,9 @@ fn cors_headers(headers: &mut header::HeaderMap, origin: header::HeaderValue) {
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        header::HeaderValue::from_static("X-CSRF-Token, Content-Disposition, X-Request-ID"),
+        header::HeaderValue::from_static(
+            "X-CSRF-Token, Content-Disposition, X-Request-ID, X-Audit-Next",
+        ),
     );
 }
 
