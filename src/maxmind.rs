@@ -9,6 +9,9 @@ use tracing::warn;
 
 use crate::cli_progress::{NoopProgressReporter, ProgressReporter, ProgressUpdate};
 
+mod asn_catalogue;
+pub(crate) use asn_catalogue::{AsnCatalogue, AsnPage};
+
 const CITY_DB: &str = "GeoLite2-City.mmdb";
 const COUNTRY_DB: &str = "GeoLite2-Country.mmdb";
 const ASN_DB: &str = "GeoLite2-ASN.mmdb";
@@ -46,6 +49,8 @@ pub struct MaxMindState {
         std::sync::Mutex<crate::task_generation::resources::CatalogueCache>,
     pub(crate) generation_catalogue_ready: tokio::sync::Notify,
     generation_asns: OnceLock<Result<HashMap<u32, Vec<ipnet::IpNet>>, String>>,
+    // Owned by this immutable MMDB snapshot; replaced with the snapshot on refresh.
+    asn_catalogue: OnceLock<Result<AsnCatalogue, String>>,
 }
 
 /// Exact database-record boundaries used by generation, unlike display enrichment.
@@ -241,6 +246,7 @@ impl MaxMindState {
             asn: open_database(directory.join(ASN_DB)),
             generation_catalogues: std::sync::Mutex::new(Default::default()),
             generation_asns: OnceLock::new(),
+            asn_catalogue: OnceLock::new(),
             generation_catalogue_ready: tokio::sync::Notify::new(),
         }
     }

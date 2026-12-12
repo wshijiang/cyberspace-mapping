@@ -112,6 +112,28 @@ async fn users(pool: web::Data<Pool>, user: UserBaseI, query: web::Query<Query>)
         .await,
     )
 }
+async fn asns(
+    req: HttpRequest,
+    data: web::Data<crate::task_generation::GenerationData>,
+    user: UserBaseI,
+    query: web::Query<Query>,
+) -> HttpResponse {
+    respond(
+        async {
+            let (limit, offset) = query.bounds()?;
+            super::asn::search(
+                &req,
+                data,
+                &user,
+                query.search.trim(),
+                limit as usize,
+                offset as usize,
+            )
+            .await
+        }
+        .await,
+    )
+}
 async fn members(
     pool: web::Data<Pool>,
     user: UserBaseI,
@@ -146,7 +168,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             actix_web::error::InternalError::from_response("invalid_group_payload",HttpResponse::BadRequest().json(json!({"success":false,"code":"invalid_group_payload","message":"组请求格式无效或超过 128 KiB"}))).into()
         }))
         .route("",web::get().to(list)).route("",web::post().to(create))
-        .route("/user-options",web::get().to(users)).route("/resolve",web::post().to(resolve))
+        .route("/user-options",web::get().to(users)).route("/asn-options",web::get().to(asns)).route("/resolve",web::post().to(resolve))
         .route("/{id}",web::get().to(detail)).route("/{id}",web::put().to(update)).route("/{id}",web::delete().to(delete))
         .route("/{id}/users",web::get().to(members)));
 }

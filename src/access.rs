@@ -358,6 +358,8 @@ impl Access {
         if matches!(self.role, USER | READ_ONLY | AUDITOR)
             && ((path == "/api/config-groups"
                 && matches!(*method, Method::GET | Method::HEAD | Method::POST))
+                || (path == "/api/config-groups/asn-options"
+                    && matches!(*method, Method::GET | Method::HEAD))
                 || (path == "/api/config-groups/resolve" && *method == Method::POST)
                 || (resource_route(path, "/api/config-groups/", "")
                     && matches!(
@@ -855,6 +857,7 @@ mod tests {
                     policy,
                 };
                 assert!(access.allows_route(&Method::GET, "/api/config-groups"));
+                assert!(access.allows_route(&Method::GET, "/api/config-groups/asn-options"));
                 assert!(access.allows_route(&Method::POST, "/api/config-groups"));
                 assert!(access.allows_route(&Method::POST, "/api/config-groups/resolve"));
                 assert!(access.allows_route(&Method::PUT, &format!("/api/config-groups/{id}")));
