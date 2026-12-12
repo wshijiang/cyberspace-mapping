@@ -159,7 +159,7 @@ pub(crate) async fn cleanup(pool: &Pool) -> Result<()> {
         .await?
         .map(|row| row.get::<_, i32>(0))
         .unwrap_or(90)
-        .clamp(7, 365);
+        .clamp(7, 3650);
     let cap: i32 = conn
         .query_opt(
             "SELECT value::INT FROM setting WHERE item_type='notification' AND key='inbox_max_per_user'",
@@ -168,7 +168,7 @@ pub(crate) async fn cleanup(pool: &Pool) -> Result<()> {
         .await?
         .map(|row| row.get::<_, i32>(0))
         .unwrap_or(2000)
-        .clamp(100, 10_000);
+        .clamp(100, 1_000_000);
     conn.execute(
         "DELETE FROM notification_inbox WHERE created_at < NOW() - make_interval(days => $1)",
         &[&retention],

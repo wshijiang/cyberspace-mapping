@@ -18,7 +18,7 @@ pub(super) fn normalize(input: &Input) -> Result<Validated> {
     if description.chars().count() > 500 {
         return Err(Error::bad("组说明不能超过 500 个字符"));
     }
-    if input.values.len() > MAX_ENTRIES || input.user_ids.len() > MAX_ENTRIES {
+    if input.values.len() > MAX_ENTRIES {
         return Err(Error::bad("每组最多 2000 条内容"));
     }
     if input.kind == Kind::User {

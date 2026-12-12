@@ -568,6 +568,37 @@ async fn storage_isolation_revisions_and_all_users_match_without_membership_writ
     )
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    let large_group = || {
+        let mut group = input(Kind::User, &[]);
+        group.name = "Large membership".into();
+        group.user_mode = Some(UserMode::Selected);
+        group.user_ids = (100..=10100).collect();
+        group
+    };
+    assert!(
+        store::save(&pool, &admin, None, large_group(), &context)
+            .await
+            .is_err()
+    );
+    c.batch_execute("INSERT INTO users(id,username,password,role) SELECT i,'member'||i,'test',2 FROM generate_series(100,10100) AS i;
+        INSERT INTO runtime_configuration(namespace,document) VALUES ('platform_capacity',jsonb_build_object('groups_per_account',1,'members_per_group',0,'notification_channels',0))").await.unwrap();
+    assert!(
+        store::save(&pool, &admin, None, large_group(), &context)
+            .await
+            .is_err()
+    );
+    c.batch_execute("UPDATE runtime_configuration SET document=jsonb_set(document,'{groups_per_account}','0') WHERE namespace='platform_capacity'").await.unwrap();
+    let group = store::save(&pool, &admin, None, large_group(), &context)
+        .await
+        .unwrap();
+    let group_id = serde_json::from_value(group["id"].clone()).unwrap();
+    assert_eq!(
+        resolve(&pool, &admin, Kind::User, &[group_id])
+            .await
+            .unwrap()
+            .user_ids,
+        large_group().user_ids
+    );
     c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();

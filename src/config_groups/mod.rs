@@ -13,7 +13,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub const MAX_ENTRIES: usize = 2000;
-pub const MAX_GROUPS: i64 = 500;
 pub const MAX_SELECTION: usize = 50;
 pub const MAX_RESOLVED_ENTRIES: usize = 10000;
 

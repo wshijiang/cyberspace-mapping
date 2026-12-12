@@ -1594,10 +1594,10 @@ pub struct NotificationPreferences {
     /// 是否允许普通用户自助创建监控规则。
     #[serde(default)]
     pub monitor_user_enabled: bool,
-    /// 站内通知保留天数（7–365）。
+    /// 站内通知保留天数（7–3650）。
     #[serde(default = "default_inbox_retention_days")]
     pub inbox_retention_days: i32,
-    /// 每用户站内通知上限（100–10000），超限先清理最旧已读。
+    /// 每用户站内通知上限（100–1000000），超限先清理最旧已读。
     #[serde(default = "default_inbox_max_per_user")]
     pub inbox_max_per_user: i32,
 }

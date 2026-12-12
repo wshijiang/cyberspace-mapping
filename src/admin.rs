@@ -1607,11 +1607,11 @@ fn notification_setting_values(prefs: &NotificationPreferences) -> Vec<(&'static
         ),
         (
             "inbox_retention_days",
-            prefs.inbox_retention_days.clamp(7, 365).to_string(),
+            prefs.inbox_retention_days.clamp(7, 3650).to_string(),
         ),
         (
             "inbox_max_per_user",
-            prefs.inbox_max_per_user.clamp(100, 10_000).to_string(),
+            prefs.inbox_max_per_user.clamp(100, 1_000_000).to_string(),
         ),
     ]
 }

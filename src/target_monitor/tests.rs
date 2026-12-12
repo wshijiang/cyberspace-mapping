@@ -124,23 +124,34 @@ async fn monitor_accepts_large_recipient_lists() {
         .unwrap()
         .batch_execute(
             "INSERT INTO users(id,username,password,role)
-         SELECT i,'member'||i,'test',2 FROM generate_series(3,1100) AS i",
+         SELECT i,'member'||i,'test',2 FROM generate_series(3,4000) AS i",
         )
         .await
         .unwrap();
-    let ids: Vec<i32> = (1..=1100).collect();
-    let mut rule = ip_input(&["192.0.2.1"]);
-    rule.recipient_ids = ids.clone();
-    let result = rules::create(
-        &pool,
-        &user(1, 1),
-        &settings(&pool).await,
-        rule,
-        &AuditContext::cli("monitor-test"),
+    use actix_web::{App, HttpMessage, dev::Service, test, web};
+    let ids: Vec<i32> = (1..=4000).collect();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool.clone()))
+            .app_data(web::Data::new(settings(&pool).await))
+            .wrap_fn(|req, srv| {
+                req.extensions_mut().insert(user(1, 1));
+                srv.call(req)
+            })
+            .configure(super::routes::configure),
     )
-    .await
-    .unwrap();
-    assert_eq!(result["recipient_ids"], json!(ids));
+    .await;
+    let payload = json!({"name":"large list","targets":["192.0.2.1"],"interval_seconds":3600,"recipient_ids":ids});
+    assert!(serde_json::to_vec(&payload).unwrap().len() > 16384);
+    let result: serde_json::Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/target-monitor/rules")
+            .set_json(payload)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(result["data"]["recipient_ids"], json!(ids));
     let mut client = pool.get().await.unwrap();
     let tx = client.transaction().await.unwrap();
     crate::notification::enqueue_with_context(

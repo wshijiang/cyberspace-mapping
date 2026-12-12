@@ -52,6 +52,7 @@ pub mod middlewares;
 pub mod open_api;
 pub mod open_source;
 mod os_detection;
+mod platform_capacity;
 mod realtime;
 pub mod reports;
 pub mod request_log;

@@ -536,15 +536,21 @@ pub async fn save(
         {
             return Err(Error::bad("飞书应用 ID 与密钥须同时配置"));
         }
-        let count: i64 = tx
-            .query_one(
-                "SELECT COUNT(*) FROM notification_channel WHERE deleted_at IS NULL",
-                &[],
-            )
+        let maximum = crate::platform_capacity::read(&tx)
             .await?
-            .get(0);
-        if count >= 32 {
-            return Err(Error::bad("最多配置 32 个通知渠道"));
+            .value
+            .notification_channels;
+        if maximum != 0 {
+            let count: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM notification_channel WHERE deleted_at IS NULL",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if count >= i64::from(maximum) {
+                return Err(Error::bad("已达到通知渠道数量上限"));
+            }
         }
         let url = if input.provider == "feishu" && !input.settings.feishu_application() {
             encrypt(&input.webhook_url, key)?

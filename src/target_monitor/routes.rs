@@ -156,12 +156,12 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         web::scope("/api/target-monitor")
             .app_data(
                 web::JsonConfig::default()
-                    .limit(16 * 1024)
+                    .limit(2 * 1024 * 1024)
                     .error_handler(|_, _| {
                         actix_web::error::InternalError::from_response(
                             "invalid_target_monitor_payload",
                             HttpResponse::BadRequest().json(
-                                json!({"success":false,"message":"目标监控请求格式无效或超过 16 KiB"}),
+                                json!({"success":false,"message":"目标监控请求格式无效或超过 2 MiB"}),
                             ),
                         )
                         .into()

@@ -175,8 +175,8 @@ async fn resolve(
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(web::scope("/api/config-groups")
-        .app_data(web::JsonConfig::default().limit(128*1024).error_handler(|_,_| {
-            actix_web::error::InternalError::from_response("invalid_group_payload",HttpResponse::BadRequest().json(json!({"success":false,"code":"invalid_group_payload","message":"组请求格式无效或超过 128 KiB"}))).into()
+        .app_data(web::JsonConfig::default().limit(2 * 1024 * 1024).error_handler(|_,_| {
+            actix_web::error::InternalError::from_response("invalid_group_payload",HttpResponse::BadRequest().json(json!({"success":false,"code":"invalid_group_payload","message":"组请求格式无效或超过 2 MiB"}))).into()
         }))
         .route("",web::get().to(list)).route("",web::post().to(create))
         .route("/user-options",web::get().to(users)).route("/asn-options",web::get().to(asns)).route("/resolve",web::post().to(resolve))

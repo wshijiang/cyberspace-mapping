@@ -448,8 +448,7 @@ pub(crate) async fn save_schedule(
         || !(0..=59).contains(&body.send_minute)
         || body.recipient_ids.iter().any(|id| *id <= 0)
         || body.bot_channels.as_ref().is_some_and(|channels| {
-            channels.len() > 32
-                || channels.iter().any(|c| c.revision < 1)
+            channels.iter().any(|c| c.revision < 1)
                 || channels
                     .iter()
                     .map(|c| c.id)
@@ -484,9 +483,11 @@ pub(crate) async fn save_schedule(
         if let Some(channels) = &body.bot_channels {
             let mut ordered: Vec<_> = channels.iter().collect();
             ordered.sort_by_key(|channel| channel.id);
-            for requested in ordered {
-                let row = tx.query_opt("SELECT revision,enabled,minimum_severity,event_types FROM notification_channel WHERE id=$1 AND deleted_at IS NULL AND provider IN ('feishu','telegram') FOR UPDATE", &[&requested.id]).await.map_err(|e|e.to_string())?;
-                let Some(row) = row else { return Ok(Some(conflict("通知渠道已变化，请刷新后重试"))); };
+            let ids: Vec<_> = ordered.iter().map(|channel| channel.id).collect();
+            let rows = tx.query("SELECT id,revision,enabled,minimum_severity,event_types FROM notification_channel WHERE id=ANY($1) AND deleted_at IS NULL AND provider IN ('feishu','telegram') ORDER BY id FOR UPDATE", &[&ids]).await.map_err(|e|e.to_string())?;
+            if rows.len() != ids.len() { return Ok(Some(conflict("通知渠道已变化，请刷新后重试"))); }
+            for (requested,row) in ordered.into_iter().zip(rows) {
+                if row.get::<_,Uuid>("id") != requested.id {return Ok(Some(conflict("通知渠道已变化，请刷新后重试")));}
                 if row.get::<_,i64>("revision") != requested.revision || !row.get::<_,bool>("enabled") || row.get::<_,String>("minimum_severity") != "warning" { return Ok(Some(conflict("通知渠道已变化或不可用于报告，请刷新后重试"))); }
                 let mut events: Vec<String> = row.get("event_types");
                 let subscribed = events.contains(&topic);
@@ -554,8 +555,7 @@ pub(crate) async fn send(
     if !admin(&req, &pool, &user, "report.delivery.send") {
         return denied();
     }
-    if (body.recipient_ids.is_empty() && body.channel_ids.is_empty()) || body.channel_ids.len() > 32
-    {
+    if body.recipient_ids.is_empty() && body.channel_ids.is_empty() {
         return bad("请选择收件人或通知渠道");
     }
     let result = async {
@@ -578,9 +578,11 @@ pub(crate) async fn send(
             let event_type = format!("report.{}", row.get::<_,String>("period_type"));
             let context = json!({"report_id":*id,"manual_report":true});
             tx.execute("INSERT INTO notification_event(id,dedup_key,event_type,severity,title,body,context) VALUES($1,$2,$3,'warning','手动发送报告','请登录平台查看报告',$4)", &[&event_id,&format!("report-manual:{event_id}"),&event_type,&context]).await.map_err(|e|e.to_string())?;
-            for destination in destinations {
-                let cid: Uuid = destination.get("id"); let revision: i64 = destination.get("destination_revision");
-                tx.execute("INSERT INTO notification_delivery(id,event_id,channel_id,destination_revision) VALUES($1,$2,$3,$4)", &[&Uuid::now_v7(),&event_id,&cid,&revision]).await.map_err(|e|e.to_string())?;
+            for batch in destinations.chunks(1024) {
+                let ids:Vec<_> = batch.iter().map(|_| Uuid::now_v7()).collect();
+                let channels:Vec<Uuid> = batch.iter().map(|row| row.get("id")).collect();
+                let revisions:Vec<i64> = batch.iter().map(|row| row.get("destination_revision")).collect();
+                tx.execute("INSERT INTO notification_delivery(id,event_id,channel_id,destination_revision) SELECT id,$1,channel_id,revision FROM unnest($2::uuid[],$3::uuid[],$4::bigint[]) AS d(id,channel_id,revision)", &[&event_id,&ids,&channels,&revisions]).await.map_err(|e|e.to_string())?;
             }
         }
         let mut audit_event = AuditEvent::user("data_access", "report.delivery.send", "success", &user).resource("report", id.to_string());

@@ -1,6 +1,6 @@
 use super::{
-    Error, GroupRevision, Input, Kind, MAX_GROUPS, MAX_RESOLVED_ENTRIES, MAX_SELECTION, Resolved,
-    Result, UserMode, authorize, validation,
+    Error, GroupRevision, Input, Kind, MAX_RESOLVED_ENTRIES, MAX_SELECTION, Resolved, Result,
+    UserMode, authorize, validation,
 };
 use crate::{
     admin::UserBaseI,
@@ -108,6 +108,7 @@ pub(super) async fn save(
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
+    let capacity = crate::platform_capacity::read(&tx).await?.value;
     let existing = if let Some(id) = id {
         let row = owned(&tx, user, id, true).await?;
         if row_kind(&row)? != input.kind {
@@ -121,20 +122,27 @@ pub(super) async fn save(
         // Serialize only creates by this owner so parallel requests cannot exceed the cap.
         tx.query_one("SELECT id FROM users WHERE id=$1 FOR UPDATE", &[&user.id])
             .await?;
-        let count: i64 = tx
-            .query_one(
-                "SELECT COUNT(*) FROM user_config_group WHERE owner_id=$1",
-                &[&user.id],
-            )
-            .await?
-            .get(0);
-        if count >= MAX_GROUPS {
-            return Err(Error::bad("每个账号最多配置 500 个组"));
+        if capacity.groups_per_account != 0 {
+            let count: i64 = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM user_config_group WHERE owner_id=$1",
+                    &[&user.id],
+                )
+                .await?
+                .get(0);
+            if count >= i64::from(capacity.groups_per_account) {
+                return Err(Error::bad("已达到每账号配置组数量上限"));
+            }
         }
         None
     };
     let group_id = id.unwrap_or_else(Uuid::now_v7);
     if input.kind == Kind::User && input.user_mode == Some(UserMode::Selected) {
+        if capacity.members_per_group != 0
+            && validated.user_ids.len() > capacity.members_per_group as usize
+        {
+            return Err(Error::bad("已超过用户组成员数量上限"));
+        }
         // Retain already selected soft-deleted users for editing, but never add new deleted users.
         let rows = tx.query("SELECT u.id FROM users u WHERE u.id=ANY($1) AND u.role IN (1,2,3,4) \
             AND (u.deleted_at IS NULL OR EXISTS(SELECT 1 FROM user_config_group_member m WHERE m.group_id=$2 AND m.user_id=u.id)) FOR SHARE OF u", &[&validated.user_ids,&group_id]).await?;
@@ -274,9 +282,12 @@ pub async fn resolve(pool: &Pool, user: &UserBaseI, kind: Kind, ids: &[Uuid]) ->
             UserMode::Selected
         });
         if !all {
+            // A single group was already checked on save. Keep the combination
+            // budget for multi-group previews, but allow importing every stored member.
+            let limit = (ids.len() > 1).then_some((MAX_RESOLVED_ENTRIES + 1) as i64);
             let members = tx.query("SELECT DISTINCT u.id FROM user_config_group_member m JOIN users u ON u.id=m.user_id \
-                WHERE m.group_id=ANY($1) AND u.role IN (1,2,3,4) AND u.deleted_at IS NULL ORDER BY u.id LIMIT $2", &[&ids,&((MAX_RESOLVED_ENTRIES+1) as i64)]).await?;
-            if members.len() > MAX_RESOLVED_ENTRIES {
+                WHERE m.group_id=ANY($1) AND u.role IN (1,2,3,4) AND u.deleted_at IS NULL ORDER BY u.id LIMIT $2", &[&ids,&limit]).await?;
+            if limit.is_some() && members.len() > MAX_RESOLVED_ENTRIES {
                 return Err(Error::bad("合并后最多允许 10000 条内容"));
             }
             result.user_ids = members.iter().map(|r| r.get(0)).collect();
