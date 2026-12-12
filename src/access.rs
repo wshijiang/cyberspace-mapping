@@ -348,6 +348,25 @@ impl Access {
         if self.role == ADMIN {
             return true;
         }
+        // Personal configuration is available independently of scan permissions.
+        // User collections are additionally protected by type/owner checks in the service.
+        if path == "/api/config-groups/user-options"
+            || resource_route(path, "/api/config-groups/", "/users")
+        {
+            return false;
+        }
+        if matches!(self.role, USER | READ_ONLY | AUDITOR)
+            && ((path == "/api/config-groups"
+                && matches!(*method, Method::GET | Method::HEAD | Method::POST))
+                || (path == "/api/config-groups/resolve" && *method == Method::POST)
+                || (resource_route(path, "/api/config-groups/", "")
+                    && matches!(
+                        *method,
+                        Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+                    )))
+        {
+            return true;
+        }
         if path == "/api/dashboard/overview" {
             return false;
         }
@@ -823,6 +842,31 @@ mod tests {
                 ..Policy::default()
             }),
         }
+    }
+
+    #[test]
+    fn personal_groups_do_not_open_admin_user_rosters_or_other_routes() {
+        let id = "0190f0a0-0000-7000-8000-000000000000";
+        for role in [USER, READ_ONLY, AUDITOR] {
+            for policy in [Some(Policy::default()), None] {
+                let access = Access {
+                    role,
+                    version: 1,
+                    policy,
+                };
+                assert!(access.allows_route(&Method::GET, "/api/config-groups"));
+                assert!(access.allows_route(&Method::POST, "/api/config-groups"));
+                assert!(access.allows_route(&Method::POST, "/api/config-groups/resolve"));
+                assert!(access.allows_route(&Method::PUT, &format!("/api/config-groups/{id}")));
+                assert!(!access.allows_route(&Method::GET, "/api/config-groups/user-options"));
+                assert!(
+                    !access.allows_route(&Method::GET, &format!("/api/config-groups/{id}/users"))
+                );
+            }
+        }
+        assert!(
+            !scoped(READ_ONLY, vec![]).allows_route(&Method::POST, "/api/config-groups/fake-route")
+        );
     }
 
     #[test]

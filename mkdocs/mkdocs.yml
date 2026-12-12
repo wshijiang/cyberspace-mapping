@@ -53,6 +53,7 @@ nav:
       - 用户管理 CLI: USER_MANAGEMENT_CLI.md
   - 功能使用:
       - 功能概览: FEATURES.md
+      - 组配置: CONFIG_GROUPS.md
       - 威胁情报与 AI 审核: THREAT_INTELLIGENCE.md
       - LLM 配置与调试: LLM.md
       - 操作系统识别: OS_DETECTION.md

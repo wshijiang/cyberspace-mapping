@@ -14,6 +14,7 @@ pub mod client_ip;
 pub mod config;
 pub mod config_check;
 mod config_env;
+pub mod config_groups;
 pub mod data_export;
 pub mod data_import;
 pub mod db;

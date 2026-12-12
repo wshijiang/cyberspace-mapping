@@ -45,6 +45,7 @@ const SPA_ROUTES: &[&str] = &[
     "/setting/notification-templates",
     "/user/info",
     "/user/security",
+    "/user/groups",
     "/open-platform",
     "/open-platform/apps",
     "/open-platform/approvals",
@@ -609,6 +610,7 @@ mod tests {
             "/reports/not-a-uuid",
             "/analysis/statistics",
             "/setting/runtime",
+            "/user/groups",
         ] {
             for method in [actix_web::http::Method::GET, actix_web::http::Method::HEAD] {
                 let request = actix_test::TestRequest::default()
