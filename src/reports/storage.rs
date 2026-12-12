@@ -98,9 +98,13 @@ pub async fn enqueue_delivery<C: GenericClient + Sync>(
     } else {
         1
     };
-    for (user, email) in &recipients {
+    for batch in recipients.chunks(1024) {
+        let ids: Vec<_> = batch.iter().map(|_| Uuid::new_v4()).collect();
+        let users: Vec<_> = batch.iter().map(|(user, _)| *user).collect();
+        let emails: Vec<_> = batch.iter().map(|(_, email)| email.as_str()).collect();
         client.execute("INSERT INTO report_delivery(id, report_id, recipient_user_id, recipient, dispatch_seq, automatic) \
-            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING;", &[&Uuid::new_v4(), &id, user, email, &seq, &automatic])
+            SELECT id,$4,user_id,email,$5,$6 FROM unnest($1::uuid[],$2::int[],$3::text[]) AS r(id,user_id,email) \
+            ON CONFLICT DO NOTHING;", &[&ids, &users, &emails, &id, &seq, &automatic])
             .await.map_err(|e| e.to_string())?;
     }
     Ok(recipients.len())

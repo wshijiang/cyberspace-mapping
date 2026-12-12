@@ -117,6 +117,60 @@ fn ip_input(targets: &[&str]) -> rules::RuleInput {
 
 #[tokio::test]
 #[ignore = "requires disposable NOTIFICATION_TEST_DATABASE_URL"]
+async fn monitor_accepts_large_recipient_lists() {
+    let (pool, schema) = database().await;
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(
+            "INSERT INTO users(id,username,password,role)
+         SELECT i,'member'||i,'test',2 FROM generate_series(3,1100) AS i",
+        )
+        .await
+        .unwrap();
+    let ids: Vec<i32> = (1..=1100).collect();
+    let mut rule = ip_input(&["192.0.2.1"]);
+    rule.recipient_ids = ids.clone();
+    let result = rules::create(
+        &pool,
+        &user(1, 1),
+        &settings(&pool).await,
+        rule,
+        &AuditContext::cli("monitor-test"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["recipient_ids"], json!(ids));
+    let mut client = pool.get().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    crate::notification::enqueue_with_context(
+        &tx,
+        "monitor.change",
+        "warning",
+        "monitor:large",
+        "monitor",
+        "test",
+        None,
+        json!({"recipient_ids":ids}),
+    )
+    .await
+    .unwrap();
+    let count: i64 = tx
+        .query_one(
+            "SELECT COUNT(DISTINCT user_id) FROM notification_inbox WHERE category='monitor'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, ids.len() as i64);
+    tx.commit().await.unwrap();
+    drop(client);
+    cleanup(pool, schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable NOTIFICATION_TEST_DATABASE_URL"]
 async fn rule_permissions_validation_and_revision_conflicts() {
     let (pool, schema) = database().await;
     let settings = settings(&pool).await;

@@ -126,13 +126,14 @@ pub(crate) async fn fanout(
         .collect();
     let body: String = body.chars().take(MAX_BODY_CHARS).collect();
     let link = link(event_type, context);
-    for user_id in recipients {
+    for batch in recipients.chunks(1024) {
+        let ids: Vec<_> = batch.iter().map(|_| Uuid::now_v7()).collect();
         tx.execute(
             "INSERT INTO notification_inbox(id,user_id,event_id,category,event_type,severity,title,body,link) \
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (user_id,event_id) DO NOTHING",
+             SELECT id,user_id,$3,$4,$5,$6,$7,$8,$9 FROM unnest($1::uuid[],$2::int[]) AS r(id,user_id) ON CONFLICT (user_id,event_id) DO NOTHING",
             &[
-                &Uuid::now_v7(),
-                &user_id,
+                &ids,
+                &batch,
                 &event_id,
                 &category,
                 &event_type,

@@ -446,7 +446,6 @@ pub(crate) async fn save_schedule(
     }
     if !(0..=23).contains(&body.send_hour)
         || !(0..=59).contains(&body.send_minute)
-        || body.recipient_ids.len() > 100
         || body.recipient_ids.iter().any(|id| *id <= 0)
         || body.bot_channels.as_ref().is_some_and(|channels| {
             channels.len() > 32
@@ -555,9 +554,7 @@ pub(crate) async fn send(
     if !admin(&req, &pool, &user, "report.delivery.send") {
         return denied();
     }
-    if (body.recipient_ids.is_empty() && body.channel_ids.is_empty())
-        || body.recipient_ids.len() > 100
-        || body.channel_ids.len() > 32
+    if (body.recipient_ids.is_empty() && body.channel_ids.is_empty()) || body.channel_ids.len() > 32
     {
         return bad("请选择收件人或通知渠道");
     }

@@ -1184,9 +1184,9 @@ CREATE TABLE IF NOT EXISTS report_schedule (
     enabled_at TIMESTAMPTZ,
     last_period_end TIMESTAMPTZ,
     revision BIGINT NOT NULL DEFAULT 0,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK (cardinality(recipient_ids) <= 100)
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE report_schedule DROP CONSTRAINT IF EXISTS report_schedule_recipient_ids_check;
 -- Upgrades created the table with the weekly/monthly-only constraint; widen before seeding daily.
 ALTER TABLE report_schedule DROP CONSTRAINT IF EXISTS report_schedule_period_type_check;
 ALTER TABLE report_schedule ADD CONSTRAINT report_schedule_period_type_check

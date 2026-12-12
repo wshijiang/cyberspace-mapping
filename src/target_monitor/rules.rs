@@ -186,9 +186,6 @@ async fn validate(pool: &Pool, user: &UserBaseI, input: &RuleInput) -> Result<Va
         let mut ids = input.recipient_ids.clone();
         ids.sort();
         ids.dedup();
-        if ids.len() > 32 {
-            return Err(Error::bad("收件人最多 32 个"));
-        }
         if !ids.is_empty() {
             let valid: i64 = pool.get().await?.query_one(
                 "SELECT COUNT(*) FROM users WHERE id=ANY($1) AND role IN (1,2) AND deleted_at IS NULL AND disabled_at IS NULL",

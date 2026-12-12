@@ -1440,6 +1440,11 @@ async fn automatic_schedule_catches_up_once_and_does_not_send_before_activation(
 async fn administrator_report_routes_validate_periods_plans_and_archive_delivery() {
     use actix_web::{App, HttpMessage, dev::Service, test, web};
     let (pool, schema) = isolated_pool().await;
+    let recipients: Vec<i32> = (1..=1100).collect();
+    pool.get().await.unwrap().batch_execute(
+        "INSERT INTO users(id,username,password,role,email,limit_login)
+         SELECT i,'member'||i,'test',2,'member'||i||'@example.invalid',false FROM generate_series(3,1100) AS i"
+    ).await.unwrap();
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(pool.clone()))
@@ -1476,7 +1481,7 @@ async fn administrator_report_routes_validate_periods_plans_and_archive_delivery
     );
     let response=test::call_service(&app,test::TestRequest::put().uri("/api/report-schedules/weekly").set_json(json!({"enabled":true,"send_hour":9,"send_minute":0,"recipient_ids":[1],"expected_revision":0})).to_request()).await;
     assert_eq!(response.status(), 200, "plan save is audited atomically");
-    let response=test::call_service(&app,test::TestRequest::put().uri("/api/report-schedules/weekly").set_json(json!({"enabled":true,"send_hour":9,"send_minute":0,"recipient_ids":[1,2],"expected_revision":1})).to_request()).await;
+    let response=test::call_service(&app,test::TestRequest::put().uri("/api/report-schedules/weekly").set_json(json!({"enabled":true,"send_hour":9,"send_minute":0,"recipient_ids":recipients,"expected_revision":1})).to_request()).await;
     assert_eq!(
         response.status(),
         200,
@@ -1516,11 +1521,23 @@ async fn administrator_report_routes_validate_periods_plans_and_archive_delivery
         &app,
         test::TestRequest::post()
             .uri(&format!("/api/reports/{id}/deliveries"))
-            .set_json(json!({"recipient_ids":[1]}))
+            .set_json(json!({"recipient_ids":recipients}))
             .to_request(),
     )
     .await;
     assert_eq!(response.status(), 202, "delivery enqueue audit succeeds");
+    let queued: i64 = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT COUNT(DISTINCT recipient_user_id) FROM report_delivery WHERE report_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(queued, recipients.len() as i64);
     let response = test::call_service(
         &app,
         test::TestRequest::post()
