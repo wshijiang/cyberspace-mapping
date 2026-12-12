@@ -20,6 +20,7 @@ pub const MAX_RESOLVED_ENTRIES: usize = 10000;
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Ip,
+    Domain,
     Asn,
     Country,
     Port,
@@ -29,6 +30,7 @@ impl Kind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Ip => "ip",
+            Self::Domain => "domain",
             Self::Asn => "asn",
             Self::Country => "country",
             Self::Port => "port",

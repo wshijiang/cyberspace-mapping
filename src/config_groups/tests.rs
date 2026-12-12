@@ -73,6 +73,68 @@ fn groups_normalize_addresses_asns_and_country_codes() {
 }
 
 #[test]
+fn domains_normalize_exact_names_and_validate_dns_boundaries() {
+    assert_eq!(
+        validation::normalize(&input(
+            Kind::Domain,
+            &[
+                " Example.COM. ",
+                "example.com",
+                "WWW.Example.COM",
+                "xn--fiqs8s.xn--fiqs8s"
+            ]
+        ))
+        .unwrap()
+        .entries,
+        json!(["example.com", "www.example.com", "xn--fiqs8s.xn--fiqs8s"])
+    );
+    let longest = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    assert_eq!(longest.len(), 253);
+    assert_eq!(
+        validation::normalize(&input(Kind::Domain, &[&format!("{longest}.")]))
+            .unwrap()
+            .entries,
+        json!([longest])
+    );
+    for value in [
+        "",
+        "localhost",
+        "https://example.com/path",
+        "example.com:443",
+        "*.example.com",
+        "192.0.2.1",
+        "192.0.2.1.",
+        "2001:db8::1",
+        "bad..example.com",
+        "-bad.example",
+        "bad-.example",
+        "example.com..",
+        "中国.example",
+    ] {
+        assert!(
+            validation::normalize(&input(Kind::Domain, &[value])).is_err(),
+            "{value}"
+        );
+    }
+    for value in [
+        format!("{}.example", "a".repeat(64)),
+        format!("{longest}x"),
+        format!("{longest}x."),
+    ] {
+        assert!(validation::normalize(&input(Kind::Domain, &[&value])).is_err());
+    }
+    for role in 1..=4 {
+        assert!(authorize(&user(1, role), Kind::Domain).is_ok());
+    }
+}
+
+#[test]
 fn ports_merge_intervals_without_expanding_or_overflowing() {
     assert_eq!(
         validation::normalize(&input(
@@ -171,10 +233,76 @@ async fn storage_isolation_revisions_and_all_users_match_without_membership_writ
         .unwrap();
     }
     c.batch_execute("INSERT INTO users(id,username,password,role) VALUES(1,'admin','test',1),(2,'normal','test',2),(3,'readonly','test',3),(4,'system','test',0);UPDATE users SET disabled_at=NOW() WHERE id=3").await.unwrap();
+    // Simulate a database already using the original five-kind schema.
+    c.batch_execute("ALTER TABLE user_config_group DROP CONSTRAINT user_config_group_kind_check; \
+        ALTER TABLE user_config_group ADD CONSTRAINT user_config_group_kind_check CHECK (kind IN ('ip','asn','country','port','user'))").await.unwrap();
+    let legacy_id = Uuid::now_v7();
+    c.execute("INSERT INTO user_config_group(id,owner_id,kind,name,entries) VALUES($1,2,'ip','Before upgrade','[\"192.0.2.1/32\"]')", &[&legacy_id]).await.unwrap();
+    for _ in 0..2 {
+        c.batch_execute(include_str!(
+            "../../source/database/migrate_config_groups.sql"
+        ))
+        .await
+        .unwrap();
+    }
     let admin = user(1, 1);
     let normal = user(2, 2);
     let context = crate::audit::AuditContext::from_request(
         &actix_web::test::TestRequest::default().to_http_request(),
+    );
+    assert_eq!(
+        store::detail(&pool, &normal, legacy_id).await.unwrap()["values"],
+        json!(["192.0.2.1/32"])
+    );
+    let domain_id = store::save(
+        &pool,
+        &normal,
+        None,
+        input(
+            Kind::Domain,
+            &["EXAMPLE.COM.", "example.com", "www.example.com"],
+        ),
+        &context,
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    assert_eq!(
+        store::detail(&pool, &normal, domain_id).await.unwrap()["values"],
+        json!(["example.com", "www.example.com"])
+    );
+    let mut extra = input(Kind::Domain, &["Example.com", "api.example.com"]);
+    extra.name = "More domains".into();
+    let extra_id = store::save(&pool, &normal, None, extra, &context)
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    assert_eq!(
+        resolve(&pool, &normal, Kind::Domain, &[domain_id, extra_id])
+            .await
+            .unwrap()
+            .values,
+        json!(["api.example.com", "example.com", "www.example.com"])
+    );
+    assert!(
+        resolve(&pool, &admin, Kind::Domain, &[domain_id])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store::list(&pool, &normal, Some(Kind::Domain), "", 20, 0)
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
     let id = store::save(
         &pool,

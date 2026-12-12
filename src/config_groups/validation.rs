@@ -80,7 +80,8 @@ pub(super) fn normalize_values(kind: Kind, values: &[String], limit: usize) -> R
                 raw.chars().take(80).collect::<String>()
             ))
         };
-        if value.is_empty() || value.len() > 128 {
+        let max_length = if kind == Kind::Domain { 254 } else { 128 };
+        if value.is_empty() || value.len() > max_length {
             return Err(invalid());
         }
         match kind {
@@ -88,6 +89,13 @@ pub(super) fn normalize_values(kind: Kind, values: &[String], limit: usize) -> R
                 let network =
                     crate::scan_control::target::parse_ip_or_cidr(value).map_err(|_| invalid())?;
                 texts.insert(network.trunc().to_string());
+            }
+            Kind::Domain => {
+                let domain = crate::dns::canonical_scan_domain(value).map_err(|_| invalid())?;
+                if domain.parse::<std::net::IpAddr>().is_ok() {
+                    return Err(invalid());
+                }
+                texts.insert(domain);
             }
             Kind::Asn => {
                 let digits = value
