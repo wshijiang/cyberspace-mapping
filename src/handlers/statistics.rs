@@ -83,7 +83,7 @@ pub(crate) async fn cache_status(
     };
     let rows=match client.query("SELECT status, updated_at FROM statistics_instance WHERE updated_at>NOW()-INTERVAL '2 minutes' ORDER BY instance_id", &[]).await {Ok(r)=>r,Err(_)=>return failure("实例状态读取失败")};
     HttpResponse::Ok().json(json!({"success":true,"data":{"current":service.status(),"instances":rows.iter().map(|r|json!({"status":r.get::<_,Value>("status"),"updated_at":r.get::<_,DateTime<Utc>>("updated_at")})).collect::<Vec<_>>(),
-        "limits":{"realtime_ttl_seconds":[5,300],"history_ttl_seconds":[5,300],"snapshot_ttl_seconds":[10,900],"max_entries":[16,4096],"max_size_mib":[8,256],"max_entry_kib":[256,8192],"max_groups":[1,65536]}}}))
+        "limits":{"realtime_ttl_seconds":[5,3600],"history_ttl_seconds":[5,86400],"snapshot_ttl_seconds":[10,86400],"max_entries":[16,65536],"max_size_mib":[8,32768],"max_entry_kib":[256,32768],"max_groups":[1,65536],"concurrency":[1,64],"queue_size":[0,256],"queue_seconds":[1,10],"query_seconds":[11,120],"max_subscribers":[1,1024],"per_user_in_flight":[1,64],"per_user_per_minute":[1,6000],"rate_users":[1,1000000]}}}))
 }
 
 #[derive(Deserialize)]

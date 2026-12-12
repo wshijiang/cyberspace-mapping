@@ -3,12 +3,14 @@ use actix_web::web::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, watch};
+#[cfg(test)]
+use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, watch};
 use tracing::Instrument;
 
 pub const NAMESPACE: &str = "statistics_cache";
@@ -28,6 +30,14 @@ pub struct CacheConfig {
     pub max_size_mib: usize,
     pub max_entry_kib: usize,
     pub max_groups: usize,
+    pub concurrency: usize,
+    pub queue_size: usize,
+    pub queue_seconds: u64,
+    pub query_seconds: u64,
+    pub max_subscribers: usize,
+    pub per_user_in_flight: usize,
+    pub per_user_per_minute: u32,
+    pub rate_users: usize,
 }
 impl Default for CacheConfig {
     fn default() -> Self {
@@ -40,19 +50,36 @@ impl Default for CacheConfig {
             max_size_mib: 32,
             max_entry_kib: 2048,
             max_groups: DEFAULT_MAX_GROUPS,
+            concurrency: CONCURRENCY,
+            queue_size: QUEUE,
+            queue_seconds: 2,
+            query_seconds: QUERY_SECONDS,
+            max_subscribers: 16,
+            per_user_in_flight: 1,
+            per_user_per_minute: 12,
+            rate_users: 4096,
         }
     }
 }
 impl CacheConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if !(5..=300).contains(&self.realtime_ttl_seconds)
-            || !(5..=300).contains(&self.history_ttl_seconds)
-            || !(10..=900).contains(&self.snapshot_ttl_seconds)
-            || !(16..=4096).contains(&self.max_entries)
-            || !(8..=256).contains(&self.max_size_mib)
-            || !(256..=8192).contains(&self.max_entry_kib)
-            || !(1..=65_536).contains(&self.max_groups)
+        if !(5..=3600).contains(&self.realtime_ttl_seconds)
+            || !(5..=86400).contains(&self.history_ttl_seconds)
+            || !(10..=86400).contains(&self.snapshot_ttl_seconds)
+            || !(16..=65536).contains(&self.max_entries)
+            || !(8..=32768).contains(&self.max_size_mib)
+            || !(256..=32768).contains(&self.max_entry_kib)
+            || !(1..=65536).contains(&self.max_groups)
+            || !(1..=64).contains(&self.concurrency)
+            || self.queue_size > 256
+            || !(1..=10).contains(&self.queue_seconds)
+            || !(11..=120).contains(&self.query_seconds)
+            || !(1..=1024).contains(&self.max_subscribers)
+            || !(1..=64).contains(&self.per_user_in_flight)
+            || !(1..=6000).contains(&self.per_user_per_minute)
+            || !(1..=1000000).contains(&self.rate_users)
             || self.max_entry_kib > self.max_size_mib * 1024
+            || self.max_size_mib.checked_mul(1024 * 1024).is_none()
         {
             return Err("缓存配置超出允许范围，且单条容量不能超过总容量".into());
         }
@@ -116,28 +143,26 @@ impl ClusterSlot {
             slot: 0,
         };
         let client = guard.client.as_ref().ok_or_else(Failure::busy)?;
-        for slot in 0..CONCURRENCY as i32 {
-            let row = client
-                .query_one("SELECT pg_try_advisory_lock(1313686356,$1)", &[&slot])
-                .await
-                .map_err(|_| {
-                    tracing::warn!(
-                        event = "StatisticsAdmissionRejected",
-                        reason = "cluster_lock_error"
-                    );
-                    Failure::busy()
-                })?;
-            if row.get::<_, bool>(0) {
-                guard.slot = slot;
-                return Ok(guard);
-            }
+        // All consumers (including the Open API) use the same persisted budget.
+        // Stop at the first successful lock to avoid a round trip per occupied slot.
+        let row = client.query_opt(
+            "SELECT slot FROM generate_series(0, LEAST(64, COALESCE(
+                (SELECT (document->>'concurrency')::int FROM runtime_configuration WHERE namespace=$1), $2)) - 1) AS slots(slot)
+             WHERE pg_try_advisory_lock(1313686356,slot) LIMIT 1",
+            &[&NAMESPACE,&(CONCURRENCY as i32)],
+        ).await.map_err(|_| {
+            tracing::warn!(event="StatisticsAdmissionRejected", reason="cluster_lock_error");
+            Failure::busy()
+        })?;
+        if let Some(row) = row {
+            guard.slot = row.get(0);
+            return Ok(guard);
         }
         // No session lock was acquired; this connection can be recycled.
         guard.client.take();
         tracing::warn!(
             event = "StatisticsAdmissionRejected",
-            reason = "cluster_slots_full",
-            limit = CONCURRENCY
+            reason = "cluster_slots_full"
         );
         Err(Failure::busy())
     }
@@ -169,6 +194,8 @@ struct Entry {
     accessed: u64,
 }
 struct Flight {
+    order: u64,
+    waiting: Option<oneshot::Sender<()>>,
     sender: watch::Sender<Option<Outcome>>,
     user: i32,
 }
@@ -177,7 +204,10 @@ struct State {
     revision: i64,
     generation: u64,
     entries: HashMap<String, Entry>,
+    lru: BTreeMap<u64, String>,
+    expiry: BTreeSet<(Instant, String)>,
     flights: HashMap<String, Flight>,
+    rate_expiry: VecDeque<(Instant, i32)>,
     rate: HashMap<i32, (Instant, u32)>,
     bytes: usize,
     hits: u64,
@@ -185,13 +215,46 @@ struct State {
     joined: u64,
     rejected: u64,
     evictions: u64,
+    oversized: u64,
     clock: u64,
     last_cleared_at: Option<String>,
+}
+impl State {
+    fn running(&self) -> usize {
+        self.flights
+            .values()
+            .filter(|flight| flight.waiting.is_none())
+            .count()
+    }
+
+    // A lower limit lets existing work drain. A higher limit wakes queued jobs in order.
+    fn admit(&mut self) {
+        for _ in self.running()..self.config.concurrency {
+            let Some(next) = self
+                .flights
+                .values_mut()
+                .filter(|flight| flight.waiting.is_some())
+                .min_by_key(|flight| flight.order)
+            else {
+                break;
+            };
+            if let Some(start) = next.waiting.take() {
+                let _ = start.send(());
+            }
+        }
+    }
+
+    fn finish(&mut self, key: &str, outcome: Outcome) {
+        if let Some(flight) = self.flights.remove(key) {
+            flight.sender.send_replace(Some(outcome));
+            self.admit();
+        }
+    }
 }
 #[derive(Clone)]
 pub struct StatisticsService {
     state: Arc<Mutex<State>>,
-    permits: Arc<Semaphore>,
+
     instance_id: String,
 }
 impl Default for StatisticsService {
@@ -207,7 +270,10 @@ impl StatisticsService {
                 revision: 0,
                 generation: 0,
                 entries: HashMap::new(),
+                lru: BTreeMap::new(),
+                expiry: BTreeSet::new(),
                 flights: HashMap::new(),
+                rate_expiry: VecDeque::new(),
                 rate: HashMap::new(),
                 bytes: 0,
                 hits: 0,
@@ -215,10 +281,11 @@ impl StatisticsService {
                 joined: 0,
                 rejected: 0,
                 evictions: 0,
+                oversized: 0,
                 clock: 0,
                 last_cleared_at: None,
             })),
-            permits: Arc::new(Semaphore::new(CONCURRENCY)),
+
             instance_id: uuid::Uuid::now_v7().to_string(),
         }
     }
@@ -233,38 +300,49 @@ impl StatisticsService {
         // Every published revision invalidates entries, including instances that missed
         // intermediate revisions. Publishing an unchanged document clears the cluster.
         s.config = config;
+        s.admit();
         s.revision = revision;
         s.generation += 1;
         s.entries.clear();
+        s.lru.clear();
+        s.expiry.clear();
         s.bytes = 0;
         s.last_cleared_at = Some(chrono::Utc::now().to_rfc3339());
         Self::prune(&mut s);
     }
+    fn remove(s: &mut State, key: &str) {
+        if let Some(entry) = s.entries.remove(key) {
+            s.bytes -= entry.body.len();
+            s.lru.remove(&entry.accessed);
+            s.expiry
+                .remove(&(entry.created + s.config.ttl(&entry.mode), key.to_owned()));
+            s.evictions += 1;
+        }
+    }
+    fn insert(s: &mut State, key: String, entry: Entry) {
+        Self::remove(s, &key);
+        s.bytes += entry.body.len();
+        s.lru.insert(entry.accessed, key.clone());
+        s.expiry
+            .insert((entry.created + s.config.ttl(&entry.mode), key.clone()));
+        s.entries.insert(key, entry);
+        Self::prune(s);
+    }
     fn prune(s: &mut State) {
         let now = Instant::now();
-        let before = s.entries.len();
-        s.entries.retain(|_, e| {
-            s.config.enabled
-                && now.duration_since(e.created) < s.config.ttl(&e.mode)
-                && e.body.len() <= s.config.max_entry_kib * 1024
-        });
-        s.evictions += (before - s.entries.len()) as u64;
-        s.bytes = s.entries.values().map(|e| e.body.len()).sum();
+        while let Some((expires, key)) = s.expiry.first() {
+            if *expires > now {
+                break;
+            }
+            Self::remove(s, &key.clone());
+        }
         while s.entries.len() > s.config.max_entries
             || s.bytes > s.config.max_size_mib * 1024 * 1024
         {
-            let Some(key) = s
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.accessed)
-                .map(|(k, _)| k.clone())
-            else {
+            let Some((_, key)) = s.lru.first_key_value() else {
                 break;
             };
-            if let Some(entry) = s.entries.remove(&key) {
-                s.bytes -= entry.body.len();
-                s.evictions += 1;
-            }
+            Self::remove(s, &key.clone());
         }
     }
     pub async fn refresh(&self, pool: &deadpool_postgres::Pool) -> Result<(), String> {
@@ -290,7 +368,7 @@ impl StatisticsService {
         Self::prune(&mut s);
         json!({"instance_id":self.instance_id,"revision":s.revision,"enabled":s.config.enabled,
             "entries":s.entries.len(),"bytes":s.bytes,"hits":s.hits,"misses":s.misses,"joined":s.joined,
-            "rejected":s.rejected,"evictions":s.evictions,"running":CONCURRENCY-self.permits.available_permits(),
+            "rejected":s.rejected,"evictions":s.evictions,"oversized":s.oversized,"running":s.running(),
             "in_flight":s.flights.len(),"last_cleared_at":s.last_cleared_at,
             "hit_rate":if s.hits+s.misses>0 {Some(s.hits as f64/(s.hits+s.misses) as f64*100.0)} else {None}})
     }
@@ -317,9 +395,10 @@ impl StatisticsService {
         F: FnOnce(Instant) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Value, Failure>> + Send + 'static,
     {
-        let deadline = Instant::now() + Duration::from_secs(QUERY_SECONDS);
-        let (mut receiver, leader, generation) = {
+        let started = Instant::now();
+        let (mut receiver, admission, generation, config) = {
             let mut s = self.lock();
+            let config = s.config.clone();
             s.clock += 1;
             let clock = s.clock;
             let ttl = s.config.ttl(&mode);
@@ -329,41 +408,45 @@ impl StatisticsService {
                     .get_mut(&key)
                     .filter(|e| e.created.elapsed() < ttl)
                 {
+                    let previous = e.accessed;
                     e.accessed = clock;
                     let body = e.body.clone();
+                    if let Some(indexed_key) = s.lru.remove(&previous) {
+                        s.lru.insert(clock, indexed_key);
+                    }
                     s.hits += 1;
                     return Ok((body, "hit"));
                 }
-                if let Some(e) = s.entries.remove(&key) {
-                    s.bytes -= e.body.len();
-                }
+                Self::remove(&mut s, &key);
             }
             if let Some(f) = s.flights.get(&key) {
-                if f.sender.receiver_count() >= 16 {
+                if f.sender.receiver_count() >= config.max_subscribers {
                     tracing::warn!(
                         event = "StatisticsAdmissionRejected",
                         reason = "subscribers_full",
                         subscribers = f.sender.receiver_count(),
-                        limit = 16
+                        limit = config.max_subscribers
                     );
                     s.rejected += 1;
                     return Err(Failure::busy());
                 }
                 let rx = f.sender.subscribe();
                 s.joined += 1;
-                (rx, false, s.generation)
+                (rx, None, s.generation, config)
             } else {
-                if s.flights.len() >= CONCURRENCY + QUEUE {
+                if s.flights.len() >= config.concurrency + config.queue_size {
                     tracing::warn!(
                         event = "StatisticsAdmissionRejected",
                         reason = "queue_full",
                         in_flight = s.flights.len(),
-                        limit = CONCURRENCY + QUEUE
+                        limit = config.concurrency + config.queue_size
                     );
                     s.rejected += 1;
                     return Err(Failure::busy());
                 }
-                if s.flights.values().any(|f| f.user == user) {
+                if s.flights.values().filter(|f| f.user == user).count()
+                    >= config.per_user_in_flight
+                {
                     tracing::warn!(
                         event = "StatisticsAdmissionRejected",
                         reason = "user_in_flight",
@@ -372,25 +455,34 @@ impl StatisticsService {
                     s.rejected += 1;
                     return Err(Failure::busy());
                 }
-                s.rate
-                    .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
-                if s.rate.len() >= 4096 && !s.rate.contains_key(&user) {
+                while let Some(&(at, id)) = s.rate_expiry.front() {
+                    if at.elapsed() < Duration::from_secs(60) {
+                        break;
+                    }
+                    s.rate_expiry.pop_front();
+                    s.rate.remove(&id);
+                }
+                if s.rate.len() >= config.rate_users && !s.rate.contains_key(&user) {
                     tracing::warn!(
                         event = "StatisticsAdmissionRejected",
                         reason = "rate_registry_full",
                         tracked_users = s.rate.len(),
-                        limit = 4096
+                        limit = config.rate_users
                     );
                     s.rejected += 1;
                     return Err(Failure::busy());
                 }
-                let rate = s.rate.entry(user).or_insert((Instant::now(), 0));
-                if rate.1 >= 12 {
+                let now = Instant::now();
+                if !s.rate.contains_key(&user) {
+                    s.rate_expiry.push_back((now, user));
+                }
+                let rate = s.rate.entry(user).or_insert((now, 0));
+                if rate.1 >= config.per_user_per_minute {
                     tracing::warn!(
                         event = "StatisticsAdmissionRejected",
                         reason = "user_rate_limit",
                         cold_queries = rate.1,
-                        limit = 12,
+                        limit = config.per_user_per_minute,
                         window_seconds = 60,
                         window_elapsed_ms = rate.0.elapsed().as_millis() as u64
                     );
@@ -399,12 +491,24 @@ impl StatisticsService {
                 }
                 rate.1 += 1;
                 let (tx, rx) = watch::channel(None);
-                s.flights.insert(key.clone(), Flight { sender: tx, user });
+                let (start, wait) = oneshot::channel();
+                s.flights.insert(
+                    key.clone(),
+                    Flight {
+                        sender: tx,
+                        user,
+                        order: clock,
+                        waiting: Some(start),
+                    },
+                );
+                s.admit();
                 s.misses += 1;
-                (rx, true, s.generation)
+                (rx, Some(wait), s.generation, config)
             }
         };
-        if leader {
+        let deadline = started + Duration::from_secs(config.query_seconds);
+        let leader = admission.is_some();
+        if let Some(wait) = admission {
             let service = self.clone();
             let worker = async move {
                 let mut guard = FlightGuard {
@@ -412,11 +516,8 @@ impl StatisticsService {
                     key: key.clone(),
                     armed: true,
                 };
-                let permit = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    service.permits.clone().acquire_owned(),
-                )
-                .await;
+                let permit =
+                    tokio::time::timeout(Duration::from_secs(config.queue_seconds), wait).await;
                 let outcome = match permit {
                     Ok(Ok(_permit)) => {
                         // Do not drop in-progress database work on HTTP timeout. The worker owns
@@ -440,7 +541,7 @@ impl StatisticsService {
                         tracing::warn!(
                             event = "StatisticsAdmissionRejected",
                             reason = "permit_wait_failed",
-                            wait_limit_ms = 2000
+                            wait_limit_ms = config.queue_seconds * 1000
                         );
                         Err(Failure::busy())
                     }
@@ -449,26 +550,25 @@ impl StatisticsService {
                 if let Ok(body) = &outcome
                     && generation == s.generation
                     && s.config.enabled
-                    && body.len() <= s.config.max_entry_kib * 1024
                 {
-                    s.clock += 1;
-                    let accessed = s.clock;
-                    if let Some(old) = s.entries.insert(
-                        key.clone(),
-                        Entry {
-                            body: body.clone(),
-                            mode,
-                            created: deadline - Duration::from_secs(QUERY_SECONDS),
-                            accessed,
-                        },
-                    ) {
-                        s.bytes -= old.body.len();
+                    if body.len() > s.config.max_entry_kib * 1024 {
+                        s.oversized += 1;
+                    } else {
+                        s.clock += 1;
+                        let accessed = s.clock;
+                        Self::insert(
+                            &mut s,
+                            key.clone(),
+                            Entry {
+                                body: body.clone(),
+                                mode,
+                                created: started,
+                                accessed,
+                            },
+                        );
                     }
-                    Self::prune(&mut s);
                 }
-                if let Some(f) = s.flights.remove(&key) {
-                    f.sender.send_replace(Some(outcome));
-                }
+                s.finish(&key, outcome);
                 guard.armed = false;
                 drop(s);
                 drop(guard);
@@ -502,10 +602,10 @@ impl Drop for FlightGuard {
         if !self.armed {
             return;
         }
-        if let Some(f) = self.service.lock().flights.remove(&self.key) {
-            f.sender
-                .send_replace(Some(Err(Failure("statistics_failed", "统计计算已中断"))));
-        }
+        self.service.lock().finish(
+            &self.key,
+            Err(Failure("statistics_failed", "统计计算已中断")),
+        );
     }
 }
 
@@ -582,7 +682,7 @@ mod tests {
         assert!(parse_config(json!({"max_groups": 0})).is_err());
         assert!(parse_config(json!({"max_groups": 65537})).is_err());
         assert!(parse_config(json!({"max_entries":0})).is_err());
-        assert!(parse_config(json!({"max_entry_kib":9000})).is_err());
+        assert!(parse_config(json!({"max_entry_kib":32769})).is_err());
         assert!(parse_config(json!({"enabled":"false"})).is_err());
         assert!(parse_config(json!({"unexpected":1})).is_err());
     }
@@ -757,13 +857,111 @@ mod tests {
         assert_eq!(service.status()["in_flight"], 0);
         assert_eq!(service.status()["entries"], 0);
     }
+    #[tokio::test]
+    async fn live_admission_changes_drain_old_work_and_wake_queued_queries() {
+        let service = StatisticsService::new();
+        let mut config = CacheConfig {
+            concurrency: 1,
+            queue_size: 1,
+            per_user_in_flight: 2,
+            ..Default::default()
+        };
+        service.apply(config.clone(), 1);
+        let gate = Arc::new(Semaphore::new(0));
+        let mut jobs = Vec::new();
+        for key in ["a", "b"] {
+            let service = service.clone();
+            let gate = gate.clone();
+            jobs.push(tokio::spawn(async move {
+                service
+                    .execute(key.into(), 1, "realtime".into(), move |_| async move {
+                        gate.acquire().await.unwrap().forget();
+                        Ok(json!(1))
+                    })
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while service.status()["in_flight"] != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.status()["running"], 1);
+        config.concurrency = 2;
+        service.apply(config.clone(), 2);
+        assert_eq!(service.status()["running"], 2);
+        config.concurrency = 1;
+        service.apply(config, 3);
+        assert_eq!(service.status()["running"], 2);
+        gate.add_permits(2);
+        for job in jobs {
+            job.await.unwrap().unwrap();
+        }
+        assert_eq!(service.status()["running"], 0);
+    }
+
+    #[tokio::test]
+    async fn large_cache_indices_follow_hits_eviction_and_revision_changes() {
+        let service = StatisticsService::new();
+        let config = CacheConfig {
+            max_entries: 65536,
+            history_ttl_seconds: 86400,
+            ..Default::default()
+        };
+        service.apply(config.clone(), 1);
+        {
+            let mut s = service.lock();
+            for n in 1..=65536 {
+                s.clock = n;
+                StatisticsService::insert(
+                    &mut s,
+                    n.to_string(),
+                    Entry {
+                        body: Bytes::from_static(b"a"),
+                        mode: "history".into(),
+                        created: Instant::now(),
+                        accessed: n,
+                    },
+                );
+            }
+        }
+        let (_, hit) = service
+            .execute("1".into(), 1, "history".into(), |_| async {
+                panic!("expected cache hit")
+            })
+            .await
+            .unwrap();
+        assert_eq!(hit, "hit");
+        service
+            .execute("new".into(), 1, "history".into(), |_| async {
+                Ok(json!(1))
+            })
+            .await
+            .unwrap();
+        {
+            let s = service.lock();
+            assert!(s.entries.contains_key("1"));
+            assert!(!s.entries.contains_key("2"));
+            assert_eq!(
+                (s.bytes, s.lru.len(), s.expiry.len()),
+                (65536, 65536, 65536)
+            );
+        }
+        service.apply(config, 2);
+        let s = service.lock();
+        assert!(s.lru.is_empty() && s.expiry.is_empty() && s.entries.is_empty());
+    }
+
     #[test]
     fn expiration_uses_original_age_and_eviction_respects_capacity() {
         let service = StatisticsService::new();
         let mut s = service.lock();
         s.config.max_entries = 16;
         for n in 0..20 {
-            s.entries.insert(
+            StatisticsService::insert(
+                &mut s,
                 n.to_string(),
                 Entry {
                     body: Bytes::from_static(b"a"),
@@ -773,7 +971,8 @@ mod tests {
                 },
             );
         }
-        s.entries.insert(
+        StatisticsService::insert(
+            &mut s,
             "expired".into(),
             Entry {
                 body: Bytes::from_static(b"expired"),

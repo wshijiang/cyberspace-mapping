@@ -92,12 +92,21 @@ async fn statistics_cluster_slots_and_persisted_cache_revision() {
     }
     let config = CacheConfig {
         enabled: false,
+        concurrency: 3,
         ..Default::default()
     };
     let revision = crate::runtime_config::persist(&pool, NAMESPACE, 1, &config, "disable cache", 1)
         .await
         .unwrap();
     assert_eq!(revision, 2);
+    let mut slots = Vec::new();
+    for _ in 0..3 {
+        slots.push(ClusterSlot::acquire(&pool).await.unwrap());
+    }
+    assert!(ClusterSlot::acquire(&pool).await.is_err());
+    for slot in slots {
+        slot.release().await.unwrap();
+    }
     assert!(matches!(
         crate::runtime_config::persist(&pool, NAMESPACE, 1, &config, "stale", 1).await,
         Err(crate::runtime_config::PersistError::Conflict)
