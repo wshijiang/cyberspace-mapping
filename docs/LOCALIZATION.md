@@ -20,7 +20,7 @@
 
 ## 安装、预览与构建
 
-从 `network-mapping` 仓库根目录执行，要求 Python 3.10+：
+从 `cyberspace-mapping` 仓库根目录执行，要求 Python 3.10+：
 
 ```sh
 python3 -m venv .venv-docs

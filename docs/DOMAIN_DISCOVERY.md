@@ -45,7 +45,7 @@
 
 ### 命令行
 
-`network_mapping_server domain-scope list [--json]`、`show <ID>`、`run <ID> [--module <M>…]`、`roots <ID> [--status S]`、`wordlists`。仅需 PostgreSQL；`run` 只排队作业，由运行中的服务器执行并写入审计（`actor=cli`）。
+`cyberspace-mapping-server domain-scope list [--json]`、`show <ID>`、`run <ID> [--module <M>…]`、`roots <ID> [--status S]`、`wordlists`。仅需 PostgreSQL；`run` 只排队作业，由运行中的服务器执行并写入审计（`actor=cli`）。
 
 ### 调度
 
@@ -109,10 +109,10 @@
 | 单条系统线索或 Web 技术栈证据摘录 `evidence_excerpt_bytes` | 1,024 字节 | 128–4,096 字节 |
 
 ```sh
-network_mapping_server --config ./config.toml limits show
-network_mapping_server --config ./config.toml limits set --ct-response-mib 48 --ct-certificates 1500 --ct-concurrency 8 --change-reason '扩大域名发现快照'
-network_mapping_server --config ./config.toml limits reset
-docker compose exec server /opt/network-mapping/bin/network_mapping_server --config-source env limits show
+cyberspace-mapping-server --config ./config.toml limits show
+cyberspace-mapping-server --config ./config.toml limits set --ct-response-mib 48 --ct-certificates 1500 --ct-concurrency 8 --change-reason '扩大域名发现快照'
+cyberspace-mapping-server --config ./config.toml limits reset
+docker compose exec server /opt/network-mapping/bin/cyberspace-mapping-server --config-source env limits show
 ```
 
 每个作业在首次领取时固定上限，重试沿用该快照。新设置对后续领取的作业和后续技术证据处理生效。完成结果仍可按作业查询。需要用更高预算重新发现时，新建或强制刷新作业，仍受现有冷却约束。

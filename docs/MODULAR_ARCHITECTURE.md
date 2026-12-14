@@ -2,7 +2,7 @@
 
 [文档中心](README.md) · [实现规格与接入步骤](MODULE_RUNTIME_IMPLEMENTATION.md) · [可运行原型](examples/modular-hot-update/README.md)
 
-本文基于 `network_mapping_server` 0.1.27 的现有服务端代码设计。目标是让业务模块逐步独立开发、测试和部署，更新部分业务时保持 API 入口、登录会话和扫描器通信可用。
+本文基于 `cyberspace-mapping-server` 0.1.27 的现有服务端代码设计。目标是让业务模块逐步独立开发、测试和部署，更新部分业务时保持 API 入口、登录会话和扫描器通信可用。
 
 **建议采用：Cargo workspace 模块化 + 稳定 API 内核 + 可替换业务 worker + 版本化配置。** 第一阶段仍可单进程部署；按更新频率与负载逐步把 worker 拆成进程。配置热更新、业务代码替换和内核滚动升级是三条不同的发布路径。
 

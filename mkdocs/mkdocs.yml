@@ -1,5 +1,5 @@
 site_name: Cyberspace Mapping 文档（实验性）
-site_description: 网络测绘系统技术文档
+site_description: Cyberspace Mapping Server 实验性项目文档
 site_url: https://docs.abdc.world/s/
 
 docs_dir: ../docs

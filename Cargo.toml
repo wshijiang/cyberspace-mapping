@@ -3,9 +3,12 @@ members = [".", "crates/nm-module-runtime", "crates/nm-report-renderer"]
 resolver = "3"
 
 [package]
-name = "network_mapping_server"
+name = "cyberspace-mapping-server"
 version = "0.1.31"
+default-run = "cyberspace-mapping-server"
 edition = "2024"
+description = "Cyberspace Mapping Server (experimental)"
+homepage = "https://docs.abdc.world/s/"
 
 [dependencies]
 nm-module-runtime = { path = "crates/nm-module-runtime" }

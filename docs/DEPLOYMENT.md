@@ -19,6 +19,12 @@ ThreatFox 持续更新使用 API；JSON/CSV/ZIP 历史文件由管理员离线�
 
 [部署方式与安装顺序](#部署方式与安装顺序) · [准备环境](#准备环境) · [文件布局](#文件布局) · [数据库](#数据库) · [配置](#配置) · [首次启动](#首次启动) · [服务托管](#服务托管) · [升级与恢复](#升级与恢复) · [验收与排障](#验收与排障)
 
+## 从旧名称升级
+
+主程序改为 `cyberspace-mapping-server`。原生构建保留 `network_mapping_server`，归档和容器内的旧命令指向同一程序。已有 systemd 部署可沿用原单元名并更新其 ExecStart；新安装启用 `cyberspace-mapping-server.service` 时提供旧名别名。若旧单元已经存在，请沿用原单元或先停用并备份原单元，再切换到新单元，避免启动两份服务。
+
+保留原服务账户、配置目录、数据库、索引、Compose 项目名和卷。前端默认目录改为 `../cyberspace-mapping-vue/dist`。新旧默认目录仅在指定目录不存在时互相回退，自定义目录保持原值。首次升级前，给飞书关键词白名单增加 `Cyberspace Mapping`，并检查 Syslog 接收规则是否接受新的默认应用名 `cyberspace-mapping`。
+
 ## 0.1.31 升级前置
 
 本次配套控制台 0.1.25、扫描器 0.1.22（Worker IPC 3）。自 0.1.30 升级仅涉及幂等增量 PG 迁移（搜索新鲜度 outbox、数据导出/导入、联测、Syslog 转发等新增表与配置段，未配置时零行为变化），未引入 ES 投影结构变更，无需重建索引；仍须停服备份后升级。来自 0.1.30 之前版本的部署须先显式选择 `--rebuild-transport-mode new-index`（全新目标索引）或 `in-place`（先克隆备份再删除旧投影）完成传输端点重建，完成后按需重建分析快照，再恢复写入。详细发布状态、升级及回滚次序见[配套发布指南](RELEASING.md)与[端点迁移步骤](SERVICE_PROTOCOLS.md#存储升级与回滚)。
@@ -77,10 +83,10 @@ PG/ES 通常仅对服务端网络开放，扫描节点不需要直接连接存�
 源码构建命令在对应仓库目录执行：
 
 ```sh
-# network-mapping/
-cargo build --locked --release --bin network_mapping_server
+# cyberspace-mapping/
+cargo build --locked --release --bin cyberspace-mapping-server
 
-# network-mapping-vue/
+# cyberspace-mapping-vue/
 pnpm install --frozen-lockfile
 pnpm build
 ```
@@ -101,7 +107,7 @@ sudo install -d -o root -g root -m 0755 /opt/network-mapping/network-mapping /op
 ```text
 /opt/network-mapping/
 ├── network-mapping/
-│   ├── network_mapping_server
+│   ├── cyberspace-mapping-server
 │   ├── source/database/       init.sql、查询 SQL 和迁移文件
 │   ├── source/maxmind/        可选 MMDB 文件
 │   └── templates/            服务端模板及邮件模板
@@ -122,18 +128,18 @@ sudo install -d -o root -g root -m 0755 /opt/network-mapping/network-mapping /op
 源码首次安装时，从服务端仓库执行（相邻前端已完成构建）：
 
 ```sh
-sudo install -m 0755 target/release/network_mapping_server /opt/network-mapping/network-mapping/network_mapping_server
+sudo install -m 0755 target/release/cyberspace-mapping-server /opt/network-mapping/network-mapping/cyberspace-mapping-server
 sudo install -d -m 0755 /opt/network-mapping/network-mapping/source
 sudo cp -a source/database source/open_source_projects.json /opt/network-mapping/network-mapping/source/
 sudo cp -a templates /opt/network-mapping/network-mapping/
-sudo cp -a ../network-mapping-vue/dist /opt/network-mapping/network-mapping-vue/
-sudo install -m 0644 network-mapping-server.service /opt/network-mapping/network-mapping/network-mapping-server.service
+sudo cp -a ../cyberspace-mapping-vue/dist /opt/network-mapping/network-mapping-vue/
+sudo install -m 0644 cyberspace-mapping-server.service /opt/network-mapping/network-mapping/cyberspace-mapping-server.service
 sudo install -o root -g network-mapping -m 0640 config.toml /etc/network-mapping/config.toml
 ```
 
 上述配置复制只用于首次安装；填写后再启动。已有环境升级应保留原配置、长期密钥和数据库连接参数。
 
-下载归档及同名 `.tar.gz.sha256` 后，在下载目录执行 `sha256sum --check <归档文件名>.sha256`，检查架构与 `BUILD-INFO`，再解压。归档外层是版本目录，内部的 `network-mapping/` 和 `network-mapping-vue/` 对应上图两个目录；不要多嵌套一层版本目录。GNU/musl 目标按实际运行库选择，最终以 `./network_mapping_server --version` 能在目标主机运行作为基础检查。
+下载归档及同名 `.tar.gz.sha256` 后，在下载目录执行 `sha256sum --check <归档文件名>.sha256`，检查架构与 `BUILD-INFO`，再解压。归档外层是版本目录，内部的 `network-mapping/` 和 `network-mapping-vue/` 对应上图两个目录；不要多嵌套一层版本目录。GNU/musl 目标按实际运行库选择，最终以 `./cyberspace-mapping-server --version` 能在目标主机运行作为基础检查。
 
 复制配置后设置为 `root:network-mapping`、`0640`；证书链和私钥也必须允许该服务用户读取。代码和前端目录保持管理员所有，只给服务用户读取/执行权限。
 
@@ -348,7 +354,7 @@ SMTP、平台报告、pgBackRest 备份等功能按需配置，分别见[健康�
 
 ```sh
 cd /opt/network-mapping/network-mapping
-sudo -u network-mapping ./network_mapping_server --config /etc/network-mapping/config.toml
+sudo -u network-mapping ./cyberspace-mapping-server --config /etc/network-mapping/config.toml
 ```
 
 启动会先检查 TLS 开关与监听地址，再检查其他配置、连接 PG、执行初始化 SQL、校验 ES 存储及加载运行策略，最后按开关加载 TLS 并绑定 HTTPS 或回环 HTTP 端口。前端文件缺失只产生警告，服务可能仍能启动，因此需要单独验收页面。
@@ -358,8 +364,8 @@ sudo -u network-mapping ./network_mapping_server --config /etc/network-mapping/c
 也可使用 CLI 在已有初始化结构中创建或管理账号：
 
 ```sh
-sudo -u network-mapping ./network_mapping_server --config /etc/network-mapping/config.toml user create operator --role admin
-sudo -u network-mapping ./network_mapping_server --config /etc/network-mapping/config.toml user password set admin
+sudo -u network-mapping ./cyberspace-mapping-server --config /etc/network-mapping/config.toml user create operator --role admin
+sudo -u network-mapping ./cyberspace-mapping-server --config /etc/network-mapping/config.toml user password set admin
 ```
 
 密码交互输入。若自动管理员名称不同，替换最后一个用户名。CLI 同样加载并校验配置，详见[用户管理](USER_MANAGEMENT_CLI.md)。
@@ -389,12 +395,12 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' http://127.0.0.1:9
 
 ## 服务托管
 
-首次验收通过后，停止前台进程，再交由 systemd，避免端口冲突。仓库中的 [`network-mapping-server.service`](../network-mapping-server.service) 对应上面的用户和目录布局；自定义路径时同步修改 `WorkingDirectory`、`ExecStart` 和 TOML。
+首次验收通过后，停止前台进程，再交由 systemd，避免端口冲突。仓库中的 [`cyberspace-mapping-server.service`](../cyberspace-mapping-server.service) 对应上面的用户和目录布局；自定义路径时同步修改 `WorkingDirectory`、`ExecStart` 和 TOML。
 
 ```ini
-# /etc/systemd/system/network-mapping-server.service
+# /etc/systemd/system/cyberspace-mapping-server.service
 [Unit]
-Description=Cyberspace Mapping Server
+Description=Cyberspace Mapping Server (experimental)
 After=network-online.target
 Wants=network-online.target
 
@@ -403,13 +409,14 @@ Type=simple
 User=network-mapping
 Group=network-mapping
 WorkingDirectory=/opt/network-mapping/network-mapping
-ExecStart=/opt/network-mapping/network-mapping/network_mapping_server --config /etc/network-mapping/config.toml
+ExecStart=/opt/network-mapping/network-mapping/cyberspace-mapping-server --config /etc/network-mapping/config.toml
 Restart=on-failure
 RestartSec=5
 UMask=0027
 
 [Install]
 WantedBy=multi-user.target
+Alias=network-mapping-server.service
 ```
 
 数据库可在本机或远端，因此示例不硬编码 `Requires=postgresql.service`。依赖尚未就绪时进程失败并按配置重试；这不代表数据库和 ES 已完成初始化。路径与执行规则见 systemd 官方 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) 和 [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)。
@@ -417,11 +424,11 @@ WantedBy=multi-user.target
 以系统管理员身份安装 unit 后执行：
 
 ```sh
-sudo install -m 0644 network-mapping-server.service /etc/systemd/system/network-mapping-server.service
+sudo install -m 0644 cyberspace-mapping-server.service /etc/systemd/system/cyberspace-mapping-server.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now network-mapping-server
-sudo systemctl status network-mapping-server
-sudo journalctl -u network-mapping-server -n 100 --no-pager
+sudo systemctl enable --now cyberspace-mapping-server
+sudo systemctl status cyberspace-mapping-server
+sudo journalctl -u cyberspace-mapping-server -n 100 --no-pager
 ```
 
 修改 unit 后先 `daemon-reload` 再重启；修改启动配置后需重启服务。命令含义见 [systemctl](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html)。首次自动管理员若在 systemd 下创建，标准输出可能进入 journal，应按凭据管理要求限制日志访问。
@@ -431,7 +438,7 @@ sudo journalctl -u network-mapping-server -n 100 --no-pager
 1. 记录当前二进制/镜像、前端提交、配置和运行策略；核对目标版本的迁移与协议变化。先在隔离环境用备份验证启动和恢复。
 2. 暂停自动任务和新任务分配，让活动扫描及待上传批次完成；需要中断时保留扫描端全部状态。扫描端停机应使用 SIGINT。
 3. 在无写入的维护窗口，保存配对的 PG 备份与 ES 快照，以及 TOML/env、`encrypt_key`、Pepper、TLS 和诊断数据。PG 备份见[备份指南](PGBACKREST_BACKUP.md)，ES 及回执一致性见[存储指南](ELASTICSEARCH.md)。
-4. 原生部署先 `sudo systemctl stop network-mapping-server`，替换完整二进制、SQL、模板与匹配的前端，不覆盖环境配置。Docker 按[容器升级流程](DOCKER.md#升级与恢复)操作，保持项目名和卷不变。
+4. 原生部署先 `sudo systemctl stop cyberspace-mapping-server`，替换完整二进制、SQL、模板与匹配的前端，不覆盖环境配置。Docker 按[容器升级流程](DOCKER.md#升级与恢复)操作，保持项目名和卷不变。
 5. 先启动服务端，检查自动 DDL、ES、登录及历史数据，再逐批恢复扫描节点。验证一次注册身份恢复、授权任务、上传、搜索与后台投影，最后恢复自动任务。
 
 程序启动会升级数据库；替换旧二进制或旧镜像不会撤销 DDL。只有确认数据库/schema 与协议向后兼容时才直接切回旧程序。需要数据恢复时停止所有写入，以同一个维护边界恢复 PG、ES 和长期密钥；仅恢复一侧会导致回执/事实不一致。不要通过删除 ES 索引、初始化空库或重新生成密钥排除升级错误。

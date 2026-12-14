@@ -55,7 +55,7 @@ pub(super) fn http_client(proxy: &ProxyConfig) -> std::result::Result<Client, So
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(20))
-                .user_agent("NetworkMapping/1.0 certificate-discovery"),
+                .user_agent("CyberspaceMapping/1.0 certificate-discovery"),
         )
         .map_err(SourceError::from)?
         .build()

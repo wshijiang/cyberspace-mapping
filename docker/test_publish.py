@@ -33,7 +33,7 @@ exit 1
                 path.write_text(text)
                 path.chmod(0o755)
             environment = dict(os.environ, PATH=str(directory)+os.pathsep+os.environ['PATH'],
-                               IMAGE='ghcr.io/example/network-mapping-server', VERSION='1.2.3',
+                               IMAGE='ghcr.io/example/cyberspace-mapping-server', VERSION='1.2.3',
                                REVISION='a'*40, COMPONENT='server', GITHUB_REF='refs/tags/v1.2.3',
                                GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', REGISTRY_CASE=case,
                                WRITE_MARKER=str(marker))

@@ -61,7 +61,7 @@ COPY docs/examples/product-rules-fixtures.json ./docs/examples/product-rules-fix
 RUN cargo fmt --all --check
 RUN cargo clippy --locked --workspace --all-targets
 RUN cargo test --locked --workspace --all-targets
-RUN cargo build --locked --workspace --release && mkdir /out && install -m 0755 target/release/network_mapping_server /out/network_mapping_server
+RUN cargo build --locked --workspace --release && mkdir /out && install -m 0755 target/release/cyberspace-mapping-server /out/cyberspace-mapping-server
 RUN printf 'rust=%s\n' "$(rustc --version | cut -d ' ' -f 2)" > /out/rust-build-info
 
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS runtime
@@ -70,7 +70,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && install -d -o 10001 -g 10001 /var/lib/network-mapping /var/lib/network-mapping/maxmind /var/lib/network-mapping/scanner-diagnostics /var/lib/network-mapping/data-import /var/lib/network-mapping/data-export /var/log/network-mapping \
     && install -d -m 0700 -o 10001 -g 10001 /var/lib/network-mapping/intel-cache
 WORKDIR /opt/network-mapping
-COPY --from=rust-builder /out/network_mapping_server ./bin/network_mapping_server
+COPY --from=rust-builder /out/cyberspace-mapping-server ./bin/cyberspace-mapping-server
+RUN ln -s cyberspace-mapping-server ./bin/network_mapping_server
 COPY --chmod=0555 docker/healthcheck.sh ./bin/healthcheck
 COPY source/database ./source/database
 COPY source/open_source_projects.json ./source/open_source_projects.json
@@ -86,7 +87,7 @@ EXPOSE 9999
 ENV SERVER_TLS_NAME=localhost NM_DEPLOYMENT=docker
 # /healthz reports cached PostgreSQL/Elasticsearch readiness without diagnostics.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 CMD ["/opt/network-mapping/bin/healthcheck"]
-ENTRYPOINT ["/opt/network-mapping/bin/network_mapping_server"]
+ENTRYPOINT ["/opt/network-mapping/bin/cyberspace-mapping-server"]
 CMD ["--config-source", "env"]
 
 FROM runtime AS server-only
@@ -94,7 +95,7 @@ USER root
 ARG VERSION=development
 ARG REVISION=unknown
 ARG TARGETARCH
-LABEL org.opencontainers.image.title="network-mapping-server" \
+LABEL org.opencontainers.image.title="cyberspace-mapping-server" \
       org.opencontainers.image.source="https://github.com/wshijiang/network-mapping" \
       org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.revision=$REVISION
@@ -113,12 +114,12 @@ ARG REVISION=unknown
 ARG FRONTEND_REVISION=unknown
 ARG FRONTEND_VERSION=unknown
 ARG TARGETARCH
-LABEL org.opencontainers.image.title="network-mapping-server" \
+LABEL org.opencontainers.image.title="cyberspace-mapping-server" \
       org.opencontainers.image.source="https://github.com/wshijiang/network-mapping" \
       org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.revision=$REVISION \
-      io.network-mapping.frontend.revision=$FRONTEND_REVISION \
-      io.network-mapping.frontend.version=$FRONTEND_VERSION
+      io.cyberspace-mapping.frontend.revision=$FRONTEND_REVISION \
+      io.cyberspace-mapping.frontend.version=$FRONTEND_VERSION
 RUN printf 'server-version=%s\nserver-commit=%s\nfrontend-version=%s\nfrontend-commit=%s\narchitecture=%s\n' "$VERSION" "$REVISION" "$FRONTEND_VERSION" "$FRONTEND_REVISION" "$TARGETARCH" > BUILD-INFO \
     && cat rust-build-info frontend-build-info >> BUILD-INFO \
     && rm rust-build-info frontend-build-info

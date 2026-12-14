@@ -5,7 +5,7 @@
 管理员可通过 Web 管理端或服务器 CLI 上传/指定 CSV 文件，将**外部资产端点数据**（ip、port、protocol、service、banner、OS、Web 技术、网页标题、ASN/位置等）批量导入现有 Elasticsearch 资产库。导入观察复用扫描结果写入管道（`result_ingest`），导入完成后可在资产搜索/详情中直接查看，并自动参与投影、OS/Web 检测、分析与威胁情报标注。
 
 - Web 入口：侧边栏「**数据管理 → 导入**」（`/data/import`，仅管理员）。
-- CLI 入口：`network_mapping_server import …`（与 `intel import` 同级）。
+- CLI 入口：`cyberspace-mapping-server import …`（与 `intel import` 同级）。
 - 设计稿见工作区 `DATA_IMPORT_PLAN.md`。
 
 ## 架构与复用
@@ -78,19 +78,19 @@
 
 ```bash
 # 本地头部检查（无需数据库）；退出码 0=可直接导入，2=需要映射
-network_mapping_server import check assets.csv [--json]
+cyberspace-mapping-server import check assets.csv [--json]
 
 # 创建导入任务（由运行中的服务器执行）
-network_mapping_server import run assets.csv --admin admin \
+cyberspace-mapping-server import run assets.csv --admin admin \
     [-m ip:主机地址 -m port:端口号 -m protocol:协议类型 -m observed_at:时间] \
     [--batch-size 1000] [--concurrency 2] [--on-invalid skip|abort] \
     [--overwrite] [--dry-run] [--fast] [--wait]
 
-network_mapping_server import list [--status importing] [--json]
-network_mapping_server import status <TASK_ID> [--json]
-network_mapping_server import pause  <TASK_ID> --admin admin
-network_mapping_server import resume <TASK_ID> --admin admin [--batch-size N] [--concurrency N]
-network_mapping_server import cancel <TASK_ID> --admin admin
+cyberspace-mapping-server import list [--status importing] [--json]
+cyberspace-mapping-server import status <TASK_ID> [--json]
+cyberspace-mapping-server import pause  <TASK_ID> --admin admin
+cyberspace-mapping-server import resume <TASK_ID> --admin admin [--batch-size N] [--concurrency N]
+cyberspace-mapping-server import cancel <TASK_ID> --admin admin
 ```
 
 - `-m/--header-mapping internal:file`（可重复）：把文件头部映射为内部头部。clap 短选项为单字符，`-hm` 不可用，故用 `-m`（服务器 CLI 全局短选项仅 `-d`/`-v`，无冲突）。

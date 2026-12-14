@@ -3,7 +3,7 @@
 联测在用户搜索资产时，按调用策略选择外部网络空间测绘平台（**奇安信 Hunter 鹰图、360 Quake、FOFA、Shodan**）发起查询，将结果与本地资产库**聚合去重**后返回，并按策略写入现有 Elasticsearch 资产库。Web 管理端与服务器 CLI 功能对等。
 
 - 导航：**数据管理 → 联测**（`/data/federation`，管理员）
-- CLI：`network_mapping_server federation …`
+- CLI：`cyberspace-mapping-server federation …`
 
 ## 工作原理
 
@@ -97,19 +97,19 @@ Web「策略」tab 与 CLI `federation policy set` 读写同一行，乐观并�
 ## CLI
 
 ```bash
-network_mapping_server federation source list [--json]
-network_mapping_server federation source add --kind hunter --name 鹰图 --api-key - --enabled --admin admin
-network_mapping_server federation source update <ID> [--window-days 45 | --window-follow | --window-none] --admin admin
-network_mapping_server federation source remove <ID> --admin admin
-network_mapping_server federation source test <ID> [--json]      # 本地出站 HTTP
-network_mapping_server federation policy show [--json]
-network_mapping_server federation policy set --dispatch-mode priority --preferred-source <ID> --max-platforms 2 --max-requests 24 --admin admin
-network_mapping_server federation run 'ip = "192.0.2.1"' --wait --admin admin
-network_mapping_server federation run 'ip = "192.0.2.1"' --source <ID> --no-persist --admin admin
-network_mapping_server federation run 'ip = "192.0.2.1"' --all-sources --no-persist --admin admin
-network_mapping_server federation runs [--status running] [--json]
-network_mapping_server federation status <RUN_ID> [--json]
-network_mapping_server federation cancel <RUN_ID> --admin admin
+cyberspace-mapping-server federation source list [--json]
+cyberspace-mapping-server federation source add --kind hunter --name 鹰图 --api-key - --enabled --admin admin
+cyberspace-mapping-server federation source update <ID> [--window-days 45 | --window-follow | --window-none] --admin admin
+cyberspace-mapping-server federation source remove <ID> --admin admin
+cyberspace-mapping-server federation source test <ID> [--json]      # 本地出站 HTTP
+cyberspace-mapping-server federation policy show [--json]
+cyberspace-mapping-server federation policy set --dispatch-mode priority --preferred-source <ID> --max-platforms 2 --max-requests 24 --admin admin
+cyberspace-mapping-server federation run 'ip = "192.0.2.1"' --wait --admin admin
+cyberspace-mapping-server federation run 'ip = "192.0.2.1"' --source <ID> --no-persist --admin admin
+cyberspace-mapping-server federation run 'ip = "192.0.2.1"' --all-sources --no-persist --admin admin
+cyberspace-mapping-server federation runs [--status running] [--json]
+cyberspace-mapping-server federation status <RUN_ID> [--json]
+cyberspace-mapping-server federation cancel <RUN_ID> --admin admin
 ```
 
 除 `source test` 外仅需 PostgreSQL；run 由运行中的服务器执行（CLI 创建 pending，worker 认领）。`--api-key -` 从 stdin 读取凭据。重复 `--source` 可选择多个源。策略可用 `--clear-preferred-source` 清除首选，或用 `--run-timeout` 调整请求总时限。

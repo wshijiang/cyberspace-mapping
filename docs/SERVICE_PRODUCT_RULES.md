@@ -92,11 +92,11 @@ Pupy 的匹配范围限于公开样本中的叶证书。WithSecure C3 的匹配�
 ## 导出、校验和启用
 
 ```bash
-network_mapping_server product-rules export > builtin-product-rules.json
+cyberspace-mapping-server product-rules export > builtin-product-rules.json
 cp builtin-product-rules.json product-rules.json
 # 修改 product-rules.json，并增加 ruleset_revision
-network_mapping_server product-rules validate --file product-rules.json --against builtin-product-rules.json
-network_mapping_server product-rules test --file product-rules.json --fixtures docs/examples/product-rules-fixtures.json
+cyberspace-mapping-server product-rules validate --file product-rules.json --against builtin-product-rules.json
+cyberspace-mapping-server product-rules test --file product-rules.json --fixtures docs/examples/product-rules-fixtures.json
 ```
 
 三个子命令可离线运行。省略 `--file` 时校验或回放内置包。在后续修改时，`--against` 使用上一份实际启用的规则包。离线校验输出修订号、条数和原始文件字节的 SHA-256。Web 导入会规范化 JSON，数据库保存规范化后的完整包及摘要，核对运行摘要时应下载对应的已发布包。修改文件内容时应增加修订号，包括回退到先前条件的情况。

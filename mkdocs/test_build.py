@@ -46,6 +46,11 @@ class QuietHandler(SimpleHTTPRequestHandler):
 
 
 class DocumentationBuildTests(unittest.TestCase):
+    def test_readme_links_to_published_documentation(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertNotRegex(readme, r"\]\((?:[.]/)?docs/[^)]*[.]md")
+        self.assertIn("https://docs.abdc.world/", readme)
+
     opener = build_opener(ProxyHandler({}))  # Loopback HTTP must stay local.
 
     def request(self, url):

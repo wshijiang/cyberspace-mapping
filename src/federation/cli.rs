@@ -1,4 +1,4 @@
-//! 服务器 CLI：`network_mapping_server federation …`。
+//! 服务器 CLI：`cyberspace-mapping-server federation …`。
 //!
 //! 除 `source test`（本地出站 HTTP）外仅需 PostgreSQL；run 由运行中的服务器执行。
 //! 凭据支持 `--api-key -` 从 stdin 读取，避免 shell 历史泄露。

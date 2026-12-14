@@ -1,4 +1,4 @@
-//! 服务器 CLI：`network_mapping_server import …`。
+//! 服务器 CLI：`cyberspace-mapping-server import …`。
 //!
 //! `check` 纯本地（无需数据库）；其余命令直连 PostgreSQL 创建/管理任务，
 //! 由运行中的服务器 worker 执行（与 Web 共用任务模型）。

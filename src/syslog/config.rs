@@ -261,7 +261,7 @@ impl Default for SyslogConfig {
         Self {
             enabled: false,
             facility: Facility::Local0,
-            app_name: "network-mapping".to_owned(),
+            app_name: "cyberspace-mapping".to_owned(),
             min_level: MinLevel::Info,
             forward_audit_events: true,
             forward_access_logs: true,

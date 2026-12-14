@@ -52,7 +52,7 @@ pub(super) fn http_builder(host: &str) -> reqwest::ClientBuilder {
         }))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .user_agent("NetworkMapping/1.0 threat-intelligence")
+        .user_agent("CyberspaceMapping/1.0 threat-intelligence")
 }
 pub(super) fn transport_error(error: reqwest::Error) -> Error {
     use std::error::Error as _;

@@ -37,7 +37,7 @@ file = ""
 
 [frontend]
 # Vite 生产构建目录；相对路径以本配置文件所在目录为基准
-directory = "../network-mapping-vue/dist"
+directory = "../cyberspace-mapping-vue/dist"
 # 省略时使用数据库配置，初始默认 bundled。需拆分时可明确覆盖。
 # mode = "external"
 # api_origin = "https://api.example.com" # 留空使用前端服务器转发

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import latest
 
 
-IMAGE = 'ghcr.io/example/network-mapping-server'
+IMAGE = 'ghcr.io/example/cyberspace-mapping-server'
 REVISION = 'a' * 40
 
 
@@ -28,7 +28,7 @@ class MemoryRegistry:
         manifests = []
         for arch in ['amd64', 'arm64']:
             config = self.blob({'os': 'linux', 'architecture': arch, 'config': {'Labels': {
-                'org.opencontainers.image.title': 'network-mapping-server',
+                'org.opencontainers.image.title': 'cyberspace-mapping-server',
                 'org.opencontainers.image.version': version,
                 'org.opencontainers.image.revision': revision}}})
             runtime = self.blob({'config': config, 'layers': []})
@@ -182,7 +182,7 @@ class PromotionTests(unittest.TestCase):
 class RegistryTests(unittest.TestCase):
     def registry(self):
         registry = object.__new__(latest.Registry)
-        registry.repository = 'example/network-mapping-server'
+        registry.repository = 'example/cyberspace-mapping-server'
         registry.token = 'test-only'
         return registry
 

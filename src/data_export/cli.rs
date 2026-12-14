@@ -1,4 +1,4 @@
-//! 服务器 CLI：`network_mapping_server export …`。
+//! 服务器 CLI：`cyberspace-mapping-server export …`。
 //!
 //! 仅需 PostgreSQL，任务由运行中的服务器 worker 执行（与 Web 共用任务模型）。
 //! CLI 可创建/查看/取消任务；**文件下载仅 Web 端提供**，CLI 只展示文件信息。

@@ -31,8 +31,8 @@
 在服务端机器上使用有权读取服务端配置、访问数据库的本地操作系统账号。先读取当前授权版本，再提交完整的新授权。例如：
 
 ```sh
-network_mapping_server --config config.toml user access show alice
-network_mapping_server --config config.toml user access set alice \
+cyberspace-mapping-server --config config.toml user access show alice
+cyberspace-mapping-server --config config.toml user access set alice \
   --role read-only --expected-version 0 --policy alice-access.json \
   --reason '调整为结果只读'
 ```

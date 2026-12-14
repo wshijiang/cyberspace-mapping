@@ -124,13 +124,13 @@ Worker IPC 升为 **3**。升级时先暂停分配并排空旧 generation 的任
 迁移到新索引：在配置中填写全新的 execution/current 索引名，保留旧索引供回滚。
 
 ```sh
-network_mapping_server --config config.toml --rebuild-transport-endpoints --rebuild-transport-mode new-index
+cyberspace-mapping-server --config config.toml --rebuild-transport-endpoints --rebuild-transport-mode new-index
 ```
 
 原地重建：使用配置中的 execution/current 索引名称。对已存在的两个旧投影先添加写入块并分别克隆到 `transport-rebuild-backup-<运行 ID>-execution`、`transport-rebuild-backup-<运行 ID>-current`，等待备份主分片可用、冻结备份写入并持久化备份 UUID，**两个备份均完成后才删除旧投影**，再以相同名称创建并重建。备份失败时旧投影不会删除；只读备份索引不会自动删除，保留供人工检查或恢复。克隆要求源索引为 green 且有足够磁盘空间，不满足时命令会失败。原始 observation/DNS 索引不删除。中断期间需要继续停服，用同一模式续跑。存在未完成的原地重建时，普通服务启动会提示续跑并退出，避免使用半成品投影。
 
 ```sh
-network_mapping_server --config config.toml --rebuild-transport-endpoints --rebuild-transport-mode in-place
+cyberspace-mapping-server --config config.toml --rebuild-transport-endpoints --rebuild-transport-mode in-place
 ```
 
 两种模式重建的内容相同。能修改配置并接受新索引名时优先用 `new-index`：旧索引原样保留，也无需克隆备份。`in-place` 只用于必须维持原配置名称的情况；它需要额外克隆和磁盘空间，随后会删除原名索引，旧数据保存在备份索引中。
@@ -138,7 +138,7 @@ network_mapping_server --config config.toml --rebuild-transport-endpoints --rebu
 完成后按需重建分析快照：
 
 ```sh
-network_mapping_server --config config.toml --rebuild-analytics-snapshots
+cyberspace-mapping-server --config config.toml --rebuild-analytics-snapshots
 ```
 
 重建持有与服务互斥的存储锁，按 PG 中的 IP 执行读取 ES 现存事实并重建 execution/current 投影，PG 提供任务归属、执行状态和当前标签。**不做 PG/ES 数据对账**：不读取上传回执，不比较 PG/ES 总数、批次数量、事实校验和或数据指纹。历史回执、附带 DNS 批次、过期回执引用和校验和差异不会阻断重建。ES 数量仅用于进度显示，实际重放持续到分页结束，不以预计数量作为停止或失败条件。若原始事实缺失，新投影可能少于旧投影；`in-place` 的旧投影仍保存在备份索引中，可用于人工检查或回退。
@@ -388,9 +388,9 @@ Web 入口为「扫描器 → 配置 → JARM 主动采集」，可修改 `enabl
 
 ```bash
 # 使用实际扫描器 UUID 替换 <ID>；可在命令前指定 --config /path/to/config.toml。
-network_mapping_server scanner-config show <ID>
-network_mapping_server scanner-config set-jarm <ID> --enabled true --concurrency 4 --probe-timeout-seconds 3 --max-stage-seconds 60 --change-reason "授权资产盘点"
-network_mapping_server scanner-config set-jarm <ID> --enabled false --change-reason "暂停额外 TLS 握手"
+cyberspace-mapping-server scanner-config show <ID>
+cyberspace-mapping-server scanner-config set-jarm <ID> --enabled true --concurrency 4 --probe-timeout-seconds 3 --max-stage-seconds 60 --change-reason "授权资产盘点"
+cyberspace-mapping-server scanner-config set-jarm <ID> --enabled false --change-reason "暂停额外 TLS 握手"
 ```
 
 `set-jarm` 仅修改给出的字段，保留其他 JARM 参数和网页抓取、端口扫描等配置；不传任何修改字段会报错。参数范围与 Web 相同，`--enabled` 必须显式传 `true` 或 `false`，变更原因最多 500 个字符。每次成功更新都在同一事务中写入新修订、历史与审计；如果 Web 或另一个 CLI 已先修改配置，则报修订冲突并退出，不覆盖并发更新。`show` 可核对当前文档和修订；现有 `set-web-content` 命令继续可用。

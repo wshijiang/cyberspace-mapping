@@ -429,7 +429,7 @@ pub(crate) async fn export_audit_events(
         .insert_header(("Content-Type", "text/csv; charset=utf-8"))
         .insert_header((
             "Content-Disposition",
-            "attachment; filename=network-mapping-audit.csv",
+            "attachment; filename=cyberspace-mapping-audit.csv",
         ))
         .body(csv)
 }

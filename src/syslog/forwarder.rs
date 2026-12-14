@@ -612,7 +612,7 @@ pub async fn send_test(
         severity: Severity::Info,
         msgid: "Test",
         sd: vec![("purpose".to_owned(), "connectivity-test".to_owned())],
-        text: "network-mapping syslog connectivity test".to_owned(),
+        text: "cyberspace-mapping syslog connectivity test".to_owned(),
     };
     let max_bytes = if target.protocol == Protocol::Udp {
         UDP_MAX_BYTES

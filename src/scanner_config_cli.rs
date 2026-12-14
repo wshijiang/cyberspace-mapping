@@ -1,4 +1,4 @@
-//! 服务器 CLI：`network_mapping_server scanner-config …`。
+//! 服务器 CLI：`cyberspace-mapping-server scanner-config …`。
 //!
 //! 管理扫描器运行时配置中的网页内容富化和 JARM 主动采集参数，
 //! 与 Web 控制台「扫描器配置」写入同一份 `scanner_runtime_configuration`

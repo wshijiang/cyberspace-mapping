@@ -186,7 +186,7 @@ pub(crate) async fn get_errors_csv(
         .insert_header(("Content-Type", "text/csv; charset=utf-8"))
         .insert_header((
             "Content-Disposition",
-            format!("attachment; filename=\"network-mapping-import-errors-{id}.csv\""),
+            format!("attachment; filename=\"cyberspace-mapping-import-errors-{id}.csv\""),
         ))
         .body(body)
 }

@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use network_mapping_server::mail_template::{MailTemplateSource, REPORT_WEEKLY_TEMPLATE_KEY};
-use network_mapping_server::module_runtime::{ModuleRegistry, ModuleSlot};
-use network_mapping_server::reports::render_module::{
+use cyberspace_mapping_server::mail_template::{MailTemplateSource, REPORT_WEEKLY_TEMPLATE_KEY};
+use cyberspace_mapping_server::module_runtime::{ModuleRegistry, ModuleSlot};
+use cyberspace_mapping_server::reports::render_module::{
     INPUT_SCHEMA, LocalReportRenderModule, MODULE_ID, OUTPUT_SCHEMA, ReportRenderInput,
     ReportRenderOutput,
 };

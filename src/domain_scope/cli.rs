@@ -1,4 +1,4 @@
-//! `network_mapping_server domain-scope …`: inspect scopes and queue module
+//! `cyberspace-mapping-server domain-scope …`: inspect scopes and queue module
 //! runs from the shell. Needs only PostgreSQL — runs are executed by the
 //! server process, exactly like runs queued from the web console.
 use super::{MODULES, store::Scope};

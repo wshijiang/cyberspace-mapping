@@ -30,7 +30,7 @@ def stable_version(version):
 
 class Registry:
     def __init__(self, image, write=False):
-        assert re.fullmatch(r'ghcr.io/[a-z0-9-]+/network-mapping-(server|scanner)(-amd64|-arm64)?', image)
+        assert re.fullmatch(r'ghcr.io/[a-z0-9-]+/cyberspace-mapping-(server|scanner)(-amd64|-arm64)?', image)
         self.repository = image.removeprefix('ghcr.io/')
         scope = 'pull,push' if write else 'pull'
         query = urllib.parse.urlencode({'service': 'ghcr.io', 'scope': f'repository:{self.repository}:{scope}'})
@@ -161,7 +161,7 @@ def main():
         return
     stable_version(args.version)
     owner = os.environ['GITHUB_REPOSITORY_OWNER'].lower()
-    image = f'ghcr.io/{owner}/network-mapping-{args.component}'
+    image = f'ghcr.io/{owner}/cyberspace-mapping-{args.component}'
     revision = subprocess.check_output(['git', 'rev-parse', f'refs/tags/v{args.version}^{{commit}}'], text=True).strip()
     subprocess.run(['git', 'merge-base', '--is-ancestor', revision, 'origin/main'], check=True)
     registry = Registry(image, write=not args.dry_run)

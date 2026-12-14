@@ -1101,7 +1101,7 @@ pub struct FrontendConfig {
 impl Default for FrontendConfig {
     fn default() -> Self {
         Self {
-            directory: PathBuf::from("../network-mapping-vue/dist"),
+            directory: PathBuf::from("../cyberspace-mapping-vue/dist"),
             deployment: Default::default(),
         }
     }
@@ -1111,7 +1111,22 @@ impl FrontendConfig {
     fn resolve_relative_to(&mut self, config_path: &Path) {
         if self.directory.is_relative() {
             let base_directory = config_path.parent().unwrap_or_else(|| Path::new(""));
+            let legacy = Path::new("../network-mapping-vue/dist");
+            let current = Path::new("../cyberspace-mapping-vue/dist");
+            let alternate = if self.directory == current {
+                Some(legacy)
+            } else if self.directory == legacy {
+                Some(current)
+            } else {
+                None
+            };
             self.directory = base_directory.join(&self.directory);
+            if let Some(other) = alternate {
+                let fallback = base_directory.join(other);
+                if !self.directory.exists() && fallback.is_dir() {
+                    self.directory = fallback;
+                }
+            }
         }
     }
 }
@@ -2412,6 +2427,33 @@ mod tests {
     }
 
     #[test]
+    fn frontend_uses_the_other_checkout_only_when_the_requested_default_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let server = root.path().join("server");
+        let config = server.join("config.toml");
+        std::fs::create_dir(&server).unwrap();
+        let current = "../cyberspace-mapping-vue/dist";
+        let legacy = "../network-mapping-vue/dist";
+        let resolve = |path: &str| {
+            let mut frontend = FrontendConfig {
+                directory: PathBuf::from(path),
+                ..Default::default()
+            };
+            frontend.resolve_relative_to(&config);
+            frontend.directory
+        };
+        for (first, second) in [(legacy, current), (current, legacy)] {
+            std::fs::create_dir_all(server.join(first)).unwrap();
+            assert_eq!(resolve(second), server.join(first));
+            assert_eq!(resolve("../custom"), server.join("../custom"));
+            std::fs::create_dir_all(server.join(second)).unwrap();
+            assert_eq!(resolve(second), server.join(second));
+            std::fs::remove_dir(server.join(first)).unwrap();
+            std::fs::remove_dir(server.join(second)).unwrap();
+        }
+    }
+
+    #[test]
     fn frontend_directory_is_resolved_relative_to_config_file() {
         let mut frontend = FrontendConfig {
             directory: PathBuf::from("../frontend/dist"),
@@ -2863,10 +2905,10 @@ pub struct MailConfig {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "networkm",
+    name = env!("CARGO_PKG_NAME"),
     version,
-    about = "这是一个网络测绘系统的服务端，可用于向扫描器分发扫描任务，并接收扫描器上传的数据，然后存入数据库。",
-    after_help = "原生：network_mapping_server --config ./config.toml limits show\nDocker：docker compose exec server /opt/network-mapping/bin/network_mapping_server --config-source env limits show\nDocker 挂载 TOML：在同一容器内使用 --config-source file --config /etc/network-mapping/config.toml。"
+    about = env!("CARGO_PKG_DESCRIPTION"),
+    after_help = "原生：cyberspace-mapping-server --config ./config.toml limits show\nDocker：docker compose exec server /opt/network-mapping/bin/cyberspace-mapping-server --config-source env limits show\nDocker 挂载 TOML：在同一容器内使用 --config-source file --config /etc/network-mapping/config.toml。"
 )]
 pub struct Clis {
     /// 配置来源：原生默认 file，Docker 默认 env，也可挂载 TOML 使用 file

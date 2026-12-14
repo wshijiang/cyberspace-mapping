@@ -41,15 +41,15 @@
 
 管理员在「设置 → 前端部署」可以保存新修订，查看当前拓扑、下一次启动值及覆盖字段，并下载静态站点所需的启动配置。保存到数据库后，**重启服务端**应用改动。已经打开的控制台需刷新。Web 设置会保留修订历史，变更记入审计日志。
 
-服务端 CLI 使用相同的修订。可以在服务端停止时操作，命令连接配置中的 PostgreSQL。环境变量部署时保留 `--config-source env`，也可以在容器内用 `docker compose exec server /opt/network-mapping/bin/network_mapping_server --config-source env frontend show`。
+服务端 CLI 使用相同的修订。可以在服务端停止时操作，命令连接配置中的 PostgreSQL。环境变量部署时保留 `--config-source env`，也可以在容器内用 `docker compose exec server /opt/network-mapping/bin/cyberspace-mapping-server --config-source env frontend show`。
 
 ```sh
-network_mapping_server --config /etc/network-mapping/config.toml frontend show
-network_mapping_server --config /etc/network-mapping/config.toml frontend validate \
+cyberspace-mapping-server --config /etc/network-mapping/config.toml frontend show
+cyberspace-mapping-server --config /etc/network-mapping/config.toml frontend validate \
   --mode external --api-origin https://api.example.com --web-origin https://ui.example.com
-network_mapping_server --config /etc/network-mapping/config.toml frontend set \
+cyberspace-mapping-server --config /etc/network-mapping/config.toml frontend set \
   --mode external --api-origin https://api.example.com --web-origin https://ui.example.com
-network_mapping_server --config /etc/network-mapping/config.toml frontend rollback 1
+cyberspace-mapping-server --config /etc/network-mapping/config.toml frontend rollback 1
 ```
 
 CLI `show` 显示数据库修订与下一次启动解析结果。如需转发模式，执行 `frontend set --mode external --api-origin '' --allowed-origins '[]'`。回滚将旧值保存为新修订，修订 1 是初始设置。
@@ -81,7 +81,7 @@ allowed_origins = []
 默认构建目标保留内置前端，可按任意一种方式运行。仅构建后端可选 `server-only` 目标，无需前端构建上下文：
 
 ```sh
-docker buildx build --target server-only --load --tag network-mapping-server:api-local .
+docker buildx build --target server-only --load --tag cyberspace-mapping-server:api-local .
 ```
 
 将 Compose 的 `SERVER_IMAGE` 设为该镜像。在 `.env` 设置 `NM__FRONTEND__MODE=external`，或通过 CLI 保存外置模式再启动。用独立的静态服务器部署控制台的 `dist/`，可挂载到现有 Web 服务器容器。浏览器直连或转发由前端站点配置决定。切换环境变量后重新创建服务端容器，切换数据库修订后重启服务端即可。

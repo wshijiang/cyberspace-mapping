@@ -5,7 +5,7 @@
 用户可通过 Web 管理端或服务器 CLI，把**搜索语句匹配的资产端点数据**交给后台导出：服务器 worker 执行查询、流式写入 CSV 文件并保存至服务器本地、S3 兼容对象存储或两个位置，Web 端可选下载来源。导出与资产搜索使用同一 DSL、同一数据范围规则，适合大批量结果离线分析。
 
 - Web 入口：侧边栏「**数据管理 → 导出**」（`/data/export`）；搜索页结果区「**导出**」按钮（可选本页/全部、调整字段）。
-- CLI 入口：`network_mapping_server export …`（与 `import` 同级）。**CLI 仅创建/查看/取消任务，文件下载仅 Web 提供。**
+- CLI 入口：`cyberspace-mapping-server export …`（与 `import` 同级）。**CLI 仅创建/查看/取消任务，文件下载仅 Web 提供。**
 
 ## 架构与口径
 
@@ -79,35 +79,35 @@ CSV 格式：UTF-8 带 BOM、CRLF 行尾、RFC4180 引号；单元格公式注�
 
 ```bash
 # 创建（管理员身份用于授权与审计）
-network_mapping_server export create --admin admin \
+cyberspace-mapping-server export create --admin admin \
   --query 'country = CN AND port = 443' --fields ip,port,service,title --wait
 
 # 本页窗口导出
-network_mapping_server export create --admin admin --query 'port = 80' \
+cyberspace-mapping-server export create --admin admin --query 'port = 80' \
   --scope page --offset 0 --limit 50
 
 # 查看（CLI 不提供下载）
-network_mapping_server export list [--status running] [--owner alice] [--json]
-network_mapping_server export status <task-id> [--json]
+cyberspace-mapping-server export list [--status running] [--owner alice] [--json]
+cyberspace-mapping-server export status <task-id> [--json]
 
 # 取消
-network_mapping_server export cancel <task-id> --admin admin
+cyberspace-mapping-server export cancel <task-id> --admin admin
 ```
 
 导出设置和 S3 连接也可以通过 CLI 管理，所有管理子命令都需要 `--admin`。
 
 ```bash
-network_mapping_server export settings show --admin admin
-network_mapping_server export settings set --admin admin --local true --s3 true --batch-size 2000 --workers 2 --upload-concurrency 4
+cyberspace-mapping-server export settings show --admin admin
+cyberspace-mapping-server export settings set --admin admin --local true --s3 true --batch-size 2000 --workers 2 --upload-concurrency 4
 
-network_mapping_server export s3 show --admin admin
-network_mapping_server export s3 set --admin admin --region us-east-1 --bucket network-mapping-exports \
+cyberspace-mapping-server export s3 show --admin admin
+cyberspace-mapping-server export s3 set --admin admin --region us-east-1 --bucket network-mapping-exports \
   --endpoint https://s3.example.invalid --prefix exports --path-style \
   --proxy-mode custom --proxy-url http://proxy.example.invalid:8080
-network_mapping_server export s3 credentials set --admin admin < s3-credentials.json
-network_mapping_server export s3 credentials use-aws-chain --admin admin
-network_mapping_server export s3 test --admin admin
-network_mapping_server export s3 reset --admin admin
+cyberspace-mapping-server export s3 credentials set --admin admin < s3-credentials.json
+cyberspace-mapping-server export s3 credentials use-aws-chain --admin admin
+cyberspace-mapping-server export s3 test --admin admin
+cyberspace-mapping-server export s3 reset --admin admin
 ```
 
 `settings set` 只更新传入的字段。`s3 set` 保存整套连接，可选 `--download-endpoint` 或 `--proxy-download`。配置可以先保存并测试，再通过 `settings set --s3 true` 启用。没有部署默认连接时，先取消 S3 保存位置，再执行 `s3 reset`。

@@ -10,8 +10,8 @@ Source builds require the Rust toolchain for edition 2024, PostgreSQL, trusted C
 
 ```sh
 # Server repository
-git clone https://github.com/wshijiang/network-mapping.git
-cd network-mapping
+git clone https://github.com/wshijiang/network-mapping.git cyberspace-mapping
+cd cyberspace-mapping
 cargo build --locked --release
 ```
 
@@ -26,7 +26,7 @@ Edit the complete repository `config.toml`; do not use a short documentation sni
 TLS is enabled by default. Provide a valid certificate chain and private key. If TLS is disabled, the listen address must be a loopback IP such as `127.0.0.1` or `::1`. A bridge-network port mapping cannot expose a container's loopback listener. Keep certificate validation enabled for Elasticsearch, external services and scanner connections.
 
 ```sh
-./target/release/network_mapping_server --config config.toml
+./target/release/cyberspace-mapping-server --config config.toml
 ```
 
 The first successful startup with an empty database creates an administrator and prints a random password. Store it securely, sign in and change it. Then create and register a scanner. Never commit credentials or deployment-specific configuration.

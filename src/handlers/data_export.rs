@@ -754,7 +754,7 @@ fn disposition(id: Uuid) -> ContentDisposition {
     ContentDisposition {
         disposition: DispositionType::Attachment,
         parameters: vec![DispositionParam::Filename(format!(
-            "network-mapping-export-{date}-{short_id}.csv"
+            "cyberspace-mapping-export-{date}-{short_id}.csv"
         ))],
     }
 }

@@ -3,7 +3,7 @@ set -euo pipefail
 # Called only by the protected publishing job, after all native builds pass.
 : "${IMAGE:?}" "${VERSION:?}" "${REVISION:?}" "${COMPONENT:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
 [[ "$GITHUB_REF" == "refs/tags/v$VERSION" ]]
-[[ "$IMAGE" =~ ^ghcr.io/[a-z0-9-]+/network-mapping-(server|scanner)$ ]]
+[[ "$IMAGE" =~ ^ghcr.io/[a-z0-9-]+/cyberspace-mapping-(server|scanner)$ ]]
 [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
 git merge-base --is-ancestor "$REVISION" origin/main

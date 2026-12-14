@@ -128,7 +128,7 @@ jobs:
         if: endsWith(matrix.target, '-musl')
         run: |
           set -euo pipefail
-          binary="target/$BUILD_TARGET/release/network_mapping_server"
+          binary="target/$BUILD_TARGET/release/cyberspace-mapping-server"
           readelf -l "$binary" > "$RUNNER_TEMP/musl-program-headers.txt"
           readelf -d "$binary" > "$RUNNER_TEMP/musl-dynamic-section.txt"
           if grep -q 'INTERP' "$RUNNER_TEMP/musl-program-headers.txt"; then
@@ -170,7 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           package_id="$(cargo pkgid)"
-          version="${package_id##*@}"
+          version="${package_id##*[@#]}"
           if [[ -z "$version" || "$version" == "$package_id" ]]; then
             echo 'Unable to read server version from Cargo.toml' >&2
             exit 1
@@ -179,7 +179,7 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version v$version" >&2
             exit 1
           fi
-          archive="network-mapping-server-v${version}-${BUILD_TARGET}"
+          archive="cyberspace-mapping-server-v${version}-${BUILD_TARGET}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
@@ -190,26 +190,29 @@ jobs:
           FRONTEND_REF: ${{ steps.frontend_ref.outputs.ref }}
         run: |
           set -euo pipefail
-          test -x "target/$BUILD_TARGET/release/network_mapping_server"
+          test -x "target/$BUILD_TARGET/release/cyberspace-mapping-server"
           for path in index.html login.html search.html asset.html; do
             test -f "_frontend/dist/$path"
           done
           test -d _frontend/dist/assets
 
-          stage_parent="$RUNNER_TEMP/network-mapping-release"
+          stage_parent="$RUNNER_TEMP/cyberspace-mapping-release"
           package_root="$stage_parent/$ARCHIVE_NAME"
           server_root="$package_root/network-mapping"
           frontend_root="$package_root/network-mapping-vue"
 
           mkdir -p "$server_root/source/maxmind" "$frontend_root" release
-          install -m 0755 "target/$BUILD_TARGET/release/network_mapping_server" "$server_root/network_mapping_server"
+          install -m 0755 "target/$BUILD_TARGET/release/cyberspace-mapping-server" "$server_root/cyberspace-mapping-server"
+          ln -s cyberspace-mapping-server "$server_root/network_mapping_server"
           install -m 0644 config.toml "$server_root/config.example.toml"
           sed -E -i \
             -e 's/^([[:space:]]*(encrypt_key|scanner_token_pepper|password)[[:space:]]*=).*/\1 ""/' \
             -e 's/^([[:space:]]*host[[:space:]]*=).*/\1 "127.0.0.1"/' \
             "$server_root/config.example.toml"
 
-          cp -a README.md LICENSE network-mapping-server.service "$server_root/"
+          cp -a README.md LICENSE cyberspace-mapping-server.service network-mapping-server.service "$server_root/"
+          ln -s network-mapping "$package_root/cyberspace-mapping"
+          ln -s network-mapping-vue "$package_root/cyberspace-mapping-vue"
           cp -a templates deploy docs "$server_root/"
           mkdir -p "$server_root/source"
           cp -a source/database source/open_source_projects.json "$server_root/source/"
@@ -260,7 +263,7 @@ jobs:
       - name: Download release archives
         uses: actions/download-artifact@v8
         with:
-          pattern: network-mapping-server-v*
+          pattern: cyberspace-mapping-server-v*
           path: release
           merge-multiple: true
 

@@ -19,7 +19,7 @@ use crate::federation::translate::PlatformQuery;
 use crate::outbound_proxy::ProxyConfig;
 
 pub const MAX_RESPONSE: usize = 16 * 1024 * 1024;
-pub const USER_AGENT: &str = "NetworkMapping/1.0 federation";
+pub const USER_AGENT: &str = "CyberspaceMapping/1.0 federation";
 
 /// 一次平台查询请求。
 pub(crate) struct SearchRequest<'a> {

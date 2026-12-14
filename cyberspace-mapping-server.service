@@ -1,0 +1,20 @@
+[Unit]
+Description=Cyberspace Mapping Server (experimental)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=network-mapping
+Group=network-mapping
+WorkingDirectory=/opt/network-mapping/network-mapping
+ExecStart=/opt/network-mapping/network-mapping/cyberspace-mapping-server --config /etc/network-mapping/config.toml
+Restart=on-failure
+RestartSec=5
+UMask=0027
+StateDirectory=network-mapping
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
+Alias=network-mapping-server.service

@@ -29,11 +29,11 @@ class ArchiveTests(unittest.TestCase):
                     'mediaType': 'application/vnd.oci.image.manifest.v1+json'}
 
         config = blob({'architecture': architecture, 'os': 'linux', 'config': {
-            'User': '10001:10001', 'Entrypoint': ['/opt/network-mapping/bin/network_mapping_server'],
-            'Labels': {'org.opencontainers.image.title': 'network-mapping-'+component,
+            'User': '10001:10001', 'Entrypoint': ['/opt/network-mapping/bin/cyberspace-mapping-server'],
+            'Labels': {'org.opencontainers.image.title': 'cyberspace-mapping-'+component,
                        'org.opencontainers.image.version': '1.2.3',
                        'org.opencontainers.image.revision': 'a'*40,
-                       'io.network-mapping.frontend.revision': 'b'*40}}})
+                       'io.cyberspace-mapping.frontend.revision': 'b'*40}}})
         image = blob({'schemaVersion': 2, 'config': config, 'layers': []})
         image['platform'] = {'os': 'linux', 'architecture': architecture}
         manifests = [image]
@@ -127,8 +127,8 @@ class MetadataTests(unittest.TestCase):
             directory = Path(temporary)
             (directory/'docker').mkdir()
             (directory/'docker/config.example.toml').write_text('[scanner]\nc_server="example.com"\n')
-            (directory/'Cargo.toml').write_text('[package]\nname="scanner-rs"\nversion="1.2.3"\n')
-            (directory/'Cargo.lock').write_text(f'[[package]]\nname="scanner-rs"\nversion="{lock_version}"\n')
+            (directory/'Cargo.toml').write_text('[package]\nname="cyberspace-mapping-scanner"\nversion="1.2.3"\n')
+            (directory/'Cargo.lock').write_text(f'[[package]]\nname="cyberspace-mapping-scanner"\nversion="{lock_version}"\n')
             real_path = Path
             def fixture_path(value):
                 return directory/value if value in ['Cargo.toml','Cargo.lock','docker/config.example.toml'] else real_path(value)
@@ -142,7 +142,7 @@ class MetadataTests(unittest.TestCase):
 
     def test_matching_version_and_main_ancestry(self):
         output, ancestry = self.metadata()
-        self.assertIn('image=ghcr.io/exampleowner/network-mapping-scanner', output)
+        self.assertIn('image=ghcr.io/exampleowner/cyberspace-mapping-scanner', output)
         ancestry.assert_called_once_with(['git','merge-base','--is-ancestor','a'*40,'origin/main'], check=True)
 
     def test_mismatched_lock_version_is_rejected(self):

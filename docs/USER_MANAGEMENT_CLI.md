@@ -4,13 +4,13 @@
 PostgreSQL，完成操作后退出：
 
 ```sh
-network_mapping_server --config config.toml user create alice --role user --email alice@example.com
-network_mapping_server --config config.toml user password set alice
-network_mapping_server --config config.toml user 2fa clear alice --yes
-network_mapping_server --config config.toml user show alice --sessions active
+cyberspace-mapping-server --config config.toml user create alice --role user --email alice@example.com
+cyberspace-mapping-server --config config.toml user password set alice
+cyberspace-mapping-server --config config.toml user 2fa clear alice --yes
+cyberspace-mapping-server --config config.toml user show alice --sessions active
 ```
 
-源码构建环境可将上述 `network_mapping_server` 替换为 `cargo run --`。
+源码构建环境可将上述 `cyberspace-mapping-server` 替换为 `cargo run --`。
 
 ## 密码与创建用户
 
@@ -18,7 +18,7 @@ network_mapping_server --config config.toml user show alice --sessions active
 12–256 个字符。不要在命令行参数中传递明文密码；自动化脚本应使用标准输入：
 
 ```sh
-printf '%s\n' "$NEW_PASSWORD" | network_mapping_server user password set alice --password-stdin
+printf '%s\n' "$NEW_PASSWORD" | cyberspace-mapping-server user password set alice --password-stdin
 ```
 
 也可以使用 `--generate` 生成随机密码。随机密码只在当前终端显示一次。修改密码会解除
@@ -36,8 +36,8 @@ printf '%s\n' "$NEW_PASSWORD" | network_mapping_server user password set alice -
 清除 2FA 是破坏性操作：
 
 ```sh
-network_mapping_server user 2fa clear alice
-network_mapping_server user 2fa clear alice --yes       # 非交互环境
+cyberspace-mapping-server user 2fa clear alice
+cyberspace-mapping-server user 2fa clear alice --yes       # 非交互环境
 ```
 
 该操作会删除 TOTP 密钥和待绑定密钥，并使现有会话失效。
@@ -47,10 +47,10 @@ network_mapping_server user 2fa clear alice --yes       # 非交互环境
 用户安全页还可引用账号自己的 IP 组，组变更影响后续登录。`allowlist list` 和用户详情会显示组 UUID，下面的 `add/remove` 仅增删直接地址，保留组引用；如需恢复失效组造成的限制，可由管理员在用户管理白名单入口移除引用。[组引用规则](CONFIG_GROUPS.md#登录-ip-白名单引用)
 
 ```sh
-network_mapping_server user allowlist list alice
-network_mapping_server user allowlist add alice 192.0.2.10 10.0.0.0/8 2001:db8::/32
-network_mapping_server user allowlist remove alice 192.0.2.10
-network_mapping_server user allowlist remove alice 10.0.0.0/8 --ignore-missing
+cyberspace-mapping-server user allowlist list alice
+cyberspace-mapping-server user allowlist add alice 192.0.2.10 10.0.0.0/8 2001:db8::/32
+cyberspace-mapping-server user allowlist remove alice 192.0.2.10
+cyberspace-mapping-server user allowlist remove alice 10.0.0.0/8 --ignore-missing
 ```
 
 地址会规范化、排序和去重；单个地址显示为 `/32` 或 `/128`。空白名单表示不限制来源，
@@ -61,9 +61,9 @@ network_mapping_server user allowlist remove alice 10.0.0.0/8 --ignore-missing
 一次可以处理一个或多个逗号分隔的用户：
 
 ```sh
-network_mapping_server user login restrict --users alice,bob
-network_mapping_server user login restrict --users alice,bob --dry-run
-network_mapping_server user login unrestrict --users alice,bob
+cyberspace-mapping-server user login restrict --users alice,bob
+cyberspace-mapping-server user login restrict --users alice,bob --dry-run
+cyberspace-mapping-server user login unrestrict --users alice,bob
 ```
 
 批量操作是原子的：用户名不存在时全部回滚。限制登录使用管理员禁用状态，不会篡改密码
@@ -72,10 +72,10 @@ network_mapping_server user login unrestrict --users alice,bob
 ## 用户与登录记录查询
 
 ```sh
-network_mapping_server user show alice --sessions active  # active、all 或 none
-network_mapping_server user login-log alice --outcome failure --since 7d --limit 200
-network_mapping_server user login-log alice --since 2026-09-01T00:00:00Z --format json --pager never
-network_mapping_server user login-log alice --all --format csv --pager always
+cyberspace-mapping-server user show alice --sessions active  # active、all 或 none
+cyberspace-mapping-server user login-log alice --outcome failure --since 7d --limit 200
+cyberspace-mapping-server user login-log alice --since 2026-09-01T00:00:00Z --format json --pager never
+cyberspace-mapping-server user login-log alice --all --format csv --pager always
 ```
 
 登录记录来自统一的 `audit_event`，支持 `--outcome success|failure`、RFC3339 起止时间，

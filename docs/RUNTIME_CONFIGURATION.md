@@ -70,9 +70,9 @@
 Web 发布所在实例立即使用新值。CLI 与 Web 共用同一文档、修订历史和审计，运行中的实例通常在 5 秒内读取 CLI 或其他实例发布的值。
 
 ```bash
-network_mapping_server --config ./config.toml sse show
-network_mapping_server --config ./config.toml sse set --per-session 24 --per-instance 768
-network_mapping_server --config-source env sse set --per-session 24
+cyberspace-mapping-server --config ./config.toml sse show
+cyberspace-mapping-server --config ./config.toml sse set --per-session 24 --per-instance 768
+cyberspace-mapping-server --config-source env sse set --per-session 24
 ```
 
 `sse set` 至少指定一个上限，可选传入 `--change-reason`。省略的字段保留当前值。

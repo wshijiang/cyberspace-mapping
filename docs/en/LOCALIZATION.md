@@ -20,7 +20,7 @@ Only the home, deployment and language-maintenance pages are translated in this 
 
 ## Build and preview
 
-From the `network-mapping` repository root, with Python 3.10 or newer:
+From the `cyberspace-mapping` repository root, with Python 3.10 or newer:
 
 ```sh
 python3 -m venv .venv-docs

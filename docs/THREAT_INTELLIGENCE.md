@@ -308,20 +308,20 @@ CLI 不启动 HTTP、Elasticsearch 或 AI worker，不需要浏览器上传；�
 
 ```sh
 # 查看支持离线导入的来源 ID、启用状态与审核策略。
-network_mapping_server --config /etc/network-mapping/config.toml intel sources
+cyberspace-mapping-server --config /etc/network-mapping/config.toml intel sources
 
 # 默认预置的 ThreatFox 离线来源；替换管理员用户名与本地文件路径。
-network_mapping_server --config /etc/network-mapping/config.toml intel import \
+cyberspace-mapping-server --config /etc/network-mapping/config.toml intel import \
   --source 01800000-0000-7000-8000-000000000005 \
   --admin admin --file /data/full.csv.zip --fast
 
 # 中断或失败后，从已提交批次继续；不重新提供文件。
-network_mapping_server --config /etc/network-mapping/config.toml intel import \
+cyberspace-mapping-server --config /etc/network-mapping/config.toml intel import \
   --source 01800000-0000-7000-8000-000000000005 \
   --admin admin --resume --fast
 
 # 自定义每批 2,000 条，本次最多提交 10 批；达到上限后暂停并保留断点。
-network_mapping_server --config /etc/network-mapping/config.toml intel import \
+cyberspace-mapping-server --config /etc/network-mapping/config.toml intel import \
   --source 01800000-0000-7000-8000-000000000005 \
   --admin admin --resume --batch-size 2000 --max-batches 10
 ```

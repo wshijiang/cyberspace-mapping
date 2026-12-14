@@ -1,10 +1,12 @@
 # Docker 服务端部署
 
+> **更名兼容** · 新镜像名仅适用于更名后发布的版本。使用历史版本时请保留原镜像地址和标签。升级时保留原 Compose 项目名和挂载路径，以便继续使用原有数据卷。
+
 [项目首页](../README.md) · [文档中心](README.md) · [常规部署](DEPLOYMENT.md)
 
 默认服务端镜像包含 Rust 后端、固定提交的 Vue 前端 dist、SQL 和模板。PostgreSQL、Elasticsearch 独立运行。独立前端可复用默认镜像，也可构建 `server-only` 目标。见[前端分离部署](FRONTEND_DEPLOYMENT.md#docker-镜像)。
 全部环境变量、类型、容器默认值、生效规则和 Compose 设置见 [Docker 完整配置参考](DOCKER_CONFIGURATION.md)。
-镜像地址为 `ghcr.io/wshijiang/network-mapping-server`，支持 Linux AMD64/ARM64。
+镜像地址为 `ghcr.io/wshijiang/cyberspace-mapping-server`，支持 Linux AMD64/ARM64。
 Rust 使用 1.99.0、Node 26.11.1、pnpm 11.9.0；构建与运行环境采用 Debian 12，基础镜像固定多架构 digest。
 真实配置、TLS、日志、数据库、本机二进制和 Git 目录通过构建上下文允许清单排除，最终镜像没有编译器或源代码。
 
@@ -33,7 +35,7 @@ test -z "$(git -C ../network-mapping-vue status --porcelain)"
 docker buildx build --build-context frontend=../network-mapping-vue \
   --build-arg REVISION="$(git rev-parse HEAD)" \
   --build-arg FRONTEND_REVISION="$(cat .github/frontend-ref)" \
-  --tag network-mapping-server:local --load .
+  --tag cyberspace-mapping-server:local --load .
 ```
 
 本地默认 VERSION 为 development，不作正式版本发布。镜像 `/opt/network-mapping/BUILD-INFO`
@@ -282,7 +284,7 @@ docker stdout 日志限制为 3×10MiB，应用文件日志仍需外部保留/�
 
 ```sh
 docker compose --env-file docker/.env -f docker/compose.example.yml exec server \
-  /opt/network-mapping/bin/network_mapping_server --config-source env user password set admin
+  /opt/network-mapping/bin/cyberspace-mapping-server --config-source env user password set admin
 ```
 
 该命令复用容器环境与数据库，不会另起 HTTPS 监听。完整账号操作见[用户管理 CLI](USER_MANAGEMENT_CLI.md)。
@@ -407,8 +409,8 @@ tag 必须与 Cargo.toml/Cargo.lock 版本一致，且提交已包含于远端 `
 
 | 标签 | 运行架构 |
 | --- | --- |
-| `ghcr.io/wshijiang/network-mapping-server-amd64:latest` | 仅 Linux AMD64，保留该架构的构建证明 |
-| `ghcr.io/wshijiang/network-mapping-server-arm64:latest` | 仅 Linux ARM64，保留该架构的构建证明 |
+| `ghcr.io/wshijiang/cyberspace-mapping-server-amd64:latest` | 仅 Linux AMD64，保留该架构的构建证明 |
+| `ghcr.io/wshijiang/cyberspace-mapping-server-arm64:latest` | 仅 Linux ARM64，保留该架构的构建证明 |
 
 `docker/latest.py` 先读回正式版本，核对组件、Git tag 对应提交、两种架构的配置和各自证明的关联。
 按数值比较稳定版本，旧版本不能覆盖更新的 latest；预发布版本不移动 latest。

@@ -272,7 +272,7 @@ postgres 账户读取数据目录、pgBackRest 配置和仓库
 先确认实际值：
 
 ```sh
-systemctl show network-mapping-server.service -p User -p Group -p NoNewPrivileges
+systemctl show cyberspace-mapping-server.service -p User -p Group -p NoNewPrivileges
 command -v sudo
 command -v pgbackrest
 id network-mapping

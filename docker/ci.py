@@ -35,7 +35,7 @@ def metadata(component):
     owner = os.environ.get('GITHUB_REPOSITORY_OWNER', 'wshijiang').lower()
     assert re.fullmatch(r'[a-z0-9-]+', owner), 'Invalid registry owner'
     result = {'version': version, 'revision': revision,
-              'image': f'ghcr.io/{owner}/network-mapping-{component}'}
+              'image': f'ghcr.io/{owner}/cyberspace-mapping-{component}'}
     if component == 'server':
         frontend = Path('.github/frontend-ref').read_text().strip()
         assert re.fullmatch(r'[a-f0-9]{40}', frontend), 'frontend-ref must be a full immutable commit'
@@ -87,11 +87,11 @@ def verify_archive(archive, arch, component, version, revision, frontend):
         assert any(t.startswith('https://slsa.dev/provenance/') for t in predicate_types), 'Build provenance is missing'
         manifest, config = runtime[0]
         labels = config['config'].get('Labels', {})
-        assert labels.get('org.opencontainers.image.title') == f'network-mapping-{component}'
+        assert labels.get('org.opencontainers.image.title') == f'cyberspace-mapping-{component}'
         assert labels.get('org.opencontainers.image.version') == version
         assert labels.get('org.opencontainers.image.revision') == revision
         if component == 'server':
-            assert labels.get('io.network-mapping.frontend.revision') == frontend
+            assert labels.get('io.cyberspace-mapping.frontend.revision') == frontend
             assert config['config'].get('User') == '10001:10001'
         assert config['config'].get('Entrypoint'), 'Missing runtime entrypoint'
         summary = {'component': component, 'architecture': arch, 'version': version,
