@@ -1,6 +1,6 @@
-# Cyberspace Mapping 服务端文档
+# Cyberspace Mapping （Exp）服务端文档
 
-> **实验性项目** · 接口、配置和数据格式可能发生不兼容变更。升级前请备份数据并在独立环境中验证。
+> **该项目为实验性项目** · 接口、配置和数据格式可能发生不兼容变更。升级前请备份数据并在独立环境中验证。我们始终推荐您使用服务端、前端、扫描器的最新版本
 
 [项目首页](../README.md) · [文档维护与本地预览](DOCUMENTATION.md)
 
@@ -15,18 +15,7 @@
 
 ## 版本更新
 
-| 文档 | 内容 |
-| --- | --- |
-| [服务探测分批计划](SERVICE_DETECTION_ROADMAP.md) | Elasticsearch 与 UDP 的当前交付、迁移及验收边界 |
-| [服务协议识别与部署](SERVICE_PROTOCOLS.md) | 当前支持矩阵、主动/被动任务、TLS/工业参数、能力和投影升级回滚 |
-| [服务产品规则包](SERVICE_PRODUCT_RULES.md) | JSON 规则、匹配条件、启动配置与离线回放 |
-| [DNS 与 VNC 服务识别扩展计划](DNS_DOH_DOT_VNC_PLAN.md) | A/B/C 已实现基础范围；保留原计划及当前交付边界 |
-| [工业与物联网服务识别扩展计划](INDUSTRIAL_SERVICE_DETECTION_PLAN.md) | D/E 已实现；F 为受限被动接收，包含 MQTT/MQTTS 补强及 daisyUI 展示 |
-| [更新日志](CHANGELOG.md) | 自上次发布 tag 以来的服务端变动、固定比较范围与升级兼容注意 |
-
-[扫描器任务生成策略](task-generation.md)说明独立扫描范围、ASN/地理筛选、版本绑定与每日预算。
-
-[组配置](CONFIG_GROUPS.md)说明账号私有的六类可复用配置、用户组匹配规则及通用选择接口。
+请参见 [更新日志](CHANGELOG.md) 自上次发布 tag 以来的服务端变动、固定比较范围与升级兼容注意 。
 
 ## 从这里开始
 
