@@ -13,8 +13,8 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     volumes:
-      - server-data:/var/lib/network-mapping
-      - server-logs:/var/log/network-mapping
+      - server-data:/var/lib/cyberspace-mapping
+      - server-logs:/var/log/cyberspace-mapping
     tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
     stop_grace_period: 60s
     logging:

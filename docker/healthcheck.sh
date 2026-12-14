@@ -54,7 +54,7 @@ case "$scheme" in
     http) exec curl "$@" "http://$address:$port/healthz" ;;
     https)
         name=${SERVER_TLS_NAME:-localhost}
-        ca=${SERVER_TLS_CA_FILE:-/etc/network-mapping/tls/ca.pem}
+        ca=${SERVER_TLS_CA_FILE:-/etc/cyberspace-mapping/tls/ca.pem}
         exec curl "$@" --cacert "$ca" --connect-to "$name:$port:$address:$port" \
             "https://$name:$port/healthz"
         ;;

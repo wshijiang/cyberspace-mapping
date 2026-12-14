@@ -94,7 +94,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml logs --tail=
 ## 内置 SQL 与可选自定义 SQL
 
 镜像默认包含仓库全部 SQL：`source/database/` 下的初始化、查询和迁移脚本，以及
-`docs/` 下的 SQL，目录保留在 `/opt/network-mapping/` 中。`SQL-SHA256SUMS` 记录内置文件的摘要；
+`docs/` 下的 SQL，目录保留在 `/opt/cyberspace-mapping/` 中。`SQL-SHA256SUMS` 记录内置文件的摘要；
 两个架构的 CI 都逐文件核对镜像内容与发布源码。默认配置直接使用内置 `init.sql` 与 SQL 目录，
 首次启动无需挂载 SQL；初始化和自动迁移仍按服务端原有顺序执行。
 随镜像提供的手工迁移、验证、查询及设计草案 SQL 不会因为打包而额外自动执行。
@@ -103,8 +103,8 @@ docker compose --env-file docker/.env -f docker/compose.example.yml logs --tail=
 `SERVER_SQL_DIRECTORY=/srv/network-mapping/sql`，按需配置 SQL 路径：
 
 ```dotenv
-NM__DATABASE__INIT_DATABASE_FILE=/etc/network-mapping/sql/init.sql
-NM__DATABASE__SQL_FILE_PATH=/etc/network-mapping/sql/
+NM__DATABASE__INIT_DATABASE_FILE=/etc/cyberspace-mapping/sql/init.sql
+NM__DATABASE__SQL_FILE_PATH=/etc/cyberspace-mapping/sql/
 ```
 
 只需覆盖其中一项时保留另一项的内置路径。自定义目录需包含所选路径使用的 SQL 文件，
@@ -163,13 +163,13 @@ Docker 的默认入口为 `--config-source env`，Compose 使用 `env_file: ./.e
 `NM__ELASTICSEARCH__USERNAME` 与 `NM__ELASTICSEARCH__PASSWORD`，两种方式互斥；
 认证字段也支持对应的 `_FILE` 输入。请勿将用户名和密码写入 Elasticsearch URL。
 私有 CA 可放在 `docker/runtime/tls/elasticsearch-ca.pem`，设置
-`NM__ELASTICSEARCH__CA_CERTIFICATE_FILE=/etc/network-mapping/tls/elasticsearch-ca.pem`。
+`NM__ELASTICSEARCH__CA_CERTIFICATE_FILE=/etc/cyberspace-mapping/tls/elasticsearch-ca.pem`。
 TLS 目录已只读挂载；该变量直接表示容器内的证书路径，不会被当作 `_FILE` 密钥输入读取。
 未配置这些可选字段时，保持无认证和系统 CA 的原有行为。
 
 SQL、模板、前端和日志路径等容器默认值内置在程序中，不依赖宿主机配置文件。
 文件部署继续使用 `--config config.toml`（默认 file 模式）。需要兼容旧容器挂载时，显式使用
-`--config-source file --config /etc/network-mapping/config.toml`。
+`--config-source file --config /etc/cyberspace-mapping/config.toml`。
 env 模式的相对路径以进程工作目录为基准。日志和 Web 检查不展示密钥值。
 Web 管理的运行设置继续以数据库为准，env 只提供缺失记录的初始值。
 修改 `.env` 后执行 `docker compose ... up -d --force-recreate` 重新注入环境，单纯 restart 不更新环境。
@@ -178,13 +178,13 @@ Web 管理的运行设置继续以数据库为准，env 只提供缺失记录的
 ca.pem 用于容器健康探针，必须能验证 cert.pem。`.env` 的 `SERVER_TLS_NAME` 填证书中的真实 DNS 名，
 `SERVER_IMAGE` 填已批准的版本或完整 digest。标准 Compose 默认启用 TLS，宿主机代理的上游使用 HTTPS，并按项目说明配置可信代理。
 
-镜像健康探针自动读取 `NM__TLS__ENABLED`、`NM__SERVER__HOST` 和 `NM__SERVER__PORT`（支持对应 `_FILE`），关闭 TLS 时使用 HTTP 且不读取 CA；开启 TLS 时验证 `SERVER_TLS_NAME` 和 CA 链。`0.0.0.0`、`::` 分别探测对应地址族的回环地址，支持 IPv6 和自定义端口。本地探针不经过容器的出站代理，不会尝试另一协议作为失败回退。`SERVER_TLS_CA_FILE` 可覆盖探针 CA 路径，默认 `/etc/network-mapping/tls/ca.pem`。
+镜像健康探针自动读取 `NM__TLS__ENABLED`、`NM__SERVER__HOST` 和 `NM__SERVER__PORT`（支持对应 `_FILE`），关闭 TLS 时使用 HTTP 且不读取 CA；开启 TLS 时验证 `SERVER_TLS_NAME` 和 CA 链。`0.0.0.0`、`::` 分别探测对应地址族的回环地址，支持 IPv6 和自定义端口。本地探针不经过容器的出站代理，不会尝试另一协议作为失败回退。`SERVER_TLS_CA_FILE` 可覆盖探针 CA 路径，默认 `/etc/cyberspace-mapping/tls/ca.pem`。
 
 使用 `--config-source file` 时，探针不解析 TOML。监听协议、地址和端口与 env 默认值不同时，在 Compose 中显式覆盖探针参数，与 TOML 保持一致，例如 IPv6 HTTP：
 
 ```yaml
 healthcheck:
-  test: [CMD, /opt/network-mapping/bin/healthcheck, http, "::1", "9999"]
+  test: [CMD, /opt/cyberspace-mapping/bin/healthcheck, http, "::1", "9999"]
 ```
 
 `http` 模式无需 `SERVER_TLS_NAME`、CA 或服务端证书；`https` 模式继续使用证书校验。探针访问无需登录的 `/healthz`：PG/ES 就绪返回 `200`，未就绪或状态过期返回 `503`，响应正文为空。检查每 5 秒刷新、单项超时 2 秒、15 秒过期；具体错误只记录在服务端日志。ES 角色需具备读取集群健康的权限。详情见[健康检查 API](DEPLOYMENT.md#健康检查-api)。
@@ -332,7 +332,7 @@ docker stdout 日志限制为 3×10MiB，应用文件日志仍需外部保留/�
 
 ```sh
 docker compose --env-file docker/.env -f docker/compose.example.yml exec server \
-  /opt/network-mapping/bin/cyberspace-mapping-server --config-source env user password set admin
+  /opt/cyberspace-mapping/bin/cyberspace-mapping-server --config-source env user password set admin
 ```
 
 该命令复用容器环境与数据库，不会另起 HTTPS 监听。完整账号操作见[用户管理 CLI](USER_MANAGEMENT_CLI.md)。
@@ -356,7 +356,9 @@ Docker 服务端禁用控制台的 pgBackRest 管理。该规则同时适用于�
 
 ## 升级与恢复
 
-1. 保存当前镜像 digest、`.env`、TLS、配置与数据卷清单；核对 schema、ES 和扫描协议变化。暂停自动任务及新任务分配，等待活动任务与上传完成。文件模式（`--config-source file`）部署还需将 `runtime/config.toml` 与新版 `docker/config.example.toml` 对照，补齐新增段，尤其是 `[data_import]`/`[data_export]`：`directory` 指向 `/var/lib/network-mapping/` 下的可写目录（示例值 `data-import`/`data-export`）。旧配置省略这两段时，代码相对默认值会解析到只读的 `/etc/network-mapping` 挂载，升级镜像后导入/导出仍会报 `Read-only file system`；env 模式使用内嵌默认值，不受影响。
+新版镜像在容器内使用 `/opt/cyberspace-mapping`、`/etc/cyberspace-mapping`、`/var/lib/cyberspace-mapping` 和 `/var/log/cyberspace-mapping`。旧的 `/opt/network-mapping`、`/etc/network-mapping`、`/var/lib/network-mapping` 和 `/var/log/network-mapping` 保留为兼容符号链接。标准 Compose 保留原项目名和命名卷名，只更改容器内挂载目标，因此原数据仍在同一个卷中。升级前备份并停服，使用新版 Compose；自定义挂载、健康检查、CLI 路径以及 TOML 或环境变量中显式设置的容器路径应同步改为新路径，尤其不要将挂载直接指向旧符号链接。旧版本镜像仍需使用其版本对应的旧路径与 Compose 文件。
+
+1. 保存当前镜像 digest、`.env`、TLS、配置与数据卷清单；核对 schema、ES 和扫描协议变化。暂停自动任务及新任务分配，等待活动任务与上传完成。文件模式（`--config-source file`）部署还需将 `runtime/config.toml` 与新版 `docker/config.example.toml` 对照，补齐新增段，尤其是 `[data_import]`/`[data_export]`：`directory` 指向 `/var/lib/cyberspace-mapping/` 下的可写目录（示例值 `data-import`/`data-export`）。旧配置省略这两段时，代码相对默认值会解析到只读的 `/etc/cyberspace-mapping` 挂载，升级镜像后导入/导出仍会报 `Read-only file system`；env 模式使用内嵌默认值，不受影响。
 2. 在 `.env` 中仅将 `SERVER_IMAGE` 改为待部署的固定版本/digest，先验证与拉取。升级应用时保持 PG/ES 版本、项目名和卷不变：
 
    ```sh
@@ -428,7 +430,7 @@ docker buildx build --build-context frontend=../network-mapping-vue \
   --tag cyberspace-mapping-server:local --load .
 ```
 
-本地默认 VERSION 为 development，不作正式版本发布。镜像 `/opt/network-mapping/BUILD-INFO`
+本地默认 VERSION 为 development，不作正式版本发布。镜像 `/opt/cyberspace-mapping/BUILD-INFO`
 和 OCI labels 记录后端/前端版本、提交和架构。前端构建使用明确 COPY 清单，不复制开发证书或环境文件。
 
 启动配置检查同时适用于文件和 Docker 部署，不修改只读挂载文件；Web 提示和升级后的处理方式见 [启动配置检查](CONFIG_CHECK.md)。

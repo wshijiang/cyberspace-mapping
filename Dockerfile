@@ -67,9 +67,14 @@ RUN printf 'rust=%s\n' "$(rustc --version | cut -d ' ' -f 2)" > /out/rust-build-
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 curl && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 network-mapping && useradd --uid 10001 --gid 10001 --no-create-home network-mapping \
-    && install -d -o 10001 -g 10001 /var/lib/network-mapping /var/lib/network-mapping/maxmind /var/lib/network-mapping/scanner-diagnostics /var/lib/network-mapping/data-import /var/lib/network-mapping/data-export /var/log/network-mapping \
-    && install -d -m 0700 -o 10001 -g 10001 /var/lib/network-mapping/intel-cache
-WORKDIR /opt/network-mapping
+    && install -d -o 10001 -g 10001 /var/lib/cyberspace-mapping /var/lib/cyberspace-mapping/maxmind /var/lib/cyberspace-mapping/scanner-diagnostics /var/lib/cyberspace-mapping/data-import /var/lib/cyberspace-mapping/data-export /var/log/cyberspace-mapping \
+    && install -d -m 0700 -o 10001 -g 10001 /var/lib/cyberspace-mapping/intel-cache \
+    && install -d /opt/cyberspace-mapping /etc/cyberspace-mapping \
+    && ln -s cyberspace-mapping /opt/network-mapping \
+    && ln -s cyberspace-mapping /etc/network-mapping \
+    && ln -s cyberspace-mapping /var/lib/network-mapping \
+    && ln -s cyberspace-mapping /var/log/network-mapping
+WORKDIR /opt/cyberspace-mapping
 COPY --from=rust-builder /out/cyberspace-mapping-server ./bin/cyberspace-mapping-server
 RUN ln -s cyberspace-mapping-server ./bin/network_mapping_server
 COPY --chmod=0555 docker/healthcheck.sh ./bin/healthcheck
@@ -84,10 +89,12 @@ COPY assets/fonts/Noto-LICENSE.txt assets/fonts/Apache-2.0.txt ./licenses/
 COPY --from=rust-builder /out/rust-build-info ./rust-build-info
 USER 10001:10001
 EXPOSE 9999
-ENV SERVER_TLS_NAME=localhost NM_DEPLOYMENT=docker
+ENV SERVER_TLS_NAME=localhost NM_DEPLOYMENT=docker \
+    NM_INTEL_LOCAL_ROOT=/var/lib/cyberspace-mapping/intel \
+    NM_INTEL_CACHE_ROOT=/var/lib/cyberspace-mapping/intel-cache
 # /healthz reports cached PostgreSQL/Elasticsearch readiness without diagnostics.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 CMD ["/opt/network-mapping/bin/healthcheck"]
-ENTRYPOINT ["/opt/network-mapping/bin/cyberspace-mapping-server"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 CMD ["/opt/cyberspace-mapping/bin/healthcheck"]
+ENTRYPOINT ["/opt/cyberspace-mapping/bin/cyberspace-mapping-server"]
 CMD ["--config-source", "env"]
 
 FROM runtime AS server-only

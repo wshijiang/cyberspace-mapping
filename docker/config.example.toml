@@ -1,7 +1,7 @@
 # Docker 服务端完整 TOML 示例。参数说明：../docs/DOCKER_CONFIGURATION.md
 # 本文件同时作为程序内嵌的容器默认配置；未注释项不要加入真实凭据。
 # Docker 默认使用 .env；文件模式请复制到 runtime/config.toml，填写三个必填密钥，
-# 只读挂载后显式使用 --config-source file --config /etc/network-mapping/config.toml。
+# 只读挂载后显式使用 --config-source file --config /etc/cyberspace-mapping/config.toml。
 # 注释项为可选配置；注明“仅 TOML”的字段目前不能转换为 NM__ 环境变量。
 # 可选凭据没有默认值，示例占位符不表示已配置；ES 认证方式只能选择一种。
 
@@ -14,8 +14,8 @@ max_body_size = 67108864
 
 [tls]
 enabled = true
-certificate_chain_file = "/etc/network-mapping/tls/cert.pem"
-private_key_file = "/etc/network-mapping/tls/key.pem"
+certificate_chain_file = "/etc/cyberspace-mapping/tls/cert.pem"
+private_key_file = "/etc/cyberspace-mapping/tls/key.pem"
 docker_http = "disabled"
 proxy_peer = ""
 
@@ -24,7 +24,7 @@ proxy_peer = ""
 scanner_token_pepper = ""
 
 [log]
-directory = "/var/log/network-mapping"
+directory = "/var/log/cyberspace-mapping"
 file_name = "server.json"
 # 0=按天，1=按小时，2=按分钟，其他 u8 值=不滚动；不自动删除旧文件。
 file_rolling = 0
@@ -32,11 +32,11 @@ file_rolling = 0
 status_duration = 5
 
 [templates]
-templates_directory = "/opt/network-mapping/templates/**/*.html"
+templates_directory = "/opt/cyberspace-mapping/templates/**/*.html"
 templates_name = "error.html"
 
 [frontend]
-directory = "/opt/network-mapping/frontend/dist"
+directory = "/opt/cyberspace-mapping/frontend/dist"
 # 省略时使用数据库配置，初始默认 bundled。需拆分时可明确覆盖。
 # mode = "external"
 # api_origin = "https://api.example.com" # 留空使用前端服务器转发
@@ -46,13 +46,13 @@ directory = "/opt/network-mapping/frontend/dist"
 # 默认以随程序提供的规则包初始化；也可只读挂载外部规则包用于首次导入。
 # 仅首次导入；规则库初始化后由 Web 发布管理，启动文件不再覆盖。
 # [product_rules]
-# file = "/etc/network-mapping/product-rules.json"
+# file = "/etc/cyberspace-mapping/product-rules.json"
 
 [maxmind]
-directory = "/var/lib/network-mapping/maxmind"
+directory = "/var/lib/cyberspace-mapping/maxmind"
 
 [scanner_diagnostics]
-directory = "/var/lib/network-mapping/scanner-diagnostics"
+directory = "/var/lib/cyberspace-mapping/scanner-diagnostics"
 # 以下诊断策略仅 TOML；directory 同时支持 env。
 # enabled = true
 # log_retention_days = 30
@@ -62,11 +62,11 @@ directory = "/var/lib/network-mapping/scanner-diagnostics"
 
 [data_import]
 # CSV 上传落盘目录，必须可写；默认位于 server-data 卷。其余参数使用代码默认值。
-directory = "/var/lib/network-mapping/data-import"
+directory = "/var/lib/cyberspace-mapping/data-import"
 
 [data_export]
 # 导出 CSV 落盘目录，必须可写；默认位于 server-data 卷。其余参数使用代码默认值。
-directory = "/var/lib/network-mapping/data-export"
+directory = "/var/lib/cyberspace-mapping/data-export"
 
 # 可选部署默认连接，也可在 Web「导出设置 → 管理 S3 连接」或 CLI 保存。可在网页或 CLI 配置独立凭据，也可使用 AWS 凭据链。
 # [data_export.s3]
@@ -109,7 +109,7 @@ write_wait_for_active_shards = "1"
 # username = "network_mapping"
 # password = "replace-with-password"
 # 可选私有 CA 文件路径，无默认值；省略时使用系统 CA。
-# ca_certificate_file = "/etc/network-mapping/tls/elasticsearch-ca.pem"
+# ca_certificate_file = "/etc/cyberspace-mapping/tls/elasticsearch-ca.pem"
 # observation_index_prefix = "network-mapping-scan-observations-v1"
 # execution_endpoint_index = "network-mapping-execution-endpoints-v2"
 # current_endpoint_index = "network-mapping-endpoints-current-v3"
@@ -150,9 +150,9 @@ pool_recycle_timeout_ms = 3000
 # 兼容字段：当前连接实现为 NoTls，true 也不会启用 PostgreSQL TLS。
 tls = false
 # 默认使用镜像内 SQL。自定义 SQL 需使用 compose.sql.example.yml 挂载，
-# 再将所需路径改为 /etc/network-mapping/sql/init.sql 和/或 /etc/network-mapping/sql/。
-init_database_file = "/opt/network-mapping/source/database/init.sql"
-sql_file_path = "/opt/network-mapping/source/database/"
+# 再将所需路径改为 /etc/cyberspace-mapping/sql/init.sql 和/或 /etc/cyberspace-mapping/sql/。
+init_database_file = "/opt/cyberspace-mapping/source/database/init.sql"
+sql_file_path = "/opt/cyberspace-mapping/source/database/"
 
 [pwd_hash]
 # Argon2id：m 的单位为 MiB，t 为迭代次数，p 为并行度。
@@ -242,7 +242,7 @@ p = 2
 # ---- 仅 TOML 的可选部署配置 ----
 # 整个段默认未设置。启用时需同时准备制品目录和只读挂载。
 # [report_renderer]
-# releases_directory = "/var/lib/network-mapping/report-render-releases"
+# releases_directory = "/var/lib/cyberspace-mapping/report-render-releases"
 
 # 整个 SMTP 段默认未设置，也可通过 Web 邮件设置管理；使用此段时三项需一起提供。
 # [email_config]

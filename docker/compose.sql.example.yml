@@ -7,7 +7,7 @@ services:
     volumes:
       - type: bind
         source: ${SERVER_SQL_DIRECTORY:?Set SERVER_SQL_DIRECTORY to your custom SQL directory}
-        target: /etc/network-mapping/sql
+        target: /etc/cyberspace-mapping/sql
         read_only: true
         bind:
           create_host_path: false

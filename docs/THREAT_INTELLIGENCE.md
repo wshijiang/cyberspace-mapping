@@ -78,7 +78,7 @@ ESET 分别承担规范化、IOC 提供和报告分析角色，不作为三个�
 ## 本地文件与远程来源
 
 本地根目录由服务端环境变量 `NM_INTEL_LOCAL_ROOT` 指定，默认为
-`/var/lib/network-mapping/intel`。Web 填写根目录内的相对文件路径，例如
+`/var/lib/network-mapping/intel`；Docker 镜像默认为 `/var/lib/cyberspace-mapping/intel`。Web 填写根目录内的相对文件路径，例如
 `eset/feed.json`。路径穿越、目录和指向根目录外部的符号链接均被拒绝。服务进程只读取
 文件，不修改来源文件。容器部署时将文件目录只读挂载到配置的根目录即可。
 
@@ -241,7 +241,7 @@ YARA、Snort 和不支持的 JSON 结构不导入为 IOC，GitHub 作业摘要�
 超过上限应在本地拆成多个有效数据文件，再逐个上传。同一来源同一时刻只运行一个导入
 作业；处理期间不能覆盖文件。修改来源版本会取消旧任务，需要以新版本重新上传。
 
-服务端缓存目录由 `NM_INTEL_CACHE_ROOT` 指定，默认 `/var/lib/network-mapping/intel-cache`，
+服务端缓存目录由 `NM_INTEL_CACHE_ROOT` 指定，原生部署默认 `/var/lib/network-mapping/intel-cache`，Docker 镜像默认 `/var/lib/cyberspace-mapping/intel-cache`，
 必须可写并持久化；目录只授予服务账户访问权限。临时文件使用私有权限与随机 ID。
 没有异常记录时校验完成清理原文件；有隔离记录时保留原文件直到重新上传替换，便于离线
 核对全部异常。导入完成清理规范化文件；失败缓存保留供重试，重新上传会替换旧缓存。
@@ -291,7 +291,7 @@ systemd 等托管服务须将绝对路径写入服务的 `Environment`/`Environm
 保持目录私有；修改路径不会移动已有文件。
 
 官方镜像预创建 UID/GID `10001:10001`、权限 `0700` 的缓存目录，Compose 示例通过
-`server-data:/var/lib/network-mapping` 持久化。旧卷和宿主机 bind mount 会覆盖镜像目录，
+`server-data:/var/lib/cyberspace-mapping` 持久化。旧卷和宿主机 bind mount 会覆盖镜像目录，
 仍须检查其中缓存目录的属主、访问权限、只读标志和可用空间。修改容器环境后使用
 `docker compose … up -d --force-recreate`；仅 `restart` 不更新环境。容器中必须使用已挂载
 的绝对路径，不要选择只读根文件系统或仅 64 MiB 的 `/tmp`。

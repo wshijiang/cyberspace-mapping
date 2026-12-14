@@ -41,7 +41,7 @@
 
 管理员在「设置 → 前端部署」可以保存新修订，查看当前拓扑、下一次启动值及覆盖字段，并下载静态站点所需的启动配置。保存到数据库后，**重启服务端**应用改动。已经打开的控制台需刷新。Web 设置会保留修订历史，变更记入审计日志。
 
-服务端 CLI 使用相同的修订。可以在服务端停止时操作，命令连接配置中的 PostgreSQL。环境变量部署时保留 `--config-source env`，也可以在容器内用 `docker compose exec server /opt/network-mapping/bin/cyberspace-mapping-server --config-source env frontend show`。
+服务端 CLI 使用相同的修订。可以在服务端停止时操作，命令连接配置中的 PostgreSQL。环境变量部署时保留 `--config-source env`，也可以在容器内用 `docker compose exec server /opt/cyberspace-mapping/bin/cyberspace-mapping-server --config-source env frontend show`。
 
 ```sh
 cyberspace-mapping-server --config /etc/network-mapping/config.toml frontend show

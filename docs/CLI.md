@@ -24,10 +24,10 @@ cyberspace-mapping-server --config /path/to/config.toml limits show
 使用标准 Docker Compose 部署时，在 Compose 文件所在目录执行，例如：
 
 ```sh
-docker compose exec server /opt/network-mapping/bin/cyberspace-mapping-server --config-source env limits show
+docker compose exec server /opt/cyberspace-mapping/bin/cyberspace-mapping-server --config-source env limits show
 ```
 
-若容器使用挂载的 TOML，可改用 `--config-source file --config /etc/network-mapping/config.toml`。配置路径和环境变量应与目标服务实例一致；多数管理命令需要有效的 PostgreSQL 配置和连接权限。具体依赖、文件权限及启动覆盖规则见[启动配置检查](CONFIG_CHECK.md)和 [Docker 配置参考](DOCKER_CONFIGURATION.md)。避免在命令行参数或终端历史中暴露密码和密钥。
+若容器使用挂载的 TOML，可改用 `--config-source file --config /etc/cyberspace-mapping/config.toml`。配置路径和环境变量应与目标服务实例一致；多数管理命令需要有效的 PostgreSQL 配置和连接权限。具体依赖、文件权限及启动覆盖规则见[启动配置检查](CONFIG_CHECK.md)和 [Docker 配置参考](DOCKER_CONFIGURATION.md)。避免在命令行参数或终端历史中暴露密码和密钥。
 
 ## 命令索引
 

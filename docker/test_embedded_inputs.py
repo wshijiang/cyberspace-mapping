@@ -21,7 +21,7 @@ class EmbeddedInputsTests(unittest.TestCase):
             self.assertEqual(included, expected, path)
         runtime = (ROOT / 'Dockerfile').read_text().split(' AS runtime\n', 1)[1]
         self.assertIn('COPY --chmod=0555 docker/healthcheck.sh ./bin/healthcheck', runtime)
-        self.assertIn('CMD ["/opt/network-mapping/bin/healthcheck"]', runtime)
+        self.assertIn('CMD ["/opt/cyberspace-mapping/bin/healthcheck"]', runtime)
 
     def test_every_tracked_sql_is_in_the_runtime_copy_inputs(self):
         paths = subprocess.check_output(['git', 'ls-files', '--', '*.sql'], cwd=ROOT, text=True).splitlines()

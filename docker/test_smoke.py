@@ -20,19 +20,19 @@ class SqlBundleTests(unittest.TestCase):
 
     def test_all_sql_paths_and_contents_are_verified(self):
         checksum = hashlib.sha256(b'fixture sql').hexdigest()
-        calls = self.verify(f'{checksum}  /opt/network-mapping/source/database/init.sql\n'
-                            f'{checksum}  /opt/network-mapping/docs/migration.sql\n')
+        calls = self.verify(f'{checksum}  /opt/cyberspace-mapping/source/database/init.sql\n'
+                            f'{checksum}  /opt/cyberspace-mapping/docs/migration.sql\n')
         self.assertEqual(calls.call_count, 2)
 
     def test_missing_documentation_sql_fails(self):
         checksum = hashlib.sha256(b'fixture sql').hexdigest()
         with self.assertRaisesRegex(AssertionError, 'Bundled SQL'):
-            self.verify(f'{checksum}  /opt/network-mapping/source/database/init.sql\n')
+            self.verify(f'{checksum}  /opt/cyberspace-mapping/source/database/init.sql\n')
 
     def test_changed_sql_contents_fail(self):
         with self.assertRaisesRegex(AssertionError, 'Bundled SQL'):
-            self.verify('invalid  /opt/network-mapping/source/database/init.sql\n'
-                        'invalid  /opt/network-mapping/docs/migration.sql\n')
+            self.verify('invalid  /opt/cyberspace-mapping/source/database/init.sql\n'
+                        'invalid  /opt/cyberspace-mapping/docs/migration.sql\n')
 
 
 class ElasticsearchReadinessTests(unittest.TestCase):

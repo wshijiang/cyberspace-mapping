@@ -2024,12 +2024,12 @@ mod tests {
         );
         let (config, _) = super::Config::from_env_pairs(environment_pairs(&[(
             "NM__PRODUCT_RULES__FILE",
-            "/etc/network-mapping/rules.json",
+            "/etc/cyberspace-mapping/rules.json",
         )]))
         .unwrap();
         assert_eq!(
             config.product_rules.file.as_deref(),
-            Some(Path::new("/etc/network-mapping/rules.json"))
+            Some(Path::new("/etc/cyberspace-mapping/rules.json"))
         );
     }
 
@@ -2129,11 +2129,11 @@ mod tests {
         assert!(config.elasticsearch.ca_certificate_file.is_none());
         assert_eq!(
             config.database.init_database_file,
-            "/opt/network-mapping/source/database/init.sql"
+            "/opt/cyberspace-mapping/source/database/init.sql"
         );
         assert_eq!(
             config.database.sql_file_path,
-            "/opt/network-mapping/source/database/"
+            "/opt/cyberspace-mapping/source/database/"
         );
         assert_eq!(report.error_count(), 0);
     }
@@ -2211,10 +2211,13 @@ mod tests {
         std::fs::write(sql_dir.join("get_table_size.sql"), "SELECT 2;").unwrap();
         let content = include_str!("../docker/config.example.toml")
             .replace(
-                "/opt/network-mapping/source/database/init.sql",
+                "/opt/cyberspace-mapping/source/database/init.sql",
                 "source/database/init.sql",
             )
-            .replace("/opt/network-mapping/source/database/", "source/database/");
+            .replace(
+                "/opt/cyberspace-mapping/source/database/",
+                "source/database/",
+            );
         let file = root.path().join("config.toml");
         std::fs::write(&file, content).unwrap();
         let (config, _) = super::Config::from_file_with_check(&file).unwrap();
@@ -2239,11 +2242,11 @@ mod tests {
         let (config, _) = super::Config::from_env_pairs(environment_pairs(&[])).unwrap();
         assert_eq!(
             config.data_import.directory,
-            Path::new("/var/lib/network-mapping/data-import")
+            Path::new("/var/lib/cyberspace-mapping/data-import")
         );
         assert_eq!(
             config.data_export.directory,
-            Path::new("/var/lib/network-mapping/data-export")
+            Path::new("/var/lib/cyberspace-mapping/data-export")
         );
     }
     #[test]
@@ -2336,15 +2339,15 @@ mod tests {
             proxy_peer: String::new(),
         };
 
-        tls.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
+        tls.resolve_relative_to(Path::new("/etc/cyberspace-mapping/config.toml"));
 
         assert_eq!(
             tls.certificate_chain_file,
-            PathBuf::from("/etc/network-mapping/ssl/cert.pem")
+            PathBuf::from("/etc/cyberspace-mapping/ssl/cert.pem")
         );
         assert_eq!(
             tls.private_key_file,
-            PathBuf::from("/etc/network-mapping/ssl/key.pem")
+            PathBuf::from("/etc/cyberspace-mapping/ssl/key.pem")
         );
     }
 
@@ -2358,7 +2361,7 @@ mod tests {
             proxy_peer: String::new(),
         };
 
-        tls.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
+        tls.resolve_relative_to(Path::new("/etc/cyberspace-mapping/config.toml"));
 
         assert_eq!(
             tls.certificate_chain_file,
@@ -2374,11 +2377,11 @@ mod tests {
             config_file: Some(PathBuf::from("pgbackrest/pgbackrest.conf")),
             ..BackupConfig::default()
         };
-        backup.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
+        backup.resolve_relative_to(Path::new("/etc/cyberspace-mapping/config.toml"));
         assert_eq!(
             backup.config_file,
             Some(PathBuf::from(
-                "/etc/network-mapping/pgbackrest/pgbackrest.conf"
+                "/etc/cyberspace-mapping/pgbackrest/pgbackrest.conf"
             ))
         );
         assert!(matches!(backup.try_check(), Ok(true)));
@@ -2460,11 +2463,11 @@ mod tests {
             ..Default::default()
         };
 
-        frontend.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
+        frontend.resolve_relative_to(Path::new("/etc/cyberspace-mapping/config.toml"));
 
         assert_eq!(
             frontend.directory,
-            PathBuf::from("/etc/network-mapping/../frontend/dist")
+            PathBuf::from("/etc/cyberspace-mapping/../frontend/dist")
         );
     }
 
@@ -2474,11 +2477,11 @@ mod tests {
             directory: PathBuf::from("geoip"),
         };
 
-        maxmind.resolve_relative_to(Path::new("/etc/network-mapping/config.toml"));
+        maxmind.resolve_relative_to(Path::new("/etc/cyberspace-mapping/config.toml"));
 
         assert_eq!(
             maxmind.directory,
-            PathBuf::from("/etc/network-mapping/geoip")
+            PathBuf::from("/etc/cyberspace-mapping/geoip")
         );
     }
 
@@ -2908,7 +2911,7 @@ pub struct MailConfig {
     name = env!("CARGO_PKG_NAME"),
     version,
     about = env!("CARGO_PKG_DESCRIPTION"),
-    after_help = "原生：cyberspace-mapping-server --config ./config.toml limits show\nDocker：docker compose exec server /opt/network-mapping/bin/cyberspace-mapping-server --config-source env limits show\nDocker 挂载 TOML：在同一容器内使用 --config-source file --config /etc/network-mapping/config.toml。"
+    after_help = "原生：cyberspace-mapping-server --config ./config.toml limits show\nDocker：docker compose exec server /opt/cyberspace-mapping/bin/cyberspace-mapping-server --config-source env limits show\nDocker 挂载 TOML：在同一容器内使用 --config-source file --config /etc/cyberspace-mapping/config.toml。"
 )]
 pub struct Clis {
     /// 配置来源：原生默认 file，Docker 默认 env，也可挂载 TOML 使用 file

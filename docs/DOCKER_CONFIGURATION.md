@@ -25,8 +25,8 @@ TOML 示例仍是程序内置默认配置的来源，新增示例保持注释，
 
 file 模式不会自动继承内嵌示例新增的段：升级既有 `runtime/config.toml` 时需对照新版
 `docker/config.example.toml` 手动补齐。例如 `[data_import]`/`[data_export]` 需将 `directory`
-指向 `/var/lib/network-mapping/` 下的可写目录（示例值 `data-import`/`data-export`）；省略时
-代码相对默认值解析到只读的 `/etc/network-mapping` 挂载，导入/导出仍会失败。
+指向 `/var/lib/cyberspace-mapping/` 下的可写目录（示例值 `data-import`/`data-export`）；省略时
+代码相对默认值解析到只读的 `/etc/cyberspace-mapping` 挂载，导入/导出仍会失败。
 
 `--env-file docker/.env` 用于 Compose `${…}` 插值；`server.env_file: ./.env` 用于容器环境注入，
 两者用途不同。Compose 的 `environment` 会覆盖 `env_file` 中同名项；执行 Compose 时 shell 中的
@@ -49,14 +49,14 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | --- | --- | --- | --- |
 | `SERVER_IMAGE` | 字符串 | 无默认值，必填 | 服务端镜像；模板要求显式指定版本或 digest，`.env.example` 的版本占位符必须替换 |
 | `SERVER_TLS_NAME` | 字符串 | 默认 `localhost`；示例 `server.example.com` | HTTPS 健康检查使用的证书 DNS 名；HTTP 模式不需要，也不会生成证书 |
-| `SERVER_TLS_CA_FILE` | 字符串 | `/etc/network-mapping/tls/ca.pem` | HTTPS 健康探针 CA 路径；HTTP 模式不读取。 |
+| `SERVER_TLS_CA_FILE` | 字符串 | `/etc/cyberspace-mapping/tls/ca.pem` | HTTPS 健康探针 CA 路径；HTTP 模式不读取。 |
 | `SERVER_BIND_ADDRESS` | 字符串 | `127.0.0.1` | 宿主机端口绑定地址；直接对外提供服务可显式改为 `0.0.0.0` |
 | `SERVER_PUBLISH_PORT` | 整数 | `9999` | 宿主机发布端口，与容器监听端口可不同 |
 | `COMPOSE_PROFILES` | 逗号分隔字符串 | `.env.example` 为 `local-postgres,local-elasticsearch`；未设置则不启用可选服务 | 选择本地依赖服务，具体组合见下表 |
 | `SERVER_SQL_DIRECTORY` | 宿主机路径 | 未设置 | 仅使用 SQL 覆盖文件时必填；目录必须已存在且允许 UID 10001 读取 |
 | `NM_DEFAULT_ADMIN_USERNAME` | 字符串 | `admin` | 数据库中没有管理员时创建初始管理员的用户名；密码随机生成，不通过环境变量指定；已有管理员不受影响 |
 | `RUST_LOG` | 日志过滤表达式 | 未设置时为 `info`；使用 `--debug-model` 时为 `debug` | 例如 `info,cyberspace_mapping_server=debug`；控制文件日志，完整终端日志还需 `--verbose`；默认终端仍只显示启动摘要、警告和错误 |
-| `NM_INTEL_CACHE_ROOT` | 容器内持久目录 | `/var/lib/network-mapping/intel-cache` | IOC 离线导入缓存；直接从后端进程环境读取，TOML/env 模式均适用。目录须允许服务账户读写，默认位于 `server-data` 卷内；详见[权限排查](THREAT_INTELLIGENCE.md#导入缓存权限排查) |
+| `NM_INTEL_CACHE_ROOT` | 容器内持久目录 | `/var/lib/cyberspace-mapping/intel-cache` | IOC 离线导入缓存；直接从后端进程环境读取，TOML/env 模式均适用。目录须允许服务账户读写，默认位于 `server-data` 卷内；详见[权限排查](THREAT_INTELLIGENCE.md#导入缓存权限排查) |
 
 | `COMPOSE_PROFILES` 值 | 本地启动的依赖 | 需要配置的外部连接 |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
   `NM__TLS__PRIVATE_KEY_FILE`、`NM__DATABASE__INIT_DATABASE_FILE`、
   `NM__BACKUP__CONFIG_FILE`、`NM__ELASTICSEARCH__CA_CERTIFICATE_FILE` 都是路径，
   不是读取文件内容作为密钥的指令。
-- 路径均指容器内路径；env 模式下相对路径基于进程工作目录，官方镜像为 `/opt/network-mapping`。
+- 路径均指容器内路径；env 模式下相对路径基于进程工作目录，官方镜像为 `/opt/cyberspace-mapping`。
   修改路径时需同步挂载和权限，并满足只读根文件系统约束。
 
 ### 监听、安全与 HTTPS
@@ -98,11 +98,11 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__TLS__ENABLED` | 布尔 | `true` | 服务端 TLS 开关。关闭时可省略证书，监听规则由 `NM__TLS__DOCKER_HTTP` 决定 |
 | `NM__TLS__DOCKER_HTTP` | 字符串 | `disabled` | `disabled` 保留原生回环规则，`local` 为宿主机回环发布，`reverse_proxy` 为可信 HTTPS 反代 |
 | `NM__TLS__PROXY_PEER` | IP 字面量 | 未设置 | `reverse_proxy` 必填，填写服务端实际看到的代理来源 IP |
-| `NM__TLS__CERTIFICATE_CHAIN_FILE` | 路径字符串 | `/etc/network-mapping/tls/cert.pem` | PEM 证书链，需与私钥匹配 |
-| `NM__TLS__PRIVATE_KEY_FILE` | 路径字符串 | `/etc/network-mapping/tls/key.pem` | PEM 私钥，需允许 UID 10001 读取 |
+| `NM__TLS__CERTIFICATE_CHAIN_FILE` | 路径字符串 | `/etc/cyberspace-mapping/tls/cert.pem` | PEM 证书链，需与私钥匹配 |
+| `NM__TLS__PRIVATE_KEY_FILE` | 路径字符串 | `/etc/cyberspace-mapping/tls/key.pem` | PEM 私钥，需允许 UID 10001 读取 |
 
 服务端默认提供 HTTPS。标准 bridge Compose 可显式选择本机 HTTP 或可信反代。容器镜像通过 `NM_DEPLOYMENT=docker` 声明部署方式，`--config-source` 另行选择环境变量或 TOML。Linux host 网络仍可使用独立的 `compose.host.example.yml`，并监听回环地址。[连接模式与示例](DOCKER.md#docker-连接模式)
-标准 Compose 将 `docker/runtime/tls` 挂载到 `/etc/network-mapping/tls`，HTTPS 探针用 `ca.pem` 验证证书；`SERVER_TLS_CA_FILE` 可覆盖该路径。HTTP 探针不读取 CA。改变证书路径或目录时需同步调整挂载。
+标准 Compose 将 `docker/runtime/tls` 挂载到 `/etc/cyberspace-mapping/tls`，HTTPS 探针用 `ca.pem` 验证证书；`SERVER_TLS_CA_FILE` 可覆盖该路径。HTTP 探针不读取 CA。改变证书路径或目录时需同步调整挂载。
 
 端口映射为 `${SERVER_BIND_ADDRESS}:${SERVER_PUBLISH_PORT}:${NM__SERVER__PORT}`。
 例如宿主机 443 转发至容器 9999，只需设置 `SERVER_PUBLISH_PORT=443`，容器仍使用 HTTPS。
@@ -139,8 +139,8 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__DATABASE__POOL_CREATE_TIMEOUT_MS` | 整数，毫秒 | `5000` | 新建连接超时，必须大于 0 |
 | `NM__DATABASE__POOL_RECYCLE_TIMEOUT_MS` | 整数，毫秒 | `3000` | 回收检查超时，必须大于 0 |
 | `NM__DATABASE__TLS` | 布尔值 | `false` | 兼容字段；当前使用 `tokio_postgres::NoTls`，设为 `true` 也不会启用 PG TLS |
-| `NM__DATABASE__INIT_DATABASE_FILE` | 路径字符串 | `/opt/network-mapping/source/database/init.sql` | 启动初始化 SQL，不能为空；默认使用镜像内置文件 |
-| `NM__DATABASE__SQL_FILE_PATH` | 路径字符串 | `/opt/network-mapping/source/database/` | 查询 SQL 目录，保留结尾 `/` |
+| `NM__DATABASE__INIT_DATABASE_FILE` | 路径字符串 | `/opt/cyberspace-mapping/source/database/init.sql` | 启动初始化 SQL，不能为空；默认使用镜像内置文件 |
+| `NM__DATABASE__SQL_FILE_PATH` | 路径字符串 | `/opt/cyberspace-mapping/source/database/` | 查询 SQL 目录，保留结尾 `/` |
 
 使用密码文件时，服务端可设置 `NM__DATABASE__PASSWORD_FILE`，但本地 PG 模板仍要求
 直接密码插值。需同时调整 `postgres.environment`，例如改用官方 PG 的 `POSTGRES_PASSWORD_FILE`
@@ -197,17 +197,17 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 
 | 环境变量 | 类型 | 容器默认值 | 作用与约束 |
 | --- | --- | --- | --- |
-| `NM__LOG__DIRECTORY` | 路径字符串 | `/var/log/network-mapping` | 文件日志目录，必须可写，模板已挂载日志卷 |
+| `NM__LOG__DIRECTORY` | 路径字符串 | `/var/log/cyberspace-mapping` | 文件日志目录，必须可写，模板已挂载日志卷 |
 | `NM__LOG__FILE_NAME` | 字符串 | `server.json` | 日志文件名 |
 | `NM__LOG__FILE_ROLLING` | 整数 | `0` | `0` 按天、`1` 按小时、`2` 按分钟，其他 u8 值不滚动；不自动清理旧文件 |
 | `NM__LOG__STATUS_DURATION` | 整数，秒 | `5` | 系统资源采样间隔，必须大于 0 |
-| `NM__TEMPLATES__TEMPLATES_DIRECTORY` | 路径/Glob 字符串 | `/opt/network-mapping/templates/**/*.html` | HTML 模板匹配路径 |
+| `NM__TEMPLATES__TEMPLATES_DIRECTORY` | 路径/Glob 字符串 | `/opt/cyberspace-mapping/templates/**/*.html` | HTML 模板匹配路径 |
 | `NM__TEMPLATES__TEMPLATES_NAME` | 字符串 | `error.html` | 错误页模板名称 |
 | `NM__PRODUCT_RULES__FILE` | 可选路径字符串 | 未设置 | 只读挂载的服务产品 JSON 规则，随进程启动加载。[规则包说明](SERVICE_PRODUCT_RULES.md) |
-| `NM__MAXMIND__DIRECTORY` | 路径字符串 | `/var/lib/network-mapping/maxmind` | 可选 MMDB 数据目录；缺失时相关 IP 情报字段为空 |
-| `NM__SCANNER_DIAGNOSTICS__DIRECTORY` | 路径字符串 | `/var/lib/network-mapping/scanner-diagnostics` | 可写诊断存储；持有独占目录锁，部署限制见[诊断指南](SCANNER_DIAGNOSTICS.md) |
-| `NM__DATA_IMPORT__DIRECTORY` | 路径字符串 | `/var/lib/network-mapping/data-import` | 数据导入 CSV 落盘目录，必须可写；默认位于 server-data 卷 |
-| `NM__DATA_EXPORT__DIRECTORY` | 路径字符串 | `/var/lib/network-mapping/data-export` | 数据导出 CSV 落盘目录，必须可写；默认位于 server-data 卷，文件按保留期清理 |
+| `NM__MAXMIND__DIRECTORY` | 路径字符串 | `/var/lib/cyberspace-mapping/maxmind` | 可选 MMDB 数据目录；缺失时相关 IP 情报字段为空 |
+| `NM__SCANNER_DIAGNOSTICS__DIRECTORY` | 路径字符串 | `/var/lib/cyberspace-mapping/scanner-diagnostics` | 可写诊断存储；持有独占目录锁，部署限制见[诊断指南](SCANNER_DIAGNOSTICS.md) |
+| `NM__DATA_IMPORT__DIRECTORY` | 路径字符串 | `/var/lib/cyberspace-mapping/data-import` | 数据导入 CSV 落盘目录，必须可写；默认位于 server-data 卷 |
+| `NM__DATA_EXPORT__DIRECTORY` | 路径字符串 | `/var/lib/cyberspace-mapping/data-export` | 数据导出 CSV 落盘目录，必须可写；默认位于 server-data 卷，文件按保留期清理 |
 | `NM__PWD_HASH__M` | 整数，MiB | `64` | Argon2id 内存参数，代码换算为 KiB；需满足 Argon2 参数约束 |
 | `NM__PWD_HASH__T` | 整数 | `2` | Argon2id 迭代次数，需满足 Argon2 参数约束 |
 | `NM__PWD_HASH__P` | 整数 | `2` | Argon2id 并行度，需满足 Argon2 参数约束 |
@@ -216,7 +216,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 
 | 环境变量 | 类型 | 容器默认值 | 作用与约束 |
 | --- | --- | --- | --- |
-| `NM__FRONTEND__DIRECTORY` | 路径字符串 | `/opt/network-mapping/frontend/dist` | 一体部署使用的前端目录 |
+| `NM__FRONTEND__DIRECTORY` | 路径字符串 | `/opt/cyberspace-mapping/frontend/dist` | 一体部署使用的前端目录 |
 | `NM__FRONTEND__MODE` | 枚举字符串 | 数据库初始值 `bundled` | `bundled` 或 `external` |
 | `NM__FRONTEND__API_ORIGIN` | HTTPS origin 或空字符串 | 数据库初始值为空 | 空值使用同源，外置模式填入 HTTPS origin 时启用浏览器直连 |
 | `NM__FRONTEND__WEB_ORIGIN` | HTTPS origin 或空字符串 | 数据库初始值为空 | 直连时为必填的前端 origin |
@@ -347,7 +347,7 @@ Docker Compose 自身的全部通用选项见[官方参考](https://docs.docker.
 | `services.server.logging.options.max-file` | `3` | Docker 日志文件保留数量；不控制应用文件日志 |
 
 服务端健康检查来自 Dockerfile：每 30 秒、超时 5 秒、启动宽限 120 秒、连续失败 3 次标记不健康。
-镜像使用 `/opt/network-mapping/bin/healthcheck` 访问 `/healthz`，按 `NM__TLS__ENABLED`、`NM__SERVER__HOST` 和 `NM__SERVER__PORT` 自动选择 HTTP(S)、IPv4/IPv6 与端口。HTTPS 校验 `SERVER_TLS_NAME` 和 `SERVER_TLS_CA_FILE` 指定的 CA；HTTP 无需证书。
+镜像使用 `/opt/cyberspace-mapping/bin/healthcheck` 访问 `/healthz`，按 `NM__TLS__ENABLED`、`NM__SERVER__HOST` 和 `NM__SERVER__PORT` 自动选择 HTTP(S)、IPv4/IPv6 与端口。HTTPS 校验 `SERVER_TLS_NAME` 和 `SERVER_TLS_CA_FILE` 指定的 CA；HTTP 无需证书。
 无需登录，响应仅有 `200`/`503` 状态码、正文为空，表示缓存的 PG/ES 就绪状态，不检查前端资源。每 5 秒检查一次、单项最多 2 秒、15 秒过期；详情见[健康检查 API](DEPLOYMENT.md#健康检查-api)。文件模式的探针参数需与 TOML 一致，覆盖方式见[部署指南](DOCKER.md)。
 
 模板以注释形式提供以下可选覆盖项，使用时按需启用：
@@ -410,9 +410,9 @@ services:
 
 | 来源 / 顶层声明 | 容器目标路径 | 用途 |
 | --- | --- | --- |
-| `./runtime/tls`（相对 `docker/`） | `/etc/network-mapping/tls`，只读 | `cert.pem`、`key.pem`、`ca.pem` 及可选 ES CA |
-| `volumes.server-data` | `/var/lib/network-mapping` | 可选 MaxMind、扫描器诊断、导入/导出 CSV 与 IOC 导入缓存 |
-| `volumes.server-logs` | `/var/log/network-mapping` | 应用 JSON 文件日志 |
+| `./runtime/tls`（相对 `docker/`） | `/etc/cyberspace-mapping/tls`，只读 | `cert.pem`、`key.pem`、`ca.pem` 及可选 ES CA |
+| `volumes.server-data` | `/var/lib/cyberspace-mapping` | 可选 MaxMind、扫描器诊断、导入/导出 CSV 与 IOC 导入缓存 |
+| `volumes.server-logs` | `/var/log/cyberspace-mapping` | 应用 JSON 文件日志 |
 | `volumes.postgres-data` | `/var/lib/postgresql` | PostgreSQL 数据 |
 | `volumes.elasticsearch-data` | `/usr/share/elasticsearch/data` | ES 数据 |
 
@@ -425,7 +425,7 @@ services:
 | --- | --- | --- |
 | `services.server.volumes[].type` | `bind` | 绑定已有宿主机目录 |
 | `services.server.volumes[].source` | `${SERVER_SQL_DIRECTORY:?…}` | 自定义 SQL 目录，必填 |
-| `services.server.volumes[].target` | `/etc/network-mapping/sql` | 容器 SQL 挂载目录 |
+| `services.server.volumes[].target` | `/etc/cyberspace-mapping/sql` | 容器 SQL 挂载目录 |
 | `services.server.volumes[].read_only` | `true` | 只读 |
 | `services.server.volumes[].bind.create_host_path` | `false` | 源目录不存在时失败，不自动创建空目录 |
 
@@ -444,7 +444,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml \
 以下字段存在于配置类型中，但未纳入当前 env 白名单或内置配置叶字段。
 将名称直接转成 `NM__…` 会报未知字段，不能依据 TOML 支持情况推断 env 支持。
 需要文件配置时可通过只读挂载 TOML，并显式设置
-`command: ["--config-source", "file", "--config", "/etc/network-mapping/config.toml"]`。
+`command: ["--config-source", "file", "--config", "/etc/cyberspace-mapping/config.toml"]`。
 file 模式不再用 `NM__…` 覆盖 TOML；Compose 端口映射和探针环境仍需与 TOML 的监听端口保持一致。
 
 | TOML 字段 | 类型 / 默认值 | 作用与配置入口 |

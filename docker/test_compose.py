@@ -90,7 +90,7 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(server['environment']['NM__DATABASE__HOST'], '127.0.0.1')
         self.assertEqual(server['environment']['NM__ELASTICSEARCH__URL'], 'http://127.0.0.1:9200')
         self.assertNotIn('SERVER_TLS_NAME', server['environment'])
-        self.assertFalse(any(v['target'].startswith('/etc/network-mapping/tls')
+        self.assertFalse(any(v['target'].startswith('/etc/cyberspace-mapping/tls')
                              for v in server['volumes']))
 
 

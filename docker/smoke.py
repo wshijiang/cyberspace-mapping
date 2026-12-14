@@ -68,7 +68,7 @@ def postgres_ready(container):
 
 def https_request(container, path, *, body=False):
     options = ['curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', '5', '--cacert',
-               '/etc/network-mapping/tls/ca.pem', '--resolve', 'localhost:9999:127.0.0.1']
+               '/etc/cyberspace-mapping/tls/ca.pem', '--resolve', 'localhost:9999:127.0.0.1']
     if body:
         options.append('--fail')
     else:
@@ -103,11 +103,11 @@ def verify_sql_bundle(image):
     assert paths, 'No tracked SQL files found'
     expected = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths}
     result = docker('run', '--rm', '--entrypoint', 'sha256sum', image,
-                    *('/opt/network-mapping/' + path for path in paths))
+                    *('/opt/cyberspace-mapping/' + path for path in paths))
     actual = {}
     for line in result.stdout.splitlines():
         checksum, path = line.split(None, 1)
-        actual[path.strip().removeprefix('/opt/network-mapping/')] = checksum
+        actual[path.strip().removeprefix('/opt/cyberspace-mapping/')] = checksum
     assert actual == expected, 'Bundled SQL differs from the release sources'
     docker('run', '--rm', '--entrypoint', 'sha256sum', image, '--check', 'SQL-SHA256SUMS')
 
@@ -192,10 +192,10 @@ def main():
             server = namespace+'-server'
             start(server, image, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
                   '-e', 'SERVER_TLS_NAME=localhost', '--env-file', str(env_file),
-                  '--mount', f'type=bind,src={tls},dst=/etc/network-mapping/tls,readonly',
+                  '--mount', f'type=bind,src={tls},dst=/etc/cyberspace-mapping/tls,readonly',
                   '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
-                  '--tmpfs', '/var/lib/network-mapping:rw,uid=10001,gid=10001,mode=0700',
-                  '--tmpfs', '/var/log/network-mapping:rw,uid=10001,gid=10001,mode=0700')
+                  '--tmpfs', '/var/lib/cyberspace-mapping:rw,uid=10001,gid=10001,mode=0700',
+                  '--tmpfs', '/var/log/cyberspace-mapping:rw,uid=10001,gid=10001,mode=0700')
 
             wait_until(lambda: https_ready(server), 'HTTPS login did not become ready',
                        containers=(es_name, pg_name, server))
@@ -212,7 +212,7 @@ def main():
             docker('start', server)
             wait_until(lambda: https_ready(server), 'Server did not recover after restart',
                        containers=(es_name, pg_name, server))
-            docker('exec', server, '/opt/network-mapping/bin/healthcheck')
+            docker('exec', server, '/opt/cyberspace-mapping/bin/healthcheck')
             docker('stop', '--time', '60', server)
 
             # Exercise the same image without a TLS mount. Local probes must use
@@ -222,9 +222,9 @@ def main():
                   '--security-opt', 'no-new-privileges:true', '--env-file', str(env_file),
                   '-e', 'NM__TLS__ENABLED=false', '-e', 'NM__SERVER__HOST=127.0.0.1',
                   '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
-                  '--tmpfs', '/var/lib/network-mapping:rw,uid=10001,gid=10001,mode=0700',
-                  '--tmpfs', '/var/log/network-mapping:rw,uid=10001,gid=10001,mode=0700')
-            wait_until(lambda: docker('exec', plaintext, '/opt/network-mapping/bin/healthcheck',
+                  '--tmpfs', '/var/lib/cyberspace-mapping:rw,uid=10001,gid=10001,mode=0700',
+                  '--tmpfs', '/var/log/cyberspace-mapping:rw,uid=10001,gid=10001,mode=0700')
+            wait_until(lambda: docker('exec', plaintext, '/opt/cyberspace-mapping/bin/healthcheck',
                                       check=False, timeout=10).returncode == 0,
                        'Certificate-free HTTP readiness did not become ready',
                        containers=(es_name, pg_name, plaintext))

@@ -29,7 +29,7 @@ class ArchiveTests(unittest.TestCase):
                     'mediaType': 'application/vnd.oci.image.manifest.v1+json'}
 
         config = blob({'architecture': architecture, 'os': 'linux', 'config': {
-            'User': '10001:10001', 'Entrypoint': ['/opt/network-mapping/bin/cyberspace-mapping-server'],
+            'User': '10001:10001', 'Entrypoint': ['/opt/cyberspace-mapping/bin/cyberspace-mapping-server'],
             'Labels': {'org.opencontainers.image.title': 'cyberspace-mapping-'+component,
                        'org.opencontainers.image.version': '1.2.3',
                        'org.opencontainers.image.revision': 'a'*40,

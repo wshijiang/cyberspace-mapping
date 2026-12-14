@@ -14,7 +14,7 @@ services:
     extra_hosts: ["host.docker.internal:host-gateway"]
     # 可选：完整终端日志；自定义 command 时保留配置来源。
     # command: ["--config-source", "env", "--verbose"]
-    # 文件模式改为 ["--config-source", "file", "--config", "/etc/network-mapping/config.toml"]，
+    # 文件模式改为 ["--config-source", "file", "--config", "/etc/cyberspace-mapping/config.toml"]，
     # 并启用下面的 runtime/config.toml 挂载，填写 TOML 中的三个必填密钥。
     # 可选资源限制，根据实际容量调整；默认不显式限制。
     # cpus: 2.0
@@ -24,11 +24,11 @@ services:
     security_opt: [no-new-privileges:true]
     ports: ["${SERVER_BIND_ADDRESS:-127.0.0.1}:${SERVER_PUBLISH_PORT:-9999}:${NM__SERVER__PORT:-9999}"]
     volumes:
-      - ./runtime/tls:/etc/network-mapping/tls:ro
-      - server-data:/var/lib/network-mapping
-      - server-logs:/var/log/network-mapping
+      - ./runtime/tls:/etc/cyberspace-mapping/tls:ro
+      - server-data:/var/lib/cyberspace-mapping
+      - server-logs:/var/log/cyberspace-mapping
       # 仅文件配置模式使用；将 config.example.toml 复制到 runtime/config.toml 后填写。
-      # - ./runtime/config.toml:/etc/network-mapping/config.toml:ro
+      # - ./runtime/config.toml:/etc/cyberspace-mapping/config.toml:ro
     # 可选文件密钥：在 .env 中启用对应 _FILE 并删除直接值行，先准备可被 UID 10001 读取的文件。
     # secrets: [server-encrypt-key, scanner-token-pepper, database-password]
     # ES API Key 可加入 elasticsearch-api-key；用户认证改用 elasticsearch-username、elasticsearch-password。
@@ -47,7 +47,7 @@ services:
     # 可选探针覆盖，调用与镜像相同的 /healthz 探针，保留 PG/ES 就绪检查。
     # 协议、地址、端口及 CA 按环境变量自动选择；文件模式参数见部署文档。
     # healthcheck:
-    #   test: [CMD, /opt/network-mapping/bin/healthcheck]
+    #   test: [CMD, /opt/cyberspace-mapping/bin/healthcheck]
     #   interval: 30s
     #   timeout: 5s
     #   start_period: 120s
