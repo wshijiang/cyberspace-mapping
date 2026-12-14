@@ -1,12 +1,13 @@
-site_name: Network Mapping 文档
+site_name: Cyberspace Mapping 文档（实验性）
 site_description: 网络测绘系统技术文档
-site_url: https://blog.abdc.world
+site_url: https://docs.abdc.world/s/
 
 docs_dir: ../docs
 site_dir: site
 exclude_docs: |
   /en/
   /INTERNATIONALIZATION_PLAN.md
+  /TRANSPORT_ENDPOINTS_RECOVERY_PLAN.md
 
 theme:
   name: material
@@ -59,7 +60,7 @@ nav:
       - 操作系统识别: OS_DETECTION.md
       - 技术栈识别: WEB_DETECTION.md
       - 技术栈目录: WEB_TECHNOLOGY_CATALOG.md
-      - 技术标签图标: https://github.com/wshijiang/network-mapping-vue/blob/feat/web-technology-detection/docs/WEB_TECHNOLOGY_ICONS.md
+      - 技术标签图标: https://docs.abdc.world/w/WEB_TECHNOLOGY_ICONS/
       - 资产搜索: SEARCH_SYNTAX.md
       - 数据导入: DATA_IMPORT.md
       - 数据导出: DATA_EXPORT.md
@@ -117,7 +118,7 @@ hooks:
   - hooks.py
 
 repo_url: https://github.com/wshijiang/network-mapping
-repo_name: wshijiang/network-mapping
+repo_name: wshijiang/cyberspace-mapping
 edit_uri: edit/main/docs/
 
 markdown_extensions:
@@ -153,7 +154,7 @@ extra:
 
 # 版权信息
 copyright: >
-  Copyright &copy; 2026 Network Mapping Project.
+  Copyright &copy; 2026 Cyberspace Mapping Project.
   All rights reserved.
   <br>
 

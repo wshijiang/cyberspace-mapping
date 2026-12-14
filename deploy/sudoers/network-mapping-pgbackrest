@@ -1,4 +1,4 @@
-# Network Mapping Web backup operations.
+# Cyberspace Mapping Web backup operations.
 #
 # Install as /etc/sudoers.d/network-mapping-pgbackrest with owner root:root and mode 0440.
 # If the service account, stanza, binary, or config path differs, update this file and config.toml

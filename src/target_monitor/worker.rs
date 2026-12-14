@@ -457,7 +457,7 @@ async fn emit_monitor_event(
     context["change_count"] = json!(group.len());
     context["mail_template"] = json!(crate::mail_template::MONITOR_ALERT_TEMPLATE_KEY);
     context["mail_context"] = json!({
-        "system_name": "Network Mapping",
+        "system_name": "Cyberspace Mapping",
         "rule_name": rule_name,
         "event_label": kind_label(group[0].kind),
         "severity": severity,

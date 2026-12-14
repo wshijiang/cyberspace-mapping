@@ -71,7 +71,7 @@ pub fn build(
         ("成功率", "success_rate_change_points", " 个百分点"),
     ].into_iter().map(|(label, key, unit)| json!({"label": label, "value": signed(&payload["comparison"][key], unit)})).collect();
     Ok(json!({
-        "system_name": "Network Mapping",
+        "system_name": "Cyberspace Mapping",
         "report_label": match payload["period"]["type"].as_str() {
             Some("daily") => "日报",
             Some("weekly") => "周报",

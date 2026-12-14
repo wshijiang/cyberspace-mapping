@@ -60,7 +60,7 @@ pub fn context(
     // Legacy summary variables remain available alongside the shared event-specific mail fields.
     let mut c = Context::new();
     for (key, value) in [
-        ("system_name", "Network Mapping"),
+        ("system_name", "Cyberspace Mapping"),
         ("title", title),
         ("body", body),
         ("severity", severity),
@@ -594,7 +594,7 @@ mod tests {
             for provider in ["feishu", "telegram"] {
                 let rendered =
                     validate_source(provider, &event_default_source(event), event).unwrap();
-                assert!(rendered.text_body.contains("Network Mapping"));
+                assert!(rendered.text_body.contains("Cyberspace Mapping"));
                 if event == "user.login" {
                     assert!(rendered.text_body.contains("192.0.2.10"));
                 }

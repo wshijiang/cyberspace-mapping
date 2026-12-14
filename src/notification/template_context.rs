@@ -52,7 +52,7 @@ pub async fn resolve(pool: &Pool, event: &str, stored: &Value) -> Result<Value, 
                 .ok_or_else(|| Outcome::failure("notification_source_unavailable", false))?
         };
         return Ok(
-            json!({"system_name":"Network Mapping","event_label":if offline {"掉线"} else {"恢复"},
+            json!({"system_name":"Cyberspace Mapping","event_label":if offline {"掉线"} else {"恢复"},
             "scanner_id":scanner,"scanner_name":row.get::<_,Option<String>>("name").filter(|s| !s.is_empty()).unwrap_or_else(||scanner.clone()),
             "location":row.get::<_,Option<String>>("location").unwrap_or_default(),
             "last_seen_at":row.get::<_,chrono::DateTime<chrono::Utc>>("last_seen_at").format("%Y-%m-%d %H:%M:%S UTC").to_string(),

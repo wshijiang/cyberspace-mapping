@@ -1,6 +1,6 @@
 # 前端部署
 
-[服务端部署](DEPLOYMENT.md) · [Docker 部署](DOCKER.md) · [控制台文档](https://github.com/wshijiang/network-mapping-vue/blob/main/docs/DOCKER.md)
+[服务端部署](DEPLOYMENT.md) · [Docker 部署](DOCKER.md) · [控制台文档](https://docs.abdc.world/w/DOCKER/)
 
 默认采用一体部署，由服务端提供页面、静态资源和 API。升级时保留现有访问入口和前端目录即可。分离部署使用配套控制台的同一份 Vite `dist/`，静态站点托管在站点根目录。
 

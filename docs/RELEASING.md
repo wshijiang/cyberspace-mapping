@@ -7,8 +7,8 @@
 | 组件 | 上次版本 | 本次版本 | 更新说明 |
 | --- | --- | --- | --- |
 | API / 服务端 | 0.1.30 | **0.1.31** | [服务端 CHANGELOG](CHANGELOG.md) |
-| 扫描器 | 0.1.21 | **0.1.22** | [扫描端 CHANGELOG](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/CHANGELOG.md) |
-| Web 控制台 | 0.1.24 | **0.1.25** | [前端 CHANGELOG](https://github.com/wshijiang/network-mapping-vue/blob/main/docs/CHANGELOG.md) |
+| 扫描器 | 0.1.21 | **0.1.22** | [扫描端 CHANGELOG](https://docs.abdc.world/a/CHANGELOG/) |
+| Web 控制台 | 0.1.24 | **0.1.25** | [前端 CHANGELOG](https://docs.abdc.world/w/CHANGELOG/) |
 
 
 本次包含搜索新鲜度异步化（心跳续租锁超时修复）、情报标注与搜索耗时优化、数据导出/导入、联测、Syslog 转发、技术栈与操作系统识别扩充、飞书/Telegram 通知增强及相应控制台页面。自 0.1.30 升级为幂等增量迁移，未引入 ES 投影结构变更。版本继续各自递增，不要求三个组件的数字相同。

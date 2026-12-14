@@ -185,7 +185,7 @@ pub(super) async fn claim(pool: &Pool) -> Result<ClaimOutcome> {
     let short_title: String = title.chars().take(120).collect();
     let short_body: String = body.chars().take(1400).collect();
     let text = format!(
-        "[Network Mapping] {short_title}\n级别：{severity}\n{short_body}\n事件 ID：{event}"
+        "[Cyberspace Mapping] {short_title}\n级别：{severity}\n{short_body}\n事件 ID：{event}"
     );
     let mut context: Value = row.get("context");
     if let Some(outage) = row.get::<_, Option<i64>>("outage_id") {

@@ -306,7 +306,7 @@ pub(super) fn attach_report_image(mut payload: Value, image_key: &str) -> Result
             .as_str()
             .ok_or_else(|| Outcome::failure("invalid_payload", false))?;
         Ok(
-            json!({"msg_type":"post","content":{"post":{"zh_cn":{"title":"Network Mapping 报告","content":[[{"tag":"text","text":text}],[{"tag":"img","image_key":image_key}]]}}}}),
+            json!({"msg_type":"post","content":{"post":{"zh_cn":{"title":"Cyberspace Mapping 报告","content":[[{"tag":"text","text":text}],[{"tag":"img","image_key":image_key}]]}}}}),
         )
     } else {
         Err(Outcome::failure("invalid_payload", false))

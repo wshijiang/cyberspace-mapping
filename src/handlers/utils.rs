@@ -1238,7 +1238,7 @@ async fn test_mail_server_h(
         "这是一封测试邮件，用于测试您设置的邮件服务器是否正常工作。如果您没有发送测试邮件请忽略此封邮件。",
     );
     let mail_title = String::from("Test");
-    let mail_account_name = Some(String::from("Network Mapping"));
+    let mail_account_name = Some(String::from("Cyberspace Mapping"));
 
     let proxy = match crate::notification::email_proxy(
         pool.get_ref(),

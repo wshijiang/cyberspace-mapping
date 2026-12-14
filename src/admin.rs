@@ -854,7 +854,7 @@ pub async fn bind_twofa(
         1,
         30,
         secret32.to_bytes()?,
-        Some("Network Mapping".to_string()),
+        Some("Cyberspace Mapping".to_string()),
         username.clone(),
     )?;
     let url = totp.get_url();
@@ -958,7 +958,7 @@ pub async fn confirm_twofa_binding(
         1,
         30,
         secret,
-        Some("Network Mapping".to_string()),
+        Some("Cyberspace Mapping".to_string()),
         username.to_string(),
     )?;
     if !totp_token_verify(totp, token).await? {

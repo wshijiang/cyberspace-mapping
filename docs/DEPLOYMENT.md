@@ -4,7 +4,7 @@
 
 [项目首页](../README.md) · [文档中心](README.md)
 
-本文是服务端部署入口，面向 Linux，覆盖部署选型、安装顺序、原生服务托管和升级。容器的具体命令见 [Docker 部署指南](DOCKER.md)；扫描节点见[扫描端部署指南](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/DEPLOYMENT.md)。已有 PG 扫描结果的升级必须先阅读[Elasticsearch 存储与迁移](ELASTICSEARCH.md)，不能按空库流程直接切换。
+本文是服务端部署入口，面向 Linux，覆盖部署选型、安装顺序、原生服务托管和升级。容器的具体命令见 [Docker 部署指南](DOCKER.md)；扫描节点见[扫描端部署指南](https://docs.abdc.world/a/DEPLOYMENT/)。已有 PG 扫描结果的升级必须先阅读[Elasticsearch 存储与迁移](ELASTICSEARCH.md)，不能按空库流程直接切换。
 Docker 环境变量的全部字段、默认值及 Compose 设置见[完整配置参考](DOCKER_CONFIGURATION.md)。前端默认由服务端托管，也可独立托管后采用前端服务器转发或浏览器直连。见[前端部署](FRONTEND_DEPLOYMENT.md)。
 
 可信 IOC 自动标记和 AI 审核通过数据库与 Web 管理，无需修改扫描器。部署时可配置
@@ -394,7 +394,7 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' http://127.0.0.1:9
 ```ini
 # /etc/systemd/system/network-mapping-server.service
 [Unit]
-Description=Network Mapping Server
+Description=Cyberspace Mapping Server
 After=network-online.target
 Wants=network-online.target
 

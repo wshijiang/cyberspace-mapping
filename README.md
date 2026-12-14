@@ -1,4 +1,6 @@
-# Network Mapping
+# Cyberspace Mapping
+
+> **实验性项目** · 接口、配置和数据格式可能发生不兼容变更。升级前请备份数据并在独立环境中验证。
 
 **分布式网络测绘与资产管理平台**
 
@@ -8,7 +10,7 @@
 
 ## 版本与升级
 
-本次准备 **服务端 0.1.31**，配套服务端 **0.1.31**、扫描器 **0.1.22**、控制台 **0.1.25**。release PR 待审，tag 尚未推送；更新内容见[CHANGELOG](docs/CHANGELOG.md)，升级顺序与合并后 tag 核对见[配套发布指南](https://github.com/wshijiang/network-mapping/blob/main/docs/RELEASING.md)。自 0.1.30 升级为幂等增量迁移，更旧版本须先完成传输端点迁移；模块套件使用 IPC **3**。
+本次准备 **服务端 0.1.31**，配套服务端 **0.1.31**、扫描器 **0.1.22**、控制台 **0.1.25**。release PR 待审，tag 尚未推送；更新内容见[CHANGELOG](docs/CHANGELOG.md)，升级顺序与合并后 tag 核对见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。自 0.1.30 升级为幂等增量迁移，更旧版本须先完成传输端点迁移；模块套件使用 IPC **3**。
 
 ## 核心能力
 
@@ -36,8 +38,8 @@ flowchart LR
 | 仓库 | 职责 | 技术 |
 | --- | --- | --- |
 | **本仓库** | API、调度、数据存储、页面托管与运维 | Rust / Actix Web |
-| [Network-Mapping-Scanner](https://github.com/wshijiang/Network-Mapping-Scanner) | 扫描任务执行、结果上传与节点诊断 | Rust / Tokio |
-| [network-mapping-vue](https://github.com/wshijiang/network-mapping-vue) | Web 控制台、搜索与资产展示 | Vue / Vite |
+| [cyberspace-mapping-scanner](https://github.com/wshijiang/Network-Mapping-Scanner) | 扫描任务执行、结果上传与节点诊断 | Rust / Tokio |
+| [cyberspace-mapping-vue](https://github.com/wshijiang/network-mapping-vue) | Web 控制台、搜索与资产展示 | Vue / Vite |
 
 ## 快速开始
 

@@ -2,7 +2,7 @@
 
 本文的控制台备份管理适用于原生部署。Docker 部署由宿主机、独立备份服务或数据库平台执行备份，既有自定义桥接的迁移见 [Docker 备份](DOCKER.md#docker-备份)。
 
-本文说明如何为 Network Mapping 使用的 PostgreSQL 部署 pgBackRest，并通过系统管理页面
+本文说明如何为 Cyberspace Mapping 使用的 PostgreSQL 部署 pgBackRest，并通过系统管理页面
 查看备份、手动执行备份、检查 WAL 归档以及查看任务日志。文中的路径、PostgreSQL 版本、
 服务账户和存储参数都是示例，上线前必须按实际环境调整。
 
@@ -36,7 +36,7 @@
 Vue 数据备份页面
     │ 管理员会话 + CSRF
     ▼
-Network Mapping Actix Web API
+Cyberspace Mapping Actix Web API
     │ 固定二进制 + 白名单参数
     ▼
 pgBackRest ───── PostgreSQL 数据目录和 WAL
@@ -192,9 +192,9 @@ sudo -u postgres pgbackrest --stanza=network_mapping --output=json info
 | 6 | 指定备份不存在 | 核对备份标签和仓库编号 |
 | 99 | 其他仓库错误 | 查看详细日志，检查网络、权限和对象存储配置 |
 
-## 6. 配置 Network Mapping Web 服务
+## 6. 配置 Cyberspace Mapping Web 服务
 
-在 Network Mapping 的 `config.toml` 中启用：
+在 Cyberspace Mapping 的 `config.toml` 中启用：
 
 ```toml
 [backup]
@@ -221,12 +221,12 @@ max_output_bytes = 1048576
 | `command_timeout_seconds` | 手动备份/check 最大执行时间，超时会终止子进程 |
 | `max_output_bytes` | 每个 stdout/stderr 字段最大保存量，超出时保留末尾内容 |
 
-修改后重启 Network Mapping 服务。启动时会自动创建 `backup_job` 表；升级前仍建议按正常
+修改后重启 Cyberspace Mapping 服务。启动时会自动创建 `backup_job` 表；升级前仍建议按正常
 流程备份应用数据库。
 
 ### 6.1 推荐权限模型
 
-仓库已经提供可直接落地的 sudo 模式，不需要让 Network Mapping 读取 PostgreSQL 数据目录，
+仓库已经提供可直接落地的 sudo 模式，不需要让 Cyberspace Mapping 读取 PostgreSQL 数据目录，
 也不需要把 Web 服务改成 root 或 postgres：
 
 ```text
@@ -263,7 +263,7 @@ postgres 账户读取数据目录、pgBackRest 配置和仓库
 
 以下步骤假设：
 
-- Network Mapping systemd 服务账户是 `network-mapping`；
+- Cyberspace Mapping systemd 服务账户是 `network-mapping`；
 - pgBackRest 运行账户是 `postgres`；
 - 二进制为 `/usr/bin/pgbackrest`；
 - 配置为 `/etc/pgbackrest/pgbackrest.conf`；
@@ -284,7 +284,7 @@ id postgres
 和“对该 unit 允许精确 sudoers 桥接”之间做明确选择。本节的 sudo 方案要求
 `NoNewPrivileges=no`。
 
-如果服务账户尚未创建，应在安装 Network Mapping 服务时创建系统账户，并让应用目录由部署
+如果服务账户尚未创建，应在安装 Cyberspace Mapping 服务时创建系统账户，并让应用目录由部署
 账户管理、运行所需文件只读。示例：
 
 ```sh
@@ -386,7 +386,7 @@ sudo -u network-mapping sudo -n -u postgres -- /bin/sh -c id
 
 ### 6.4 文件权限和启动验证
 
-使用 sudo 模式时，Network Mapping 服务账户只需要执行 `/usr/bin/sudo`；pgBackRest 配置、
+使用 sudo 模式时，Cyberspace Mapping 服务账户只需要执行 `/usr/bin/sudo`；pgBackRest 配置、
 PostgreSQL 数据目录和备份仓库继续只授权给 postgres：
 
 ```sh
@@ -396,7 +396,7 @@ sudo chown -R postgres:postgres /var/lib/pgbackrest /var/log/pgbackrest /var/spo
 sudo chmod 0750 /var/lib/pgbackrest /var/log/pgbackrest /var/spool/pgbackrest
 ```
 
-最后重启 Network Mapping，进入数据备份页面。页面应显示“sudo → postgres”，能够刷新状态
+最后重启 Cyberspace Mapping，进入数据备份页面。页面应显示“sudo → postgres”，能够刷新状态
 并运行检查；标准错误中不应出现密码提示。
 
 ## 7. 安装定时任务
@@ -563,7 +563,7 @@ sudo -u postgres pgbackrest \
 
 1. PostgreSQL 能正常进入可读写状态；
 2. 关键表存在且数量合理；
-3. Network Mapping 能在隔离配置下登录和查询；
+3. Cyberspace Mapping 能在隔离配置下登录和查询；
 4. 恢复时间点符合预期；
 5. 实际 RTO 是否达标。
 
@@ -574,13 +574,13 @@ sudo -u postgres pgbackrest \
 
 ### 页面提示“管理功能未启用”
 
-检查 Network Mapping `config.toml` 中 `[backup].enabled` 是否为 `true`，并确认修改的是
+检查 Cyberspace Mapping `config.toml` 中 `[backup].enabled` 是否为 `true`，并确认修改的是
 服务实际使用的配置文件。重启服务后查看启动日志中的 backup 配置摘要。
 
 ### 页面提示无法执行 pgBackRest
 
 先确认页面显示的执行模式。使用本文推荐的 `run_as_user = "postgres"`
-时，应在 Network Mapping 服务账户下测试与后端完全相同的命令：
+时，应在 Cyberspace Mapping 服务账户下测试与后端完全相同的命令：
 
 ```sh
 sudo -u network-mapping sudo -n -u postgres -- \
@@ -648,7 +648,7 @@ pgBackRest `log-path` 或 systemd journal 中查看。
 
 - 仅管理员可以访问备份 API，所有写操作受 CSRF 中间件保护。
 - 不在页面、Git、systemd unit 或审计事件中保存仓库密钥。
-- 配置文件和仓库目录使用最小权限，Network Mapping 服务不以 root 运行。
+- 配置文件和仓库目录使用最小权限，Cyberspace Mapping 服务不以 root 运行。
 - 修改 stanza、仓库地址、加密口令、保留策略或 timer 前先备份配置并记录变更。
 - 多仓库和对象存储配置必须验证 TLS、凭据轮换、网络故障和异地恢复。
 - 备份成功、`check` 成功和 `verify` 成功都不能替代真实恢复。
@@ -671,7 +671,7 @@ sudo systemctl disable --now \
 systemctl list-units 'pgbackrest-*'
 ```
 
-停用 Web 手动功能可将 `[backup].enabled` 改为 `false` 并重启 Network Mapping。删除仓库、
+停用 Web 手动功能可将 `[backup].enabled` 改为 `false` 并重启 Cyberspace Mapping。删除仓库、
 执行 `expire` 或更换加密口令属于高风险操作，不包含在停用步骤中。
 
 ## 14. 上线验收

@@ -904,7 +904,7 @@ pub(crate) async fn enqueue_task_terminal(
         crate::mail_template::TASK_COMPLETED_TEMPLATE_KEY
     };
     let mail_context = json!({
-        "system_name": "Network Mapping",
+        "system_name": "Cyberspace Mapping",
         "task_id": task.task_id,
         "status_label": status_label,
         "username": task.initiator,

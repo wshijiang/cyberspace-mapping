@@ -1,10 +1,10 @@
 # Server deployment
 
-[Documentation](README.md) · [Full deployment reference (Chinese)](https://github.com/wshijiang/network-mapping/blob/main/docs/DEPLOYMENT.md)
+[Documentation](README.md) · [Full deployment reference (Chinese)](https://docs.abdc.world/s/DEPLOYMENT/)
 
 ## Components and prerequisites
 
-Deploy PostgreSQL and Elasticsearch 9.5.x or 9.6.x, then the Rust server with the built Web console, and finally register scanner nodes. Component versions are independent; confirm task/result and Worker compatibility before upgrading. Container deployment and systemd installation details remain in the [Chinese deployment reference](https://github.com/wshijiang/network-mapping/blob/main/docs/DEPLOYMENT.md) and [Docker guide](https://github.com/wshijiang/network-mapping/blob/main/docs/DOCKER.md).
+Deploy PostgreSQL and Elasticsearch 9.5.x or 9.6.x, then the Rust server with the built Web console, and finally register scanner nodes. Component versions are independent; confirm task/result and Worker compatibility before upgrading. Container deployment and systemd installation details remain in the [Chinese deployment reference](https://docs.abdc.world/s/DEPLOYMENT/) and [Docker guide](https://docs.abdc.world/s/DOCKER/).
 
 Source builds require the Rust toolchain for edition 2024, PostgreSQL, trusted CA certificates, and the frontend build. Check the pinned Dockerfile/CI for native build dependencies.
 
@@ -15,7 +15,7 @@ cd network-mapping
 cargo build --locked --release
 ```
 
-For standalone hosting, use a frontend reverse proxy or configure an HTTPS API origin for same-site direct access. Bundled hosting remains the default. See the [frontend deployment guide](https://github.com/wshijiang/network-mapping/blob/main/docs/FRONTEND_DEPLOYMENT.md) for CLI, TOML, environment settings and recovery.
+For standalone hosting, use a frontend reverse proxy or configure an HTTPS API origin for same-site direct access. Bundled hosting remains the default. See the [frontend deployment guide](https://docs.abdc.world/s/FRONTEND_DEPLOYMENT/) for CLI, TOML, environment settings and recovery.
 
 Build the frontend in its separate repository with `pnpm install --frozen-lockfile` and `pnpm build`. Set the server's `[frontend].directory` to the resulting `dist/` directory. The distribution must contain all four entries: `index.html`, `login.html`, `search.html` and `asset.html`, as well as their assets.
 
@@ -37,7 +37,7 @@ Check the real HTTPS sign-in page and representative authenticated APIs using a 
 
 Before upgrades, preserve PostgreSQL and Elasticsearch data and the existing `server.encrypt_key` and scanner pepper. Follow feature-specific migrations: transport-aware endpoint changes require the documented offline rebuild; notification queue changes require coordinated server replacement. Do not discard immutable observations, keys or node identities to force an upgrade.
 
-See the [current service protocol and migration matrix](https://github.com/wshijiang/network-mapping/blob/main/docs/SERVICE_PROTOCOLS.md), [change log](https://github.com/wshijiang/network-mapping/blob/main/docs/CHANGELOG.md) and [complete deployment guide](https://github.com/wshijiang/network-mapping/blob/main/docs/DEPLOYMENT.md) before production rollout.
+See the [current service protocol and migration matrix](https://docs.abdc.world/s/SERVICE_PROTOCOLS/), [change log](https://docs.abdc.world/s/CHANGELOG/) and [complete deployment guide](https://docs.abdc.world/s/DEPLOYMENT/) before production rollout.
 
 ## Language support
 

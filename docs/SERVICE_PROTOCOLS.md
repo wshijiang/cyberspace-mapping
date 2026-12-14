@@ -269,7 +269,7 @@ Fennec RAT 规则匹配两份公开观测的完整叶证书 SHA-256。重新签�
 
 ### XMRig 挖矿软件
 
-新版扫描器可在已识别的 HTTP/HTTPS 端点主动获取只读 XMRig 摘要。采集开关在扫描节点的 `[service_detection]` 下设置 `xmrig_summary = true`，并由现有 Web 内容富化开关控制。默认关闭。请求固定到原端点，直接响应通过验证后仅保存用于判断的摘要字段。规则也可以读取旧观察中已有的同类有效响应。[扫描器使用说明](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/USAGE.md#xmrig-摘要采集)
+新版扫描器可在已识别的 HTTP/HTTPS 端点主动获取只读 XMRig 摘要。采集开关在扫描节点的 `[service_detection]` 下设置 `xmrig_summary = true`，并由现有 Web 内容富化开关控制。默认关闭。请求固定到原端点，直接响应通过验证后仅保存用于判断的摘要字段。规则也可以读取旧观察中已有的同类有效响应。[扫描器使用说明](https://docs.abdc.world/a/USAGE/#xmrig-摘要采集)
 
 匹配项为 `id=xmrig`、`category=mining_software`、`basis=service_declaration`。版本来自一致的软件声明，可用 `product = "xmrig@6.24.0"` 查询。判断范围限于端点返回的软件自报信息，软件当前运行状态和资产授权情况需要结合独立证据复核。
 

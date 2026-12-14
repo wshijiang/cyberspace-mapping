@@ -214,7 +214,7 @@ pub(crate) fn template_variables(template_key: &str) -> Vec<MailTemplateVariable
             MailTemplateVariable {
                 key: "system_name",
                 label: "系统名称",
-                example: "Network Mapping",
+                example: "Cyberspace Mapping",
             },
             MailTemplateVariable {
                 key: "username",
@@ -236,7 +236,7 @@ pub(crate) fn template_variables(template_key: &str) -> Vec<MailTemplateVariable
             MailTemplateVariable {
                 key: "system_name",
                 label: "系统名称",
-                example: "Network Mapping",
+                example: "Cyberspace Mapping",
             },
             MailTemplateVariable {
                 key: "alert_type",
@@ -268,7 +268,7 @@ pub(crate) fn template_variables(template_key: &str) -> Vec<MailTemplateVariable
             MailTemplateVariable {
                 key: "system_name",
                 label: "系统名称",
-                example: "Network Mapping",
+                example: "Cyberspace Mapping",
             },
             MailTemplateVariable {
                 key: "event_label",
@@ -311,7 +311,7 @@ pub(crate) fn template_variables(template_key: &str) -> Vec<MailTemplateVariable
                 MailTemplateVariable {
                     key: "system_name",
                     label: "系统名称",
-                    example: "Network Mapping",
+                    example: "Cyberspace Mapping",
                 },
                 MailTemplateVariable {
                     key: "report_label",
@@ -404,7 +404,7 @@ pub(crate) fn template_variables(template_key: &str) -> Vec<MailTemplateVariable
             MailTemplateVariable {
                 key: "system_name",
                 label: "系统名称",
-                example: "Network Mapping",
+                example: "Cyberspace Mapping",
             },
             MailTemplateVariable {
                 key: "task_id",
@@ -466,7 +466,7 @@ pub(crate) fn template_variables(template_key: &str) -> Vec<MailTemplateVariable
             MailTemplateVariable {
                 key: "system_name",
                 label: "系统名称",
-                example: "Network Mapping",
+                example: "Cyberspace Mapping",
             },
             MailTemplateVariable {
                 key: "rule_name",
@@ -531,7 +531,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
     }
     if template_key == HEALTH_ALERT_TEMPLATE_KEY {
         return Ok(Context::from_serialize(json!({
-            "system_name": "Network Mapping",
+            "system_name": "Cyberspace Mapping",
             "alert_type": "slow_request",
             "severity": "warning",
             "occurred_at": "2026-08-18 15:30:00",
@@ -544,7 +544,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
     }
     if template_key == SCANNER_OUTAGE_TEMPLATE_KEY {
         return Ok(Context::from_serialize(json!({
-            "system_name": "Network Mapping",
+            "system_name": "Cyberspace Mapping",
             "event_label": "掉线",
             "scanner_name": "华东扫描器",
             "scanner_id": "01952f0c-0000-7000-8000-000000000001",
@@ -560,7 +560,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
     ) {
         let failed = template_key == TASK_FAILED_TEMPLATE_KEY;
         return Ok(Context::from_serialize(json!({
-            "system_name": "Network Mapping",
+            "system_name": "Cyberspace Mapping",
             "task_id": "01952f0c-0000-7000-8000-000000000001",
             "status_label": if failed { "失败" } else { "完成" },
             "username": "admin",
@@ -576,7 +576,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
     }
     if template_key == MONITOR_ALERT_TEMPLATE_KEY {
         return Ok(Context::from_serialize(json!({
-            "system_name": "Network Mapping",
+            "system_name": "Cyberspace Mapping",
             "rule_name": "生产网段监控",
             "event_label": "端口开放",
             "severity": "warning",
@@ -589,7 +589,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
         }))?);
     }
     Ok(Context::from_serialize(json!({
-        "system_name": "Network Mapping",
+        "system_name": "Cyberspace Mapping",
         "username": "admin",
         "login_time": "2026-08-13 20:30:00",
         "source_ip": "192.0.2.10"
@@ -598,7 +598,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
 
 pub fn login_context(username: &str, source_ip: &str) -> Result<Context, tera::Error> {
     Context::from_serialize(json!({
-        "system_name": "Network Mapping",
+        "system_name": "Cyberspace Mapping",
         "username": username,
         "login_time": crate::system_time::format_now(),
         "source_ip": source_ip
@@ -1015,7 +1015,7 @@ async fn send_rendered_mail_with_id(
     };
     let message = Message::builder()
         .from(Mailbox::new(
-            Some("Network Mapping".to_owned()),
+            Some("Cyberspace Mapping".to_owned()),
             email_config.account_username.parse()?,
         ))
         .to(recipient.parse()?)
@@ -1175,7 +1175,7 @@ pub async fn send_scanner_outage_email(
         return Ok(false);
     };
     let context = Context::from_serialize(json!({
-        "system_name": "Network Mapping",
+        "system_name": "Cyberspace Mapping",
         "event_label": if mail.kind == "offline" { "掉线" } else { "恢复" },
         "scanner_name": mail.scanner_name,
         "scanner_id": mail.scanner_id,
@@ -1224,7 +1224,7 @@ pub(crate) fn health_alert_context(event: &HealthEvent) -> Result<Context, tera:
         .map(|(label, value)| json!({ "label": label, "value": value }))
         .collect::<Vec<_>>();
     Context::from_serialize(json!({
-        "system_name": "Network Mapping",
+        "system_name": "Cyberspace Mapping",
         "alert_type": event.alert_type,
         "severity": event.severity,
         "occurred_at": crate::system_time::format_now(),
@@ -1346,7 +1346,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(rendered.subject.contains("Network Mapping"));
+        assert!(rendered.subject.contains("Cyberspace Mapping"));
         assert!(rendered.html_body.contains("alice"));
         assert!(rendered.html_body.contains("style="));
         assert!(rendered.text_body.contains("192.0.2.10"));

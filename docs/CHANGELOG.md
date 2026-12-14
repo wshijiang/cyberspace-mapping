@@ -1,6 +1,6 @@
 # 服务端更新日志
 
-[文档中心](README.md) · [配套发布与升级](https://github.com/wshijiang/network-mapping/blob/main/docs/RELEASING.md)
+[文档中心](README.md) · [配套发布与升级](https://docs.abdc.world/s/RELEASING/)
 
 ## 未发布
 

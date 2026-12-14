@@ -81,7 +81,9 @@ class DocumentationBuildTests(unittest.TestCase):
                     continue  # Error templates use the deployment's absolute site_url.
                 path = page.relative_to(output).as_posix().removesuffix("index.html")
                 base = "https://example.test/preview/" + path
-                links = PageLinks(page.read_text())
+                html = page.read_text()
+                self.assertNotRegex(html, r'href="https://github[.]com/wshijiang/[^"]+/blob/[^"]+/docs/[^"]+[.]md', page)
+                links = PageLinks(html)
                 self.assertEqual(len(links.alternates), 2, page)
                 self.assertEqual(sorted(links.alternates), sorted(links.menu), page)
                 for resource in links.urls:

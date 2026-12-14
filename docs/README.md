@@ -1,4 +1,6 @@
-# Network Mapping 服务端文档
+# Cyberspace Mapping 服务端文档
+
+> **实验性项目** · 接口、配置和数据格式可能发生不兼容变更。升级前请备份数据并在独立环境中验证。
 
 [项目首页](../README.md) · [文档维护与本地预览](DOCUMENTATION.md)
 
@@ -9,7 +11,7 @@
 
 ## 本次版本
 
-服务端 **0.1.31**；配套服务端 **0.1.31**、扫描器 **0.1.22**、控制台 **0.1.25**。变更见[更新日志](CHANGELOG.md)，迁移、IPC 3 与发布次序见[配套发布指南](https://github.com/wshijiang/network-mapping/blob/main/docs/RELEASING.md)。
+服务端 **0.1.31**；配套服务端 **0.1.31**、扫描器 **0.1.22**、控制台 **0.1.25**。变更见[更新日志](CHANGELOG.md)，迁移、IPC 3 与发布次序见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。
 
 ## 版本更新
 
@@ -132,9 +134,9 @@
 
 | 组件 | 文档职责 | 入口 |
 | --- | --- | --- |
-| 服务端 | 系统部署、扫描协议、存储、运维及外部 API | [服务端文档中心](https://github.com/wshijiang/network-mapping/blob/main/docs/README.md) |
-| 扫描器 | 节点部署、引擎配置、执行恢复及本地诊断 | [扫描器文档中心](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/README.md) |
-| Web 控制台 | 页面操作、前端集成、组件及交互验证 | [Web 文档中心](https://github.com/wshijiang/network-mapping-vue/blob/main/docs/README.md) |
+| 服务端 | 系统部署、扫描协议、存储、运维及外部 API | [服务端文档中心](https://docs.abdc.world/s/) |
+| 扫描器 | 节点部署、引擎配置、执行恢复及本地诊断 | [扫描器文档中心](https://docs.abdc.world/a/) |
+| Web 控制台 | 页面操作、前端集成、组件及交互验证 | [Web 文档中心](https://docs.abdc.world/w/) |
 
 ## 文档维护
 

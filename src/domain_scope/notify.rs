@@ -147,7 +147,7 @@ pub(crate) fn event(
         "new_count": new.0, "gone_count": gone.0,
         "mail_template": crate::mail_template::MONITOR_ALERT_TEMPLATE_KEY,
         "mail_context": {
-            "system_name": "Network Mapping", "rule_name": name, "event_label": label,
+            "system_name": "Cyberspace Mapping", "rule_name": name, "event_label": label,
             "severity": "info", "change_count": new.0 + gone.0, "changes": rows,
             "occurred_at": crate::system_time::format_now(), "detail_path": detail_path,
         },

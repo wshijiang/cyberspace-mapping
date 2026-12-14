@@ -296,7 +296,7 @@ sudo curl --fail --show-error --silent --cacert docker/runtime/tls/ca.pem \
 
 随后从浏览器和**实际扫描节点**访问正式域名，检查静态资源、管理员登录和 API 鉴权。`SERVER_TLS_NAME` 只用于容器探针，不会创建 DNS 记录，也不会让客户端自动信任证书。使用 443 代理入口时，节点配置的是代理域名及 443，而非 Compose 内部服务名 `server` 或容器监听端口。
 
-在控制台创建扫描器，按[扫描端部署指南](https://github.com/wshijiang/Network-Mapping-Scanner/blob/main/docs/DEPLOYMENT.md)完成注册。确认心跳、`accepting_tasks`、地址族/profile、首个授权任务、结果上传及搜索。`healthy` 表示近期 PG/ES 检查通过，不替代这组验收。
+在控制台创建扫描器，按[扫描端部署指南](https://docs.abdc.world/a/DEPLOYMENT/)完成注册。确认心跳、`accepting_tasks`、地址族/profile、首个授权任务、结果上传及搜索。`healthy` 表示近期 PG/ES 检查通过，不替代这组验收。
 
 ## Docker 备份
 
