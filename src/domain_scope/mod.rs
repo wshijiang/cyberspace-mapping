@@ -4,6 +4,8 @@ pub mod cli;
 pub mod config;
 pub(crate) mod enumeration;
 pub(crate) mod feedback;
+#[cfg(test)]
+mod guard_tests;
 pub(crate) mod modules;
 pub(crate) mod notify;
 pub(crate) mod query;

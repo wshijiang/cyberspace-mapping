@@ -77,6 +77,19 @@ fn default_dns_class() -> String {
 }
 
 pub fn canonical_domain(value: &str) -> Result<String, String> {
+    canonical_name(value, false)
+}
+
+// DNS RDATA names are not scan targets: underscores occur in real responses,
+// and the root name denotes an unavailable service (notably null MX).
+fn canonical_record_domain(value: &str) -> Result<String, String> {
+    if value.trim() == "." {
+        return Ok(".".into());
+    }
+    canonical_name(value, true)
+}
+
+fn canonical_name(value: &str, allow_underscore: bool) -> Result<String, String> {
     let value = value.trim();
     let value = value
         .strip_suffix('.')
@@ -91,9 +104,11 @@ pub fn canonical_domain(value: &str) -> Result<String, String> {
         || labels.iter().any(|label| {
             label.is_empty()
                 || label.len() > 63
-                || !label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                || !label.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || byte == b'-'
+                        || (allow_underscore && byte == b'_')
+                })
                 || label.starts_with('-')
                 || label.ends_with('-')
         })
@@ -281,19 +296,21 @@ fn canonical_rdata(
             Ok((value.clone(), value.clone(), Some(value), None))
         }
         "CNAME" | "NS" | "PTR" => {
-            let target = canonical_domain(&answer.value)?;
-            Ok((target.clone(), target.clone(), None, Some(target)))
+            let target = canonical_record_domain(&answer.value)?;
+            let target_domain = (target != ".").then(|| target.clone());
+            Ok((target.clone(), target, None, target_domain))
         }
         "MX" => {
             let priority = answer
                 .priority
                 .ok_or_else(|| "MX record requires priority".to_owned())?;
-            let target = canonical_domain(&answer.value)?;
+            let target = canonical_record_domain(&answer.value)?;
+            let target_domain = (target != ".").then(|| target.clone());
             Ok((
                 target.clone(),
                 format!("priority={priority};target={target}"),
                 None,
-                Some(target),
+                target_domain,
             ))
         }
         "SRV" => {
@@ -306,12 +323,13 @@ fn canonical_rdata(
             let port = answer
                 .port
                 .ok_or_else(|| "SRV record requires port".to_owned())?;
-            let target = canonical_domain(&answer.value)?;
+            let target = canonical_record_domain(&answer.value)?;
+            let target_domain = (target != ".").then(|| target.clone());
             Ok((
                 target.clone(),
                 format!("priority={priority};weight={weight};port={port};target={target}"),
                 None,
-                Some(target),
+                target_domain,
             ))
         }
         // For RDATA that is not modelled into typed fields, preserve the scanner's
@@ -329,6 +347,53 @@ fn canonical_rdata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_names_accept_underscores_and_service_unavailability_without_expanding_scan_targets() {
+        for (kind, value, expected_target) in [
+            ("MX", "_dc-mx.Example.COM.", Some("_dc-mx.example.com")),
+            ("MX", ".", None),
+            ("SRV", ".", None),
+            (
+                "CNAME",
+                "_service.example.com",
+                Some("_service.example.com"),
+            ),
+        ] {
+            let mut answer = DnsAnswer {
+                record_type: kind.into(),
+                value: value.into(),
+                ttl: 60,
+                priority: Some(0),
+                weight: Some(0),
+                port: Some(0),
+            };
+            normalize_answer(&mut answer).unwrap();
+            // Normalization must remain idempotent before ES record creation.
+            normalize_answer(&mut answer).unwrap();
+            let record = CanonicalDnsRecord::from_answer(
+                "default",
+                "resolver",
+                "example.com",
+                "IN",
+                &answer,
+            )
+            .unwrap();
+            assert_eq!(record.target_domain.as_deref(), expected_target);
+            assert!(canonical_scan_domain(&answer.value).is_err());
+        }
+        for invalid in [
+            "",
+            "bad..example",
+            "bad name.example",
+            "a.example..",
+            "bad/label.example",
+        ] {
+            assert!(canonical_record_domain(invalid).is_err(), "{invalid}");
+        }
+        assert!(canonical_record_domain(&format!("{}.example", "a".repeat(64))).is_err());
+        assert!(canonical_record_domain(&format!("{}.example", "a".repeat(254))).is_err());
+    }
 
     #[test]
     fn canonicalizes_domains_and_target_records() {

@@ -506,7 +506,7 @@ async fn refill_dns(
         let tx = client.transaction().await?;
         let allowed: Vec<String> = tx
             .query(
-                "SELECT d FROM unnest($1::TEXT[]) d WHERE domain_scope_name_allowed($2, d)",
+                "SELECT d FROM domain_scope_allowed_names($2, $1::TEXT[]) d",
                 &[&candidates, &json!(scope.config)],
             )
             .await?
@@ -1246,6 +1246,62 @@ mod tests {
             tx.rollback().await.unwrap();
 
             let config_json = json!(config);
+            // Keep a reference implementation to verify the batched suffix
+            // lookup against the former per-name scan, including boundaries.
+            client.batch_execute(
+                "CREATE FUNCTION domain_scope_name_allowed_legacy(config JSONB, candidate TEXT)
+                 RETURNS BOOLEAN LANGUAGE SQL STABLE AS $$
+                 SELECT (EXISTS (SELECT 1 FROM jsonb_array_elements_text(config->'suffixes') s
+                    WHERE candidate=s OR right(candidate,length(s)+1)='.'||s)
+                    OR COALESCE((config->>'network_domains')::BOOLEAN,FALSE))
+                 AND NOT dns_domain_excluded(candidate)
+                 AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(config->'excluded_domains') s
+                    WHERE candidate=s OR right(candidate,length(s)+1)='.'||s) $$;"
+            ).await.unwrap();
+            let candidates = [
+                "example.com",
+                "a.example.com",
+                "www.example.com",
+                "notexample.com",
+                "example.org",
+                "a.private.example.com",
+                "x.blocked.example.com",
+                "example.com.evil",
+                "EXAMPLE.COM",
+                "",
+                ".",
+            ];
+            for network_domains in [false, true] {
+                for suffixes in [json!([]), json!(["example.com", "example.org"])] {
+                    let mut cfg = config_json.clone();
+                    cfg["network_domains"] = json!(network_domains);
+                    cfg["suffixes"] = suffixes;
+                    for names in std::iter::once(Vec::<String>::new()).chain(
+                        candidates
+                            .iter()
+                            .map(|name| vec!["www.example.com".into(), (*name).into()]),
+                    ) {
+                        let row = client.query_one(
+                            "SELECT domain_scope_names_allowed($1,$2) = NOT EXISTS (
+                               SELECT 1 FROM unnest($2::TEXT[]) d WHERE NOT domain_scope_name_allowed_legacy($1,d)),
+                               ARRAY(SELECT d FROM domain_scope_allowed_names($1,$2) d) =
+                               ARRAY(SELECT d FROM unnest($2::TEXT[]) d WHERE domain_scope_name_allowed_legacy($1,d))",
+                            &[&cfg, &names]
+                        ).await.unwrap();
+                        assert!(row.get::<_, bool>(0), "cfg={cfg}, names={names:?}");
+                        assert!(row.get::<_, bool>(1), "filtered cfg={cfg}, names={names:?}");
+                    }
+                }
+            }
+            let null_denied: bool = client
+                .query_one(
+                    "SELECT NOT domain_scope_names_allowed($1,ARRAY[NULL]::TEXT[])",
+                    &[&config_json],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(null_denied);
             for (name, expected) in [
                 ("www.example.com", true),
                 ("example.org", true),

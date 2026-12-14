@@ -1132,6 +1132,7 @@ async fn get_scanners_h(
                 }).map(|scanner| json!({
                     "scanner_id":scanner.scanner_id,"name":scanner.name,
                     "is_enable":scanner.is_enable,"is_online":scanner.is_online,
+                    "runtime_state":scanner.runtime_state,
                     "supports_ipv4":scanner.supports_ipv4,"supports_ipv6":scanner.supports_ipv6,
                     "ipv4_ready":scanner.ipv4_ready,"ipv6_ready":scanner.ipv6_ready,
                     "scan_capabilities":{

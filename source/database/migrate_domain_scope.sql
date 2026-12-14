@@ -77,19 +77,51 @@ LANGUAGE SQL STABLE AS $$
     ) END;
 $$;
 
+-- Build lookup maps once per task, rather than expanding a large config for
+-- every DNS target. No persistent cache: edits and global exclusions take effect
+-- in the current statement snapshot, including heartbeat and upload guards.
+CREATE OR REPLACE FUNCTION domain_scope_allowed_names(config JSONB, candidates TEXT[]) RETURNS SETOF TEXT
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    suffixes JSONB;
+    exclusions JSONB;
+    network_domains BOOLEAN := COALESCE((config->>'network_domains')::BOOLEAN, FALSE);
+    candidate TEXT;
+    ancestor TEXT;
+    dot INTEGER;
+    allowed BOOLEAN;
+BEGIN
+    SELECT COALESCE(jsonb_object_agg(s, TRUE), '{}'::JSONB) INTO suffixes
+        FROM jsonb_array_elements_text(config->'suffixes') s WHERE s IS NOT NULL;
+    SELECT COALESCE(jsonb_object_agg(s, TRUE), '{}'::JSONB) INTO exclusions
+        FROM jsonb_array_elements_text(config->'excluded_domains') s WHERE s IS NOT NULL;
+    <<names>>
+    FOREACH candidate IN ARRAY COALESCE(candidates, '{}'::TEXT[]) LOOP
+        IF candidate IS NULL OR dns_domain_excluded(candidate) THEN CONTINUE; END IF;
+        ancestor := candidate;
+        allowed := network_domains;
+        LOOP
+            IF exclusions ? ancestor THEN CONTINUE names; END IF;
+            allowed := allowed OR suffixes ? ancestor;
+            dot := position('.' IN ancestor);
+            EXIT WHEN dot = 0;
+            ancestor := substring(ancestor FROM dot + 1);
+        END LOOP;
+        IF allowed THEN RETURN NEXT candidate; END IF;
+    END LOOP;
+    RETURN;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION domain_scope_names_allowed(config JSONB, candidates TEXT[]) RETURNS BOOLEAN
+LANGUAGE SQL STABLE AS $$
+    SELECT count(*) = COALESCE(cardinality(candidates), 0)
+    FROM domain_scope_allowed_names(config, candidates);
+$$;
+
 CREATE OR REPLACE FUNCTION domain_scope_name_allowed(config JSONB, candidate TEXT) RETURNS BOOLEAN
 LANGUAGE SQL STABLE AS $$
-    SELECT (
-        EXISTS (
-            SELECT 1 FROM jsonb_array_elements_text(config->'suffixes') s(suffix)
-            WHERE candidate = s.suffix OR right(candidate, length(s.suffix) + 1) = '.' || s.suffix
-        ) OR COALESCE((config->>'network_domains')::BOOLEAN, FALSE)
-    )
-    AND NOT dns_domain_excluded(candidate)
-    AND NOT EXISTS (
-        SELECT 1 FROM jsonb_array_elements_text(config->'excluded_domains') x(name)
-        WHERE candidate = x.name OR right(candidate, length(x.name) + 1) = '.' || x.name
-    );
+    SELECT domain_scope_names_allowed(config, ARRAY[candidate]);
 $$;
 
 CREATE OR REPLACE FUNCTION domain_scope_ip_allowed(config JSONB, policy JSONB, ip INET) RETURNS BOOLEAN
@@ -160,10 +192,10 @@ LANGUAGE SQL STABLE AS $$
                AND (task.generation_metadata #>> '{domain_scope,module}') IN ('bruteforce', 'permutation')
                AND (s.config->'modules'->(task.generation_metadata #>> '{domain_scope,module}')->>'enabled') = 'true'
                AND cardinality(task.dns_targets) > 0
+               AND domain_scope_names_allowed(s.config, task.dns_targets)
                AND NOT EXISTS (
                    SELECT 1 FROM unnest(task.dns_targets) d
-                   WHERE NOT domain_scope_name_allowed(s.config, d)
-                      OR NOT domain_scope_enum_name_allowed(s.id, d)
+                   WHERE NOT domain_scope_enum_name_allowed(s.id, d)
                )
                AND NOT EXISTS (
                    SELECT 1 FROM domain_related_root r
@@ -180,9 +212,7 @@ LANGUAGE SQL STABLE AS $$
            WHEN task.task_kind = 'dns' THEN
                s.config->>'mode' IN ('resolve', 'scan')
                AND cardinality(task.dns_targets) > 0
-               AND NOT EXISTS (
-                   SELECT 1 FROM unnest(task.dns_targets) d WHERE NOT domain_scope_name_allowed(s.config, d)
-               )
+               AND domain_scope_names_allowed(s.config, task.dns_targets)
            ELSE
                s.config->>'mode' = 'scan' AND task.scan_profile = 'port_only'
                AND cardinality(task.task_target) > 0
