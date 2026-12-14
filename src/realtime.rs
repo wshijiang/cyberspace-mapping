@@ -186,6 +186,8 @@ type HeartbeatCheck = tokio::sync::OnceCell<Result<SessionCheck, ()>>;
 struct SessionStreams {
     count: u64,
     checking: std::sync::Weak<HeartbeatCheck>,
+    probes: tokio::sync::watch::Sender<()>,
+    last_probe: Option<tokio::time::Instant>,
 }
 
 impl ResourceEvents {
@@ -211,11 +213,44 @@ impl ResourceEvents {
             return None;
         }
         session.count += 1;
+        let probes = session.probes.subscribe();
         connections.total += 1;
         Some(Lease {
+            probes,
             session_key,
             connections: self.connections.clone(),
         })
+    }
+
+    // An idle HTTP/1 stream may not observe a peer FIN until a write, and the
+    // first write can succeed before the reset arrives. Probe only this session
+    // under pressure. Never reclaim a lease until the response actually drops.
+    async fn admit(&self, token: &str) -> Option<Lease> {
+        if let Some(lease) = self.lease(token).await {
+            return Some(lease);
+        }
+        let key = openssl::sha::sha256(token.as_bytes());
+        let now = tokio::time::Instant::now();
+        let wait_until = {
+            let mut counts = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            let session = counts.by_session.get_mut(&key)?;
+            let start = match session.last_probe {
+                Some(at) if now.duration_since(at) < Duration::from_secs(2) => at,
+                _ => {
+                    session.last_probe = Some(now);
+                    let sender = session.probes.clone();
+                    sender.send_replace(());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        sender.send_replace(());
+                    });
+                    now
+                }
+            };
+            start + Duration::from_millis(250)
+        };
+        tokio::time::sleep_until(wait_until).await;
+        self.lease(token).await
     }
 
     pub(crate) fn usage(&self) -> serde_json::Value {
@@ -256,6 +291,7 @@ impl ResourceEvents {
 }
 
 struct Lease {
+    probes: tokio::sync::watch::Receiver<()>,
     session_key: [u8; 32],
     connections: Arc<Mutex<ConnectionCounts>>,
 }
@@ -623,7 +659,7 @@ async fn observe(
     if *resource != "system_data" && !events.online.load(Ordering::Acquire) {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    let Some(lease) = events.lease(&session.session).await else {
+    let Some(lease) = events.admit(&session.session).await else {
         return HttpResponse::TooManyRequests()
             .insert_header(("Retry-After", "30"))
             .finish();
@@ -702,6 +738,9 @@ async fn observe(
             }
             tokio::select! {
                 biased;
+                Ok(()) = state._lease.probes.changed() => {
+                    return Some((Ok(web::Bytes::from_static(b": probe\n\n")), state));
+                }
                 _ = state.heartbeat.tick() => {
                     let login = LoginToken { pool: state.pool.get_ref().clone() };
                     let check = state._lease.heartbeat_check();
@@ -1912,6 +1951,65 @@ mod tests {
             None
         );
     }
+    #[actix_web::test]
+    async fn admission_reaps_closed_http1_streams_without_evicting_live_clients() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let events = ResourceEvents::new(RuntimeConfig::new(
+            SseLimits {
+                per_session: 20,
+                per_instance: 32,
+            },
+            1,
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data = web::Data::new(events.clone());
+        let server = actix_web::HttpServer::new(move || {
+            actix_web::App::new().app_data(data.clone()).route(
+                "/",
+                web::get().to(|events: web::Data<ResourceEvents>| async move {
+                    let lease = events.lease("same").await.unwrap();
+                    HttpResponse::Ok().streaming(futures_util::stream::unfold(
+                        (lease, false),
+                        |(mut lease, ready)| async move {
+                            if ready {
+                                lease.probes.changed().await.ok()?;
+                            }
+                            Some((
+                                Ok::<_, actix_web::Error>(web::Bytes::from_static(b": probe\n\n")),
+                                (lease, true),
+                            ))
+                        },
+                    ))
+                }),
+            )
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        let handle = server.handle();
+        actix_web::rt::spawn(server);
+        let other = events.lease("other").await.unwrap();
+        for _ in 0..20 {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(client.read(&mut [0; 1024]).await.unwrap() > 0);
+        }
+        let mut replacements = Vec::new();
+        for _ in 0..20 {
+            replacements.push(events.admit("same").await.unwrap());
+        }
+        assert!(events.admit("same").await.is_none());
+        assert!(!other.probes.has_changed().unwrap());
+        drop((replacements, other));
+        assert_eq!(events.usage()["connections"], 0);
+        handle.stop(false).await;
+    }
+
     #[tokio::test]
     async fn unlimited_leases_count_connections_and_only_share_in_progress_checks() {
         let config = RuntimeConfig::new(
