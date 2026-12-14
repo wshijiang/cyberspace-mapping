@@ -15,64 +15,64 @@ nm-module-runtime = { path = "crates/nm-module-runtime" }
 nm-report-renderer = { path = "crates/nm-report-renderer" }
 actix-web = { version = "4", features = ["openssl"] }
 actix-files = "0.7"
-actix-session = "0.10"
-actix-multipart = "0.6"
-tera = "1.20"
+actix-session = "0.12"
+actix-multipart = "0.8"
+tera = { version = "2", features = ["glob_fs"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter", "json"] }
 tracing-appender = "0.2"
-rand = "0.9"
+rand = "0.10"
 thiserror = "2"
 tokio-postgres = { version = "0.7", features = ["array-impls", "with-cidr-0_3", "with-chrono-0_4", "with-uuid-1"]}
 cidr = { version = "0.3", features = ["serde"]}
-deadpool-postgres = { version = "0.14"}
+deadpool-postgres = { version = "0.15"}
 deadpool = "0.13"
-argon2 = "0.5"
-password-hash = "0.5"
+argon2 = { version = "0.6", features = ["getrandom"] }
+password-hash = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "sync", "time", "net", "io-util", "signal"] }
 uuid = { version = "1.18", features = ["v4", "v7", "serde"]}
-sysinfo = "0.39"
+sysinfo = "0.40"
 chrono-tz = "0.10"
 chrono = {version = "0.4", features = ["serde"]}
 postgres-types = { version = "0.2", features = ["derive", "with-serde_json-1"] }
-async-openai = { version = "0.42.2", default-features = false, features = ["chat-completion", "responses", "byot", "middleware"] }
+async-openai = { version = "0.43", default-features = false, features = ["chat-completion", "responses", "byot", "middleware"] }
 tower = { version = "0.5", features = ["util"] }
 http = "1"
 futures-util = "0.3"
 futures = "0.3"
 prost = "0.14"
-tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
 fs2 = "0.4"
 ipnet = { version = "2.12", features = ["serde"] }
 regex = "1.12"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-native-roots", "socks", "stream"] }
-reqwest-sdk = { package = "reqwest", version = "0.13", default-features = false, features = ["stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls", "query", "form", "socks", "stream"] }
 openssl = "0.10"
 native-tls = "0.2"
 tokio-native-tls = "0.3"
 percent-encoding = "2"
 lettre = { version = "0.11", features = ["tokio1", "tokio1-native-tls", "pool"]}
-totp-rs = { version = "5.7", features = ["gen_secret", "otpauth"]}
+totp-rs = { version = "6", features = ["gen_secret", "otpauth"]}
 postgres-from-row = "0.5"
 toml_edit = "0.25"
 clap = { version = "4.6", features = ["derive"]}
 rpassword = "7"
-maxminddb = "0.28.1"
+maxminddb = "0.34"
 ammonia = "4.1.4"
-css-inline = "0.21.1"
+css-inline = "0.27"
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "ab_glyph"] }
 png = "0.18"
-scraper = { version = "0.27.0", default-features = false }
-md-5 = "0.10"
-base64 = "0.22"
-quick-xml = { version = "0.41", default-features = false }
+scraper = { version = "0.29", default-features = false }
+md-5 = "0.11"
+hex = "0.4"
+base64 = "0.23"
+quick-xml = { version = "0.42", default-features = false }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 csv = "1.4.0"
-sha2 = "0.10"
+sha2 = "0.11"
 aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "http-1x", "rustls", "rt-tokio"] }
 aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x"] }

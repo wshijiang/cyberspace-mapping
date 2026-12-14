@@ -887,7 +887,7 @@ async fn upload_wordlist(
             let content = words.join("\n") + "\n";
             let sha256 = {
                 use sha2::{Digest, Sha256};
-                format!("{:x}", Sha256::digest(content.as_bytes()))
+                hex::encode(Sha256::digest(content.as_bytes()))
             };
             let mut client = pool.get().await?;
             let tx = client.transaction().await?;

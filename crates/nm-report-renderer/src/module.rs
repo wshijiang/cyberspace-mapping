@@ -42,7 +42,7 @@ fn render(input: ReportRenderInput) -> Result<ReportRenderOutput, ModuleError> {
             "invalid report template identity".into(),
         ));
     }
-    let context = tera::Context::from_serialize(input.context)
+    let context = tera::Context::from_serialize(&input.context)
         .map_err(|e| ModuleError::Execution(e.to_string()))?;
     let rendered = mail_template::render_template(&input.template_key, &input.source, &context)
         .map_err(|e| ModuleError::Execution(e.to_string()))?;

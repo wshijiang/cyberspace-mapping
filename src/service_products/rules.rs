@@ -243,7 +243,7 @@ impl RuleSet {
             stamp: Stamp {
                 revision: file.ruleset_revision,
                 evaluator_revision: EVALUATOR_REVISION,
-                sha256: format!("{:x}", Sha256::digest(bytes)),
+                sha256: hex::encode(Sha256::digest(bytes)),
             },
             tls: Vec::new(),
             http: Vec::new(),

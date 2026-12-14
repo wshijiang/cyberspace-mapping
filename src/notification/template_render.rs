@@ -2,7 +2,7 @@
 use super::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tera::{Context, Tera};
+use tera::Context;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -438,7 +438,7 @@ pub fn render(provider: &str, source: &Source, c: &Context) -> Result<Rendered> 
     {
         return Err(Error::bad("标题须为 1–500 字符，正文须为 1–12 KiB"));
     }
-    let mut tera = Tera::default();
+    let mut tera = nm_report_renderer::template_engine();
     let body_name = if source.format != "text" {
         "body.html"
     } else {
@@ -465,7 +465,7 @@ pub fn render(provider: &str, source: &Source, c: &Context) -> Result<Rendered> 
     let footer = format!(
         "\n事件 ID：{}",
         c.get("event_id")
-            .and_then(Value::as_str)
+            .and_then(tera::Value::as_str)
             .unwrap_or_default()
     );
     let (html, plain, markdown) = if source.format != "text" {
@@ -502,11 +502,11 @@ pub fn render(provider: &str, source: &Source, c: &Context) -> Result<Rendered> 
     } else if source.format == "html" {
         let event = c
             .get("event_type")
-            .and_then(Value::as_str)
+            .and_then(tera::Value::as_str)
             .unwrap_or_default();
         let color = if event == "scanner.recovered" || event == "task.completed" {
             "green"
-        } else if c.get("severity").and_then(Value::as_str) == Some("critical") {
+        } else if c.get("severity").and_then(tera::Value::as_str) == Some("critical") {
             "red"
         } else if matches!(
             event,

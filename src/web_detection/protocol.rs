@@ -4,7 +4,7 @@ use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use serde::Deserialize;
 
-const S3_NAMESPACE: &[u8] = b"http://s3.amazonaws.com/doc/2006-03-01/";
+const S3_NAMESPACE: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
 pub(super) fn actuator_links_feature(body: &str) -> Option<&'static str> {
     #[derive(Deserialize)]
@@ -74,7 +74,7 @@ pub(super) fn s3_xml_feature(body: &str) -> Option<String> {
             Event::DocType(_) => return None,
             Event::Start(element) | Event::Empty(element) => {
                 let local = element.local_name();
-                let local = std::str::from_utf8(local.as_ref()).ok()?;
+                let local = local.as_ref();
                 if !allowed_namespace || element.attributes().any(|a| a.is_err()) {
                     return None;
                 }
@@ -123,7 +123,7 @@ pub(super) fn s3_xml_feature(body: &str) -> Option<String> {
                 }
             }
             Event::Text(text) => {
-                let text = std::str::from_utf8(text.as_ref()).ok()?;
+                let text = text.as_ref();
                 if depth == 0 && !text.trim().is_empty() {
                     return None;
                 }
@@ -138,7 +138,7 @@ pub(super) fn s3_xml_feature(body: &str) -> Option<String> {
                 }
             }
             Event::GeneralRef(reference) => {
-                let entity: &[u8] = reference.as_ref();
+                let entity = reference.as_bytes();
                 if depth == 0
                     || in_code
                     || !matches!(entity, b"amp" | b"lt" | b"gt" | b"quot" | b"apos")

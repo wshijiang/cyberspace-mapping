@@ -1078,7 +1078,7 @@ mod tests {
         let web_events = web::Data::new(events.clone());
         let web_pool = web::Data::new(pool.clone());
         let cache = crate::system_resource_cache::SystemResourceCache::new();
-        let systems = crate::system_resources::Systems::new();
+        let systems = crate::system_resources::Systems::new().unwrap();
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(cache.clone()))

@@ -98,18 +98,12 @@ pub struct SystemDetails {
 }
 
 impl Systems {
-    pub fn new() -> Self {
-        Self {
-            sys: Arc::new(Mutex::new(sysinfo::System::new_all())),
-            disk: Arc::new(Mutex::new(sysinfo::Disks::new_with_refreshed_list())),
-            network: Arc::new(Mutex::new(sysinfo::Networks::new_with_refreshed_list())),
-        }
-    }
-}
-
-impl Default for Systems {
-    fn default() -> Self {
-        Self::new()
+    pub fn new() -> Result<Self, sysinfo::Error> {
+        Ok(Self {
+            sys: Arc::new(Mutex::new(sysinfo::System::new_all()?)),
+            disk: Arc::new(Mutex::new(sysinfo::Disks::new_with_refreshed_list()?)),
+            network: Arc::new(Mutex::new(sysinfo::Networks::new_with_refreshed_list()?)),
+        })
     }
 }
 
@@ -122,10 +116,10 @@ impl SystemDetails {
         let first_cpu = sys.cpus().first();
 
         Self {
-            host_name: sysinfo::System::host_name(),
-            os_name: sysinfo::System::name(),
-            os_version: sysinfo::System::long_os_version(),
-            kernel_version: sysinfo::System::kernel_version(),
+            host_name: sysinfo::System::host_name().ok(),
+            os_name: sysinfo::System::name().ok(),
+            os_version: sysinfo::System::long_os_version().ok(),
+            kernel_version: sysinfo::System::kernel_version().ok(),
             architecture: sysinfo::System::cpu_arch(),
             cpu_model: first_cpu
                 .map(|cpu| cpu.brand().trim().to_string())
@@ -134,7 +128,7 @@ impl SystemDetails {
                 .map(|cpu| cpu.vendor_id().trim().to_string())
                 .filter(|value| !value.is_empty()),
             cpu_frequency_mhz: first_cpu.map(sysinfo::Cpu::frequency),
-            physical_core_count: sysinfo::System::physical_core_count(),
+            physical_core_count: sysinfo::System::physical_core_count().ok(),
             logical_cpu_count: sys.cpus().len(),
         }
     }
@@ -144,13 +138,11 @@ impl SystemCPU {
     pub fn new(sys: Arc<Mutex<sysinfo::System>>) -> Self {
         let mut cpu_usages = sys.lock().unwrap();
         cpu_usages.refresh_cpu_all();
-        // let mut c_hash: HashMap<&str, f32> = HashMap::new();
-        // cpu_usages.cpus().iter().map(|cpu| c_hash.insert(cpu.name(), cpu.cpu_usage()));
 
         let c_hash: HashMap<String, f32> = cpu_usages
             .cpus()
             .iter()
-            .map(|cpu| (cpu.name().to_string(), cpu.cpu_usage()))
+            .map(|cpu| (cpu.name().to_string(), cpu.usage()))
             .collect();
 
         Self {
@@ -209,14 +201,7 @@ impl SystemDisk {
         let mut disk_total: u64 = 0;
         let mut disk_total_usage: u64 = 0;
         let mut d_h: HashMap<String, Vec<u64>> = HashMap::new();
-        // disk.list().iter().map( |disk|
-        //     disk_w(&mut disk_total, &mut disk_total_usage, &mut d_h, disk)
-        // );
-        // let d_h: HashMap<&str, Vec<u64>> = disk.list().iter().map( |disk|
-        //     (disk.name(), ver!<disk.total_space(), disk.available_space()>)
-
-        // )
-        for d in disk.list() {
+        for d in disk.iter() {
             disk_total += d.total_space();
             disk_total_usage += d.total_space() - d.available_space();
             d_h.insert(
@@ -240,11 +225,10 @@ impl SystemNetwork {
         // The dashboard displays counters accumulated since system boot. The
         // received/transmitted methods only contain the latest refresh delta.
         let n_h: BTreeMap<String, SystemNetInfo> = net
-            .list()
             .iter()
             .map(|(net_name, net_data)| {
                 (
-                    net_name.to_string(),
+                    net_name.to_string_lossy().into_owned(),
                     SystemNetInfo {
                         send: net_data.total_transmitted().to_string(),
                         receive: net_data.total_received().to_string(),
@@ -588,7 +572,7 @@ async fn get_db_conn(
 
 ///获取服务器运行时间
 fn get_server_uptime() -> u64 {
-    sysinfo::System::uptime()
+    sysinfo::System::uptime().unwrap_or_default()
 }
 
 ///系统信息api基准测试

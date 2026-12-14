@@ -161,12 +161,12 @@ impl MaxMindState {
             }
             let reader = reader.ok_or_else(|| format!("缺少 {kind} 地理/ASN 数据库"))?;
             let now = crate::clock::get_unix_epoch_ms().max(0) as u64 / 1000;
-            if now.saturating_sub(reader.metadata.build_epoch)
+            if now.saturating_sub(reader.metadata().build_epoch)
                 > u64::from(policy.max_data_age_days) * 86400
             {
                 return Err(format!("{kind} 数据库已超过策略允许的数据有效期"));
             }
-            versions.insert(kind.into(), serde_json::json!({"database_type":reader.metadata.database_type,"build_epoch":reader.metadata.build_epoch}));
+            versions.insert(kind.into(), serde_json::json!({"database_type":reader.metadata().database_type,"build_epoch":reader.metadata().build_epoch}));
         }
         Ok(serde_json::Value::Object(versions))
     }

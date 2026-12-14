@@ -439,12 +439,12 @@ fn atom_link(element: &quick_xml::events::BytesStart<'_>) -> Result<Option<Strin
     let mut alternate = true;
     for attr in element.attributes() {
         let attr = attr.map_err(|_| Error::bad("intel_invalid_rss"))?;
-        let raw = std::str::from_utf8(&attr.value).map_err(|_| Error::bad("intel_invalid_rss"))?;
+        let raw = attr.value.as_ref();
         let value =
             quick_xml::escape::unescape(raw).map_err(|_| Error::bad("intel_invalid_rss"))?;
         match attr.key.as_ref() {
-            b"href" => href = Some(value.into_owned()),
-            b"rel" => alternate = value == "alternate",
+            "href" => href = Some(value.into_owned()),
+            "rel" => alternate = value == "alternate",
             _ => {}
         }
     }
@@ -473,7 +473,7 @@ pub(super) fn rss(data: &[u8], hosts: &[String]) -> Result<Vec<ArticleLink>> {
                 if depth > 40 {
                     return Err(Error::bad("intel_invalid_rss"));
                 }
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let name = e.local_name().as_ref().to_owned();
                 if name == "item" || name == "entry" {
                     active = true;
                     title.clear();
@@ -488,14 +488,13 @@ pub(super) fn rss(data: &[u8], hosts: &[String]) -> Result<Vec<ArticleLink>> {
                 }
                 field = name;
             }
-            Event::Empty(e) if active && e.local_name().as_ref() == b"link" => {
+            Event::Empty(e) if active && e.local_name().as_ref() == "link" => {
                 if let Some(href) = atom_link(&e)? {
                     link = href;
                 }
             }
             Event::Text(e) if active => {
-                let s =
-                    std::str::from_utf8(e.as_ref()).map_err(|_| Error::bad("intel_invalid_rss"))?;
+                let s = e.as_ref();
                 let decoded =
                     quick_xml::escape::unescape(s).map_err(|_| Error::bad("intel_invalid_rss"))?;
                 match field.as_str() {
@@ -505,15 +504,15 @@ pub(super) fn rss(data: &[u8], hosts: &[String]) -> Result<Vec<ArticleLink>> {
                 }
             }
             Event::CData(e) if active => {
-                let s = String::from_utf8_lossy(e.as_ref());
+                let s = e.as_ref();
                 match field.as_str() {
-                    "title" => title.push_str(&s),
-                    "link" => link.push_str(&s),
-                    _ => content.push_str(&s),
+                    "title" => title.push_str(s),
+                    "link" => link.push_str(s),
+                    _ => content.push_str(s),
                 }
             }
             Event::GeneralRef(e) if active => {
-                let s = format!("&{};", String::from_utf8_lossy(e.as_ref()));
+                let s = format!("&{};", e.as_ref());
                 let decoded =
                     quick_xml::escape::unescape(&s).map_err(|_| Error::bad("intel_invalid_rss"))?;
                 match field.as_str() {
@@ -524,7 +523,7 @@ pub(super) fn rss(data: &[u8], hosts: &[String]) -> Result<Vec<ArticleLink>> {
             }
             Event::End(e) => {
                 depth -= 1;
-                if active && matches!(e.local_name().as_ref(), b"item" | b"entry") {
+                if active && matches!(e.local_name().as_ref(), "item" | "entry") {
                     if let Ok(url) = validate_url(link.trim(), hosts) {
                         let title = title.chars().take(500).collect::<String>();
                         let fingerprint = digest(format!("{title}\0{content}\0{url}").as_bytes());

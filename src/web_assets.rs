@@ -54,7 +54,7 @@ pub(crate) struct WebAssets {
 }
 
 pub(crate) fn md5_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Md5::digest(bytes))
+    hex::encode(Md5::digest(bytes))
 }
 
 fn web_assets_result(data: &Value) -> Option<&Value> {

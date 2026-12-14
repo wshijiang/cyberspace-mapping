@@ -537,7 +537,7 @@ async fn both_sdk_stream_protocols_handle_fragmentation_and_cancellation() {
                     http::Response::builder()
                         .status(200)
                         .header("content-type", "text/event-stream")
-                        .body(reqwest_sdk::Body::wrap_stream(body))
+                        .body(reqwest::Body::wrap_stream(body))
                         .unwrap()
                         .into(),
                 )

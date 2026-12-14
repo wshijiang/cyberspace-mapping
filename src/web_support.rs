@@ -2,7 +2,7 @@
 
 use actix_web::HttpRequest;
 use std::path::{Path, PathBuf};
-use tera::{Context, Tera};
+use tera::Context;
 use tracing::{error, warn};
 
 pub const TEXT_HTML_UTF_8: &str = "text/html; charset=utf-8";
@@ -69,21 +69,19 @@ fn get_file_suffix(path_or_file_name: &Path) -> Result<&str, &str> {
 /// 该函数主要接受错误信息并根据模板返回错误页的HTML
 pub(crate) fn front_end_error_page(info: &FrontEndErrorInfo, templates: &TemplatesInit) -> String {
     //在初始化模板时必须用相对路径
-    let tera = match Tera::new(&templates.templates_directory) {
-        Ok(t) => t,
-        Err(e) => {
-            error!(
-                event = "FrontendTemplateInitializationError",
-                operation = "initialize_frontend_templates",
-                error_kind = "template",
-                error_code = "frontend_template_initialization_failed",
-                error_message = %e,
-                retryable = false,
-                outcome = "process_panicking",
-            );
-            panic!("tera初始化错误");
-        }
-    };
+    let mut tera = nm_report_renderer::template_engine();
+    if let Err(e) = tera.load_from_glob(&templates.templates_directory) {
+        error!(
+            event = "FrontendTemplateInitializationError",
+            operation = "initialize_frontend_templates",
+            error_kind = "template",
+            error_code = "frontend_template_initialization_failed",
+            error_message = %e,
+            retryable = false,
+            outcome = "process_panicking",
+        );
+        panic!("tera初始化错误");
+    }
 
     let mut context = Context::new();
     context.insert("status_code", &info.status_code);
@@ -158,5 +156,28 @@ pub fn get_user_agent(req: &HttpRequest) -> String {
             );
             "Unknown".to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_page_loads_all_bundled_templates_and_escapes_messages() {
+        let page = front_end_error_page(
+            &FrontEndErrorInfo {
+                status_code: 404,
+                error_title: "Missing",
+                error_message: "<example>",
+                request_id: "test-id".into(),
+            },
+            &TemplatesInit {
+                templates_directory: "templates/**/*.html".into(),
+                templates_name: "error.html".into(),
+            },
+        );
+        assert!(page.contains("<h1>404</h1>"));
+        assert!(page.contains("&lt;example&gt;"));
     }
 }

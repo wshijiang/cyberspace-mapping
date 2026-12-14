@@ -2,6 +2,33 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tera::{Context, Tera};
+
+/// Keep the Tera 1 array filter used by published mail and bot templates.
+pub fn template_engine() -> Tera {
+    let mut tera = Tera::default();
+    tera.register_filter("slice", legacy_slice);
+    tera
+}
+
+fn legacy_slice(
+    values: &[tera::Value],
+    args: tera::Kwargs,
+    _: &tera::State,
+) -> tera::TeraResult<Vec<tera::Value>> {
+    let index = |i: i64| {
+        if i < 0 {
+            values
+                .len()
+                .saturating_sub(usize::try_from(i.unsigned_abs()).unwrap_or(usize::MAX))
+        } else {
+            usize::try_from(i).unwrap_or(usize::MAX).min(values.len())
+        }
+    };
+    let start = args.get::<i64>("start")?.map(index).unwrap_or(0);
+    let end = args.get::<i64>("end")?.map(index).unwrap_or(values.len());
+    Ok(values[start.min(end)..end].to_vec())
+}
+
 pub mod module;
 pub use module::*;
 
@@ -156,7 +183,7 @@ pub fn render_template(
     }
     validate_source_size(source)?;
 
-    let mut tera = Tera::default();
+    let mut tera = template_engine();
     tera.add_raw_templates(vec![
         ("subject.txt", source.subject_template.as_str()),
         ("body.html", source.html_template.as_str()),
@@ -198,6 +225,23 @@ mod tests {
         sync::Arc,
         time::Duration,
     };
+
+    #[test]
+    fn legacy_slice_handles_negative_and_out_of_range_bounds() {
+        let mut engine = template_engine();
+        engine
+            .add_raw_template(
+                "sample.txt",
+                concat!(
+                    "{% for n in items | slice(start=-2, end=99) %}{{ n }}{% endfor %}",
+                    "{% for n in items | slice(start=2, end=1) %}{{ n }}{% endfor %}",
+                ),
+            )
+            .unwrap();
+        let context = Context::from_serialize(&json!({"items":[1,2,3]})).unwrap();
+        assert_eq!(engine.render("sample.txt", &context).unwrap(), "23");
+    }
+
     fn slot() -> ModuleSlot {
         ModuleSlot {
             rpc_version: 1,

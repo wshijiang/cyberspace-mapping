@@ -14,7 +14,7 @@ use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio_postgres::Row;
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Secret, Totp};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -847,19 +847,11 @@ pub async fn bind_twofa(
         .await?
         .ok_or("当前账号不可用于绑定 2FA")?
         .get(0);
-    let secret32 = Secret::generate_secret();
-    let totp = TOTP::new(
-        Algorithm::SHA1,
-        6,
-        1,
-        30,
-        secret32.to_bytes()?,
-        Some("Cyberspace Mapping".to_string()),
-        username.clone(),
-    )?;
-    let url = totp.get_url();
+    let secret32 = Secret::generate();
+    let totp = crate::account_security::build_totp(secret32.as_bytes(), Some(&username))?;
+    let url = totp.to_url()?;
     let encryption_key = openssl::base64::decode_block(e_key)?;
-    let (nonce, tag, ciphertext) = encrypt_data(&secret32.to_bytes()?, &encryption_key)?;
+    let (nonce, tag, ciphertext) = encrypt_data(secret32.as_bytes(), &encryption_key)?;
     let mut encrypted = Vec::new();
     encrypted.extend_from_slice(&nonce);
     encrypted.extend_from_slice(&tag);
@@ -952,15 +944,7 @@ pub async fn confirm_twofa_binding(
     let encrypted_secret = openssl::base64::decode_block(&pending_secret)?;
     let decrypt_key = openssl::base64::decode_block(d_key)?;
     let secret = decrypt_data(&encrypted_secret, &decrypt_key)?;
-    let totp = TOTP::new(
-        Algorithm::SHA1,
-        6,
-        1,
-        30,
-        secret,
-        Some("Cyberspace Mapping".to_string()),
-        username.to_string(),
-    )?;
+    let totp = crate::account_security::build_totp(&secret, Some(&username))?;
     if !totp_token_verify(totp, token).await? {
         return Ok(TotpBindingConfirmation {
             attempt_id,
@@ -1046,11 +1030,11 @@ pub async fn invalidate_user_sessions(
 /// 验证 TOTP token///
 ///
 pub async fn totp_token_verify(
-    totp: TOTP,
+    totp: Totp,
     token: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    if totp.check(token, seconds) {
+    if totp.check(token, seconds).is_some() {
         Ok(true)
     } else {
         Ok(false)

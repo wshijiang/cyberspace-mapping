@@ -1,5 +1,5 @@
 //! async-openai owns protocol dispatch/JSON decoding. Its custom transport uses
-//! our bounded reqwest 0.12 path to preserve DNS, TLS, proxy and redirect policy.
+//! our bounded reqwest path to preserve DNS, TLS, proxy and redirect policy.
 use super::*;
 #[cfg(test)]
 use async_openai::{

@@ -2628,9 +2628,7 @@ async fn bot_template_tests_queue_unsaved_snapshot_and_validate_targets_and_rate
 #[ignore = "requires disposable NOTIFICATION_TEST_DATABASE_URL"]
 async fn bot_real_event_variables_match_mail_and_report_snapshot() {
     let (pool, schema) = database().await;
-    let login = crate::mail_template::login_context("real-user", "198.51.100.72")
-        .unwrap()
-        .into_json();
+    let login = crate::mail_template::login_context("real-user", "198.51.100.72");
     let resolved = super::template_context::resolve(
         &pool,
         "user.login",

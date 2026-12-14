@@ -3,7 +3,7 @@ use deadpool_postgres::{Pool, Transaction};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_postgres::{Row, error::SqlState};
-use totp_rs::{Algorithm, TOTP};
+use totp_rs::{Algorithm, Builder, Totp};
 
 use crate::admin::{UserBaseI, UserBaseInfo};
 use crate::audit::{self, AuditContext, AuditEvent};
@@ -220,16 +220,38 @@ pub(crate) enum TotpCheck {
     RateLimited,
 }
 
-fn matching_step(totp: &TOTP, token: &str, now: u64) -> Option<i64> {
-    if token.len() != totp.digits || !token.bytes().all(|byte| byte.is_ascii_digit()) {
+pub(crate) fn build_totp(
+    secret: &[u8],
+    username: Option<&str>,
+) -> std::result::Result<Totp, totp_rs::TotpError> {
+    let mut builder = Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(secret.to_vec());
+    if let Some(name) = username {
+        builder = builder
+            .with_issuer(Some("Cyberspace Mapping"))
+            .with_account_name(name);
+    }
+    builder.build()
+}
+
+fn matching_step(totp: &Totp, token: &str, now: u64) -> Option<i64> {
+    if token.len() != usize::from(totp.digits()) || !token.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return None;
     }
-    let current = now / totp.step;
-    let skew = u64::from(totp.skew);
+    let current = now / totp.step();
+    let skew = u64::from(totp.skew());
     (current.saturating_sub(skew)..=current + skew)
         .rev()
         .find(|step| {
-            openssl::memcmp::eq(totp.generate(step * totp.step).as_bytes(), token.as_bytes())
+            openssl::memcmp::eq(
+                totp.generate(step * totp.step()).to_string().as_bytes(),
+                token.as_bytes(),
+            )
         })
         .and_then(|step| i64::try_from(step).ok())
 }
@@ -265,15 +287,7 @@ async fn check_active_totp(
             return Err("invalid stored TOTP secret".into());
         }
         let clear = crate::identity::decrypt_data(&secret, &key)?;
-        Ok::<_, Box<dyn std::error::Error>>(TOTP::new(
-            Algorithm::SHA1,
-            6,
-            1,
-            30,
-            clear,
-            None,
-            String::new(),
-        )?)
+        Ok::<_, Box<dyn std::error::Error>>(build_totp(&clear, None)?)
     })()
     .map_err(|_| ApiError::unavailable())?;
     let now = u64::try_from(reservation.get::<_, i64>(0)).map_err(|_| ApiError::unavailable())?;
@@ -641,8 +655,8 @@ mod tests {
         let binding = admin::bind_twofa(user.id, "binding-session", &pool, &key)
             .await
             .unwrap();
-        let totp = TOTP::from_url(binding.url).unwrap();
-        let code = totp.generate_current().unwrap();
+        let totp = Totp::from_url(binding.url).unwrap();
+        let code = totp.generate_current().to_string();
         let client = pool.get().await.unwrap();
         client
             .batch_execute("UPDATE session SET pending_totp_authorized=FALSE")
@@ -706,8 +720,8 @@ mod tests {
         for session in ["pending-one", "pending-two", "pending-three"] {
             make_session(&pool, user.id, session, false).await;
         }
-        let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, None, "reader".into()).unwrap();
-        let code = totp.generate_current().unwrap();
+        let totp = build_totp(&secret, None).unwrap();
+        let code = totp.generate_current().to_string();
         let (first, second) = tokio::join!(
             verify_login_totp(&pool, user.id, "pending-one", &code, &key),
             verify_login_totp(&pool, user.id, "pending-two", &code, &key)
@@ -769,21 +783,12 @@ mod tests {
 
     #[test]
     fn matches_the_generated_step_on_either_side_of_the_current_step() {
-        let totp = TOTP::new(
-            Algorithm::SHA1,
-            6,
-            1,
-            30,
-            vec![47; 20],
-            None,
-            "reader".into(),
-        )
-        .unwrap();
-        let now = 9_000;
+        let totp = build_totp(&[47; 20], None).unwrap();
+        let now: i64 = 9_000;
         for offset in [-1, 0, 1] {
             let time = (now + offset * 30) as u64;
             assert_eq!(
-                matching_step(&totp, &totp.generate(time), now as u64),
+                matching_step(&totp, &totp.generate(time).to_string(), now as u64),
                 Some(time as i64 / 30)
             );
         }

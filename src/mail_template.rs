@@ -527,10 +527,10 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
             _ => "月报",
         });
         sample["trend_image_url"] = json!("/mail/report-images/sample/trend.png");
-        return Ok(Context::from_serialize(sample)?);
+        return Ok(Context::from_serialize(&sample)?);
     }
     if template_key == HEALTH_ALERT_TEMPLATE_KEY {
-        return Ok(Context::from_serialize(json!({
+        return Ok(Context::from_serialize(&json!({
             "system_name": "Cyberspace Mapping",
             "alert_type": "slow_request",
             "severity": "warning",
@@ -543,7 +543,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
         }))?);
     }
     if template_key == SCANNER_OUTAGE_TEMPLATE_KEY {
-        return Ok(Context::from_serialize(json!({
+        return Ok(Context::from_serialize(&json!({
             "system_name": "Cyberspace Mapping",
             "event_label": "掉线",
             "scanner_name": "华东扫描器",
@@ -559,7 +559,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
         TASK_COMPLETED_TEMPLATE_KEY | TASK_FAILED_TEMPLATE_KEY
     ) {
         let failed = template_key == TASK_FAILED_TEMPLATE_KEY;
-        return Ok(Context::from_serialize(json!({
+        return Ok(Context::from_serialize(&json!({
             "system_name": "Cyberspace Mapping",
             "task_id": "01952f0c-0000-7000-8000-000000000001",
             "status_label": if failed { "失败" } else { "完成" },
@@ -575,7 +575,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
         }))?);
     }
     if template_key == MONITOR_ALERT_TEMPLATE_KEY {
-        return Ok(Context::from_serialize(json!({
+        return Ok(Context::from_serialize(&json!({
             "system_name": "Cyberspace Mapping",
             "rule_name": "生产网段监控",
             "event_label": "端口开放",
@@ -588,7 +588,7 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
             "detail_path": "/monitor?run=01952f0c-0000-7000-8000-000000000001"
         }))?);
     }
-    Ok(Context::from_serialize(json!({
+    Ok(Context::from_serialize(&json!({
         "system_name": "Cyberspace Mapping",
         "username": "admin",
         "login_time": "2026-08-13 20:30:00",
@@ -596,13 +596,13 @@ pub fn sample_context(template_key: &str) -> Result<Context, Box<dyn std::error:
     }))?)
 }
 
-pub fn login_context(username: &str, source_ip: &str) -> Result<Context, tera::Error> {
-    Context::from_serialize(json!({
+pub fn login_context(username: &str, source_ip: &str) -> Value {
+    json!({
         "system_name": "Cyberspace Mapping",
         "username": username,
         "login_time": crate::system_time::format_now(),
         "source_ip": source_ip
-    }))
+    })
 }
 
 pub fn validate_template(
@@ -1076,7 +1076,7 @@ pub async fn send_login_notification(
     username: &str,
     source_ip: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let context = login_context(username, source_ip)?.into_json();
+    let context = login_context(username, source_ip);
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
     crate::notification::enqueue_with_context(&tx,"user.login","warning",&format!("login:{}",uuid::Uuid::now_v7()),"用户登录",
@@ -1112,7 +1112,7 @@ pub async fn send_health_alert(
     let Some(source) = get_published_source(pool, HEALTH_ALERT_TEMPLATE_KEY).await? else {
         return Ok(());
     };
-    let context = health_alert_context(event)?;
+    let context = Context::from_serialize(&health_alert_context(event))?;
     let rendered = render_template(HEALTH_ALERT_TEMPLATE_KEY, &source, &context)?;
     let recipient_count = recipients.len();
     let mut failure_count = 0_usize;
@@ -1174,7 +1174,7 @@ pub async fn send_scanner_outage_email(
     let Some(source) = get_published_source(pool, SCANNER_OUTAGE_TEMPLATE_KEY).await? else {
         return Ok(false);
     };
-    let context = Context::from_serialize(json!({
+    let context = Context::from_serialize(&json!({
         "system_name": "Cyberspace Mapping",
         "event_label": if mail.kind == "offline" { "掉线" } else { "恢复" },
         "scanner_name": mail.scanner_name,
@@ -1217,20 +1217,20 @@ pub async fn get_admin_recipients(pool: &Pool) -> Result<Vec<String>, Box<dyn st
     Ok(recipients)
 }
 
-pub(crate) fn health_alert_context(event: &HealthEvent) -> Result<Context, tera::Error> {
+pub(crate) fn health_alert_context(event: &HealthEvent) -> Value {
     let details = event
         .details
         .iter()
         .map(|(label, value)| json!({ "label": label, "value": value }))
         .collect::<Vec<_>>();
-    Context::from_serialize(json!({
+    json!({
         "system_name": "Cyberspace Mapping",
         "alert_type": event.alert_type,
         "severity": event.severity,
         "occurred_at": crate::system_time::format_now(),
         "summary": event.summary,
         "details": details,
-    }))
+    })
 }
 
 /// 获取真实通知的用户收件地址。系统级测试收件人不得在此处作为回退值。
@@ -1342,7 +1342,7 @@ mod tests {
         let rendered = render_template(
             LOGIN_SUCCESS_TEMPLATE_KEY,
             &default_source(definition),
-            &login_context("alice", "192.0.2.10").unwrap(),
+            &tera::Context::from_serialize(&login_context("alice", "192.0.2.10")).unwrap(),
         )
         .unwrap();
 

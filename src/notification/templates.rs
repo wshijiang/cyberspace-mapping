@@ -117,11 +117,11 @@ pub(super) async fn delivery_payload(
     // Older summary-only events do not have mail_context; use their real summary, never samples.
     if shared.as_object().is_some_and(|v| v.is_empty()) && event == "health.alert" {
         context.insert("alert_type", event);
-        context.insert("summary", base.get("body").unwrap_or(&Value::Null));
+        context.insert("summary", &base.get("body").and_then(tera::Value::as_str));
         context.insert("details", &Vec::<Value>::new());
     }
     context.extend(
-        tera::Context::from_serialize(shared)
+        tera::Context::from_serialize(&shared)
             .map_err(|_| super::Outcome::failure("invalid_payload", false))?,
     );
     render(provider, &source, &context)

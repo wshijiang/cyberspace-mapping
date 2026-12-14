@@ -184,7 +184,7 @@ pub(super) fn bridge(
     response: reqwest::Response,
     stream: bool,
     chat: bool,
-) -> std::result::Result<reqwest_sdk::Response, OpenAIError> {
+) -> std::result::Result<reqwest::Response, OpenAIError> {
     let body = futures::stream::try_unfold(
         (response, WireGuard::default()),
         move |(mut response, mut guard)| async move {
@@ -222,7 +222,7 @@ pub(super) fn bridge(
                     "application/json"
                 },
             )
-            .body(reqwest_sdk::Body::wrap_stream(body))
+            .body(reqwest::Body::wrap_stream(body))
             .map_err(|_| OpenAIError::InvalidArgument("response framing".into()))?
             .into(),
     )

@@ -690,7 +690,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         FrontendAssets::external(&frontend_directory)
     });
 
-    let sys = Systems::new();
+    let sys = Systems::new().map_err(io::Error::other)?;
     let sys_2 = sys.clone();
     let system_resource_cache = SystemResourceCache::new();
     let system_resource_cache_data = web::Data::new(system_resource_cache.clone());

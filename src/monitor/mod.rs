@@ -562,7 +562,7 @@ pub(crate) async fn record_health_alert(
         &title,
         &body,
         None,
-        serde_json::json!({"mail_template":mail_template::HEALTH_ALERT_TEMPLATE_KEY,"mail_context":mail_template::health_alert_context(event)?.into_json()}),
+        serde_json::json!({"mail_template":mail_template::HEALTH_ALERT_TEMPLATE_KEY,"mail_context":mail_template::health_alert_context(event)}),
     )
     .await?;
     tx.commit().await?;

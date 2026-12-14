@@ -1,5 +1,5 @@
 {
-  "last_reviewed": "2026-11-27",
+  "last_reviewed": "2026-12-14",
   "projects": [
     {
       "name": "actix-files",
@@ -12,9 +12,19 @@
       "repository": "https://github.com/actix/actix-web"
     },
     {
+      "name": "actix-multipart",
+      "package": "actix-multipart",
+      "version": "0.8",
+      "ecosystem": "backend",
+      "license": "MIT OR Apache-2.0",
+      "usage": "解析导入文件与表单字段",
+      "homepage": "https://actix.rs",
+      "repository": "https://github.com/actix/actix-web"
+    },
+    {
       "name": "actix-session",
       "package": "actix-session",
-      "version": "0.10",
+      "version": "0.12",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "登录会话管理",
@@ -44,7 +54,7 @@
     {
       "name": "argon2",
       "package": "argon2",
-      "version": "0.5",
+      "version": "0.6",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "密码哈希计算",
@@ -54,12 +64,42 @@
     {
       "name": "async-openai",
       "package": "async-openai",
-      "version": "0.42.2",
+      "version": "0.43",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "LLM Chat Completions 与 Responses 协议客户端",
       "homepage": "https://github.com/64bit/async-openai",
       "repository": "https://github.com/64bit/async-openai"
+    },
+    {
+      "name": "aws-config",
+      "package": "aws-config",
+      "version": "1",
+      "ecosystem": "backend",
+      "license": "Apache-2.0",
+      "usage": "对象存储客户端配置",
+      "homepage": "https://docs.rs/aws-config",
+      "repository": "https://github.com/smithy-lang/smithy-rs"
+    },
+    {
+      "name": "aws-sdk-s3",
+      "package": "aws-sdk-s3",
+      "version": "1",
+      "ecosystem": "backend",
+      "license": "Apache-2.0",
+      "usage": "访问 S3 兼容对象存储",
+      "homepage": "https://docs.rs/aws-sdk-s3",
+      "repository": "https://github.com/awslabs/aws-sdk-rust"
+    },
+    {
+      "name": "aws-smithy-runtime-api",
+      "package": "aws-smithy-runtime-api",
+      "version": "1",
+      "ecosystem": "backend",
+      "license": "Apache-2.0",
+      "usage": "配置 AWS SDK 请求与运行时接口",
+      "homepage": "https://docs.rs/aws-smithy-runtime-api",
+      "repository": "https://github.com/smithy-lang/smithy-rs"
     },
     {
       "name": "chrono-tz",
@@ -84,7 +124,7 @@
     {
       "name": "css-inline",
       "package": "css-inline",
-      "version": "0.21.1",
+      "version": "0.27",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "报告与邮件 HTML 样式内联",
@@ -114,7 +154,7 @@
     {
       "name": "deadpool-postgres",
       "package": "deadpool-postgres",
-      "version": "0.14",
+      "version": "0.15",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "PostgreSQL 数据库连接池",
@@ -152,6 +192,26 @@
       "repository": "https://github.com/hyperium/http"
     },
     {
+      "name": "base64",
+      "package": "base64",
+      "version": "0.23",
+      "ecosystem": "shared-rust",
+      "license": "MIT OR Apache-2.0",
+      "usage": "Base64 编解码",
+      "homepage": "https://docs.rs/base64",
+      "repository": "https://github.com/marshallpierce/rust-base64"
+    },
+    {
+      "name": "hex",
+      "package": "hex",
+      "version": "0.4",
+      "ecosystem": "shared-rust",
+      "license": "MIT OR Apache-2.0",
+      "usage": "十六进制摘要编码",
+      "homepage": "https://docs.rs/hex",
+      "repository": "https://github.com/KokaKiwi/rust-hex"
+    },
+    {
       "name": "ipnet",
       "package": "ipnet",
       "version": "2.12 / 2",
@@ -160,6 +220,16 @@
       "usage": "IP 网段解析与地址范围处理",
       "homepage": "https://docs.rs/ipnet/",
       "repository": "https://github.com/krisprice/ipnet"
+    },
+    {
+      "name": "hyper-util",
+      "package": "hyper-util",
+      "version": "0.1",
+      "ecosystem": "backend",
+      "license": "MIT",
+      "usage": "HTTP 客户端代理配置",
+      "homepage": "https://hyper.rs",
+      "repository": "https://github.com/hyperium/hyper-util"
     },
     {
       "name": "lettre",
@@ -172,9 +242,19 @@
       "repository": "https://github.com/lettre/lettre"
     },
     {
+      "name": "malevich",
+      "package": "malevich",
+      "version": "1.25",
+      "ecosystem": "backend",
+      "license": "MIT OR Apache-2.0",
+      "usage": "终端统计图表渲染",
+      "homepage": "https://shergin.github.io/malevich/",
+      "repository": "https://github.com/shergin/malevich"
+    },
+    {
       "name": "maxminddb",
       "package": "maxminddb",
-      "version": "0.28.1",
+      "version": "0.34",
       "ecosystem": "backend",
       "license": "ISC",
       "usage": "IP 地理位置数据库查询",
@@ -192,10 +272,20 @@
       "repository": "https://github.com/rust-native-tls/rust-native-tls"
     },
     {
+      "name": "md-5",
+      "package": "md-5",
+      "version": "0.11",
+      "ecosystem": "shared-rust",
+      "license": "MIT OR Apache-2.0",
+      "usage": "兼容已有内容摘要格式",
+      "homepage": "https://docs.rs/md-5",
+      "repository": "https://github.com/RustCrypto/hashes"
+    },
+    {
       "name": "OpenSSL for Rust",
       "package": "openssl",
       "version": "0.10",
-      "ecosystem": "backend",
+      "ecosystem": "shared-rust",
       "license": "Apache-2.0",
       "usage": "HTTPS、加密和安全随机数",
       "homepage": "https://docs.rs/openssl/",
@@ -204,7 +294,7 @@
     {
       "name": "password-hash",
       "package": "password-hash",
-      "version": "0.5",
+      "version": "0.6",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "密码哈希格式与校验接口",
@@ -262,9 +352,39 @@
       "repository": "https://github.com/rust-postgres/rust-postgres"
     },
     {
+      "name": "prost",
+      "package": "prost",
+      "version": "0.14",
+      "ecosystem": "backend",
+      "license": "Apache-2.0",
+      "usage": "飞书消息的 Protocol Buffers 编解码",
+      "homepage": "https://docs.rs/prost",
+      "repository": "https://github.com/tokio-rs/prost"
+    },
+    {
+      "name": "psl",
+      "package": "psl",
+      "version": "2.1.273",
+      "ecosystem": "backend",
+      "license": "MIT OR Apache-2.0",
+      "usage": "公共后缀列表查询",
+      "homepage": "https://docs.rs/psl",
+      "repository": "https://github.com/addr-rs/psl"
+    },
+    {
+      "name": "psl-types",
+      "package": "psl-types",
+      "version": "2",
+      "ecosystem": "backend",
+      "license": "MIT OR Apache-2.0",
+      "usage": "公共后缀与域名类型",
+      "homepage": "https://docs.rs/psl-types",
+      "repository": "https://github.com/addr-rs/psl-types"
+    },
+    {
       "name": "quick-xml",
       "package": "quick-xml",
-      "version": "0.41",
+      "version": "0.42",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "XML 文档解析",
@@ -274,7 +394,7 @@
     {
       "name": "rand",
       "package": "rand",
-      "version": "0.9",
+      "version": "0.10",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端随机数生成",
@@ -294,7 +414,7 @@
     {
       "name": "scraper",
       "package": "scraper",
-      "version": "0.27.0",
+      "version": "0.29",
       "ecosystem": "backend",
       "license": "ISC",
       "usage": "网页 HTML 解析与选择器提取",
@@ -304,7 +424,7 @@
     {
       "name": "sysinfo",
       "package": "sysinfo",
-      "version": "0.39",
+      "version": "0.40",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "主机资源与进程状态采集",
@@ -324,7 +444,7 @@
     {
       "name": "Tera",
       "package": "tera",
-      "version": "1.20",
+      "version": "2",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "服务端错误页面模板",
@@ -352,6 +472,16 @@
       "repository": "https://github.com/rust-postgres/rust-postgres"
     },
     {
+      "name": "tokio-tungstenite",
+      "package": "tokio-tungstenite",
+      "version": "0.30",
+      "ecosystem": "backend",
+      "license": "MIT",
+      "usage": "异步 WebSocket 连接",
+      "homepage": "https://github.com/snapview/tokio-tungstenite",
+      "repository": "https://github.com/snapview/tokio-tungstenite"
+    },
+    {
       "name": "toml",
       "package": "toml",
       "version": "1.1",
@@ -364,7 +494,7 @@
     {
       "name": "totp-rs",
       "package": "totp-rs",
-      "version": "5.7",
+      "version": "6",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "双因素登录 TOTP 密钥与校验",
@@ -434,10 +564,10 @@
     {
       "name": "Reqwest",
       "package": "reqwest",
-      "version": "0.12 / 0.13",
+      "version": "0.13",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
-      "usage": "服务端 HTTP 与 LLM 网络传输（0.12 / 0.13）；扫描器 HTTP 客户端（0.13）",
+      "usage": "服务端 HTTP 与 LLM 网络传输、扫描器 HTTP 客户端",
       "homepage": "https://docs.rs/reqwest/",
       "repository": "https://github.com/seanmonstar/reqwest"
     },
@@ -474,7 +604,7 @@
     {
       "name": "toml_edit",
       "package": "toml_edit",
-      "version": "0.25 / 0.22",
+      "version": "0.25",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端与扫描器 TOML 配置读写及构建元数据处理",
@@ -542,6 +672,16 @@
       "repository": "https://github.com/rust-lang/libc"
     },
     {
+      "name": "quinn",
+      "package": "quinn",
+      "version": "0.11",
+      "ecosystem": "scanner",
+      "license": "MIT OR Apache-2.0",
+      "usage": "QUIC 协议支持",
+      "homepage": "https://docs.rs/quinn",
+      "repository": "https://github.com/quinn-rs/quinn"
+    },
+    {
       "name": "ring",
       "package": "ring",
       "version": "0.17",
@@ -554,7 +694,7 @@
     {
       "name": "rusqlite",
       "package": "rusqlite",
-      "version": "0.37",
+      "version": "0.44",
       "ecosystem": "scanner",
       "license": "MIT",
       "usage": "扫描器本地 SQLite 持久化",
@@ -565,7 +705,7 @@
       "name": "sha2",
       "package": "sha2",
       "version": "0.11",
-      "ecosystem": "scanner",
+      "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "扫描器 SHA-256 摘要计算",
       "homepage": "https://docs.rs/sha2/",
@@ -575,7 +715,7 @@
       "name": "thiserror",
       "package": "thiserror",
       "version": "2",
-      "ecosystem": "scanner",
+      "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "扫描器错误类型定义",
       "homepage": "https://docs.rs/thiserror/",
@@ -584,7 +724,7 @@
     {
       "name": "@codemirror/autocomplete",
       "package": "@codemirror/autocomplete",
-      "version": "^6.20.3",
+      "version": "^6.20.4",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "HTML 模板编辑器自动补全",
@@ -604,7 +744,7 @@
     {
       "name": "@codemirror/language",
       "package": "@codemirror/language",
-      "version": "^6.12.4",
+      "version": "^6.13.1",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "模板编辑器语法分析与高亮",
@@ -614,7 +754,7 @@
     {
       "name": "@lezer/highlight",
       "package": "@lezer/highlight",
-      "version": "^1.2.3",
+      "version": "^1.2.5",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "模板编辑器语法高亮标签",
@@ -624,7 +764,7 @@
     {
       "name": "Lucide Vue",
       "package": "@lucide/vue",
-      "version": "^1.17.0",
+      "version": "^1.88.0",
       "ecosystem": "frontend",
       "license": "ISC",
       "usage": "界面图标组件",
@@ -634,7 +774,7 @@
     {
       "name": "@tailwindcss/vite",
       "package": "@tailwindcss/vite",
-      "version": "^4.3.0",
+      "version": "^4.3.5",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "Tailwind CSS 的 Vite 构建集成",
@@ -644,7 +784,7 @@
     {
       "name": "@vitejs/plugin-vue",
       "package": "@vitejs/plugin-vue",
-      "version": "^6.0.7",
+      "version": "^6.1.1",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "Vite 的 Vue 单文件组件编译",
@@ -654,7 +794,7 @@
     {
       "name": "ApexCharts",
       "package": "apexcharts",
-      "version": "^5.6.0",
+      "version": "^8.10.0",
       "ecosystem": "frontend",
       "license": "LicenseRef-ApexCharts (Community / Commercial / OEM)",
       "usage": "仪表盘数据可视化",
@@ -664,7 +804,7 @@
     {
       "name": "ApexMaps",
       "package": "apexmaps",
-      "version": "^0.3.0",
+      "version": "^1.5.1",
       "ecosystem": "frontend",
       "license": "LicenseRef-ApexCharts (Community / Commercial / OEM)",
       "usage": "地理位置地图可视化（采用 ApexCharts 自定义授权）",
@@ -674,7 +814,7 @@
     {
       "name": "Axios",
       "package": "axios",
-      "version": "^1.20.0",
+      "version": "^1.22.0",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "浏览器 HTTP 客户端",
@@ -694,7 +834,7 @@
     {
       "name": "daisyUI",
       "package": "daisyui",
-      "version": "^5.5.20",
+      "version": "^5.8.3",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "Tailwind CSS 组件样式",
@@ -704,7 +844,7 @@
     {
       "name": "DOMPurify",
       "package": "dompurify",
-      "version": "^3.4.17",
+      "version": "^3.5.1",
       "ecosystem": "frontend",
       "license": "(MPL-2.0 OR Apache-2.0)",
       "usage": "前端 HTML 预览安全清洗",
@@ -714,7 +854,7 @@
     {
       "name": "pnpm",
       "package": "pnpm",
-      "version": "^11.11.0",
+      "version": "^12.27.0",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端依赖管理与开发构建工具",
@@ -724,7 +864,7 @@
     {
       "name": "Tailwind CSS",
       "package": "tailwindcss",
-      "version": "^4.3.0",
+      "version": "^4.3.5",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "原子化样式系统",
@@ -734,7 +874,7 @@
     {
       "name": "Vite",
       "package": "vite",
-      "version": "^7.3.7",
+      "version": "^8.4.1",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端开发与生产构建",
@@ -744,7 +884,7 @@
     {
       "name": "vite-plugin-vue-devtools",
       "package": "vite-plugin-vue-devtools",
-      "version": "^8.1.2",
+      "version": "^8.2.1",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端开发调试工具",
@@ -754,7 +894,7 @@
     {
       "name": "Vue",
       "package": "vue",
-      "version": "^3.5.35",
+      "version": "^3.5.47",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端响应式界面框架",
@@ -764,7 +904,7 @@
     {
       "name": "Vue ApexMaps",
       "package": "vue-apexmaps",
-      "version": "^0.3.0",
+      "version": "^1.2.0",
       "ecosystem": "frontend",
       "license": "LicenseRef-ApexCharts (Community / Commercial / OEM)",
       "usage": "ApexMaps 的 Vue 地图组件（采用 ApexCharts 自定义授权）",
@@ -794,7 +934,7 @@
     {
       "name": "Vue Router",
       "package": "vue-router",
-      "version": "^5.1.0",
+      "version": "^5.6.1",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端页面路由",
@@ -804,7 +944,7 @@
     {
       "name": "Vue 3 ApexCharts",
       "package": "vue3-apexcharts",
-      "version": "^1.11.1",
+      "version": "^1.11.3",
       "ecosystem": "frontend",
       "license": "LicenseRef-ApexCharts (Community / Commercial / OEM)",
       "usage": "ApexCharts 的 Vue 图表组件（采用 ApexCharts 自定义授权）",
@@ -838,7 +978,7 @@
       "usage": "Vue 界面中英文翻译与格式化",
       "homepage": "https://vue-i18n.intlify.dev/",
       "repository": "https://github.com/intlify/vue-i18n",
-      "version": "11.2.8",
+      "version": "11.4.26",
       "ecosystem": "frontend"
     },
     {
