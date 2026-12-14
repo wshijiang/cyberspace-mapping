@@ -4,7 +4,7 @@
     {
       "name": "actix-files",
       "package": "actix-files",
-      "version": "0.7",
+      "version": "0.7.8",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "静态文件与前端资源服务",
@@ -14,7 +14,7 @@
     {
       "name": "actix-multipart",
       "package": "actix-multipart",
-      "version": "0.8",
+      "version": "0.8.11",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "解析导入文件与表单字段",
@@ -24,7 +24,7 @@
     {
       "name": "actix-session",
       "package": "actix-session",
-      "version": "0.12",
+      "version": "0.12.0",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "登录会话管理",
@@ -34,7 +34,7 @@
     {
       "name": "Actix Web",
       "package": "actix-web",
-      "version": "4",
+      "version": "4.23.1",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端 HTTP 框架与路由",
@@ -44,7 +44,7 @@
     {
       "name": "ammonia",
       "package": "ammonia",
-      "version": "4.1.4",
+      "version": "4.2.6",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "文章与报告 HTML 安全清洗",
@@ -54,7 +54,7 @@
     {
       "name": "argon2",
       "package": "argon2",
-      "version": "0.6",
+      "version": "0.6.0",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "密码哈希计算",
@@ -64,7 +64,7 @@
     {
       "name": "async-openai",
       "package": "async-openai",
-      "version": "0.43",
+      "version": "0.43.0",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "LLM Chat Completions 与 Responses 协议客户端",
@@ -74,7 +74,7 @@
     {
       "name": "aws-config",
       "package": "aws-config",
-      "version": "1",
+      "version": "1.14.0",
       "ecosystem": "backend",
       "license": "Apache-2.0",
       "usage": "对象存储客户端配置",
@@ -84,7 +84,7 @@
     {
       "name": "aws-sdk-s3",
       "package": "aws-sdk-s3",
-      "version": "1",
+      "version": "1.165.0",
       "ecosystem": "backend",
       "license": "Apache-2.0",
       "usage": "访问 S3 兼容对象存储",
@@ -94,7 +94,7 @@
     {
       "name": "aws-smithy-runtime-api",
       "package": "aws-smithy-runtime-api",
-      "version": "1",
+      "version": "1.23.0",
       "ecosystem": "backend",
       "license": "Apache-2.0",
       "usage": "配置 AWS SDK 请求与运行时接口",
@@ -104,7 +104,7 @@
     {
       "name": "chrono-tz",
       "package": "chrono-tz",
-      "version": "0.10",
+      "version": "0.10.4",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "系统时区与报告时间计算",
@@ -114,7 +114,7 @@
     {
       "name": "cidr",
       "package": "cidr",
-      "version": "0.3",
+      "version": "0.3.2",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "CIDR 网段与数据库类型处理",
@@ -124,7 +124,7 @@
     {
       "name": "css-inline",
       "package": "css-inline",
-      "version": "0.27",
+      "version": "0.27.0",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "报告与邮件 HTML 样式内联",
@@ -144,7 +144,7 @@
     {
       "name": "deadpool",
       "package": "deadpool",
-      "version": "0.13",
+      "version": "0.13.1",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "异步连接池基础设施",
@@ -154,7 +154,7 @@
     {
       "name": "deadpool-postgres",
       "package": "deadpool-postgres",
-      "version": "0.15",
+      "version": "0.15.0",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "PostgreSQL 数据库连接池",
@@ -164,7 +164,7 @@
     {
       "name": "futures",
       "package": "futures",
-      "version": "0.3",
+      "version": "0.3.34",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "异步任务组合与流处理",
@@ -174,7 +174,7 @@
     {
       "name": "futures-util",
       "package": "futures-util",
-      "version": "0.3",
+      "version": "0.3.34",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "异步流与 Future 扩展",
@@ -184,7 +184,7 @@
     {
       "name": "http",
       "package": "http",
-      "version": "1",
+      "version": "1.6.0",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "HTTP 请求、响应与头类型",
@@ -194,7 +194,7 @@
     {
       "name": "base64",
       "package": "base64",
-      "version": "0.23",
+      "version": "0.23.1",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "Base64 编解码",
@@ -204,7 +204,7 @@
     {
       "name": "hex",
       "package": "hex",
-      "version": "0.4",
+      "version": "0.4.3",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "十六进制摘要编码",
@@ -214,7 +214,7 @@
     {
       "name": "ipnet",
       "package": "ipnet",
-      "version": "2.12 / 2",
+      "version": "2.12.3",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "IP 网段解析与地址范围处理",
@@ -224,7 +224,7 @@
     {
       "name": "hyper-util",
       "package": "hyper-util",
-      "version": "0.1",
+      "version": "0.1.22",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "HTTP 客户端代理配置",
@@ -234,7 +234,7 @@
     {
       "name": "lettre",
       "package": "lettre",
-      "version": "0.11",
+      "version": "0.11.26",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "通知与报告邮件 SMTP 投递",
@@ -244,7 +244,7 @@
     {
       "name": "malevich",
       "package": "malevich",
-      "version": "1.25",
+      "version": "1.25.0",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "终端统计图表渲染",
@@ -254,7 +254,7 @@
     {
       "name": "maxminddb",
       "package": "maxminddb",
-      "version": "0.34",
+      "version": "0.34.0",
       "ecosystem": "backend",
       "license": "ISC",
       "usage": "IP 地理位置数据库查询",
@@ -264,7 +264,7 @@
     {
       "name": "native-tls",
       "package": "native-tls",
-      "version": "0.2",
+      "version": "0.2.18",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "SMTP 与代理连接的系统 TLS 支持",
@@ -274,7 +274,7 @@
     {
       "name": "md-5",
       "package": "md-5",
-      "version": "0.11",
+      "version": "0.11.0",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "兼容已有内容摘要格式",
@@ -284,7 +284,7 @@
     {
       "name": "OpenSSL for Rust",
       "package": "openssl",
-      "version": "0.10",
+      "version": "0.10.82",
       "ecosystem": "shared-rust",
       "license": "Apache-2.0",
       "usage": "HTTPS、加密和安全随机数",
@@ -294,7 +294,7 @@
     {
       "name": "password-hash",
       "package": "password-hash",
-      "version": "0.6",
+      "version": "0.6.1",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "密码哈希格式与校验接口",
@@ -304,7 +304,7 @@
     {
       "name": "percent-encoding",
       "package": "percent-encoding",
-      "version": "2",
+      "version": "2.3.2",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "URL 百分号编码",
@@ -324,7 +324,7 @@
     {
       "name": "png",
       "package": "png",
-      "version": "0.18",
+      "version": "0.18.1",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "报告图表 PNG 图像编码",
@@ -334,7 +334,7 @@
     {
       "name": "postgres-from-row",
       "package": "postgres-from-row",
-      "version": "0.5",
+      "version": "0.5.2",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "PostgreSQL 查询行到结构体映射",
@@ -344,7 +344,7 @@
     {
       "name": "postgres-types",
       "package": "postgres-types",
-      "version": "0.2",
+      "version": "0.2.15",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "PostgreSQL 自定义类型转换",
@@ -354,7 +354,7 @@
     {
       "name": "prost",
       "package": "prost",
-      "version": "0.14",
+      "version": "0.14.6",
       "ecosystem": "backend",
       "license": "Apache-2.0",
       "usage": "飞书消息的 Protocol Buffers 编解码",
@@ -364,7 +364,7 @@
     {
       "name": "psl",
       "package": "psl",
-      "version": "2.1.273",
+      "version": "2.1.278",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "公共后缀列表查询",
@@ -374,7 +374,7 @@
     {
       "name": "psl-types",
       "package": "psl-types",
-      "version": "2",
+      "version": "2.0.11",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "公共后缀与域名类型",
@@ -384,7 +384,7 @@
     {
       "name": "quick-xml",
       "package": "quick-xml",
-      "version": "0.42",
+      "version": "0.42.0",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "XML 文档解析",
@@ -394,7 +394,7 @@
     {
       "name": "rand",
       "package": "rand",
-      "version": "0.10",
+      "version": "0.10.5",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端随机数生成",
@@ -404,7 +404,7 @@
     {
       "name": "rpassword",
       "package": "rpassword",
-      "version": "7",
+      "version": "7.5.5",
       "ecosystem": "backend",
       "license": "Apache-2.0",
       "usage": "服务端命令行密码隐藏输入",
@@ -414,7 +414,7 @@
     {
       "name": "scraper",
       "package": "scraper",
-      "version": "0.29",
+      "version": "0.29.0",
       "ecosystem": "backend",
       "license": "ISC",
       "usage": "网页 HTML 解析与选择器提取",
@@ -424,7 +424,7 @@
     {
       "name": "sysinfo",
       "package": "sysinfo",
-      "version": "0.40",
+      "version": "0.40.5",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "主机资源与进程状态采集",
@@ -444,7 +444,7 @@
     {
       "name": "Tera",
       "package": "tera",
-      "version": "2",
+      "version": "2.4.0",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "服务端错误页面模板",
@@ -454,7 +454,7 @@
     {
       "name": "tokio-native-tls",
       "package": "tokio-native-tls",
-      "version": "0.3",
+      "version": "0.3.1",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "异步流的系统 TLS 适配",
@@ -464,7 +464,7 @@
     {
       "name": "tokio-postgres",
       "package": "tokio-postgres",
-      "version": "0.7",
+      "version": "0.7.19",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "PostgreSQL 异步客户端",
@@ -474,7 +474,7 @@
     {
       "name": "tokio-tungstenite",
       "package": "tokio-tungstenite",
-      "version": "0.30",
+      "version": "0.30.0",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "异步 WebSocket 连接",
@@ -484,7 +484,7 @@
     {
       "name": "toml",
       "package": "toml",
-      "version": "1.1",
+      "version": "1.2.3",
       "ecosystem": "backend",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端与构建脚本 TOML 配置解析",
@@ -494,7 +494,7 @@
     {
       "name": "totp-rs",
       "package": "totp-rs",
-      "version": "6",
+      "version": "6.0.0",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "双因素登录 TOTP 密钥与校验",
@@ -504,7 +504,7 @@
     {
       "name": "tower",
       "package": "tower",
-      "version": "0.5",
+      "version": "0.5.3",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "LLM HTTP 中间件与服务适配",
@@ -514,7 +514,7 @@
     {
       "name": "zip",
       "package": "zip",
-      "version": "9.0.5",
+      "version": "9.9.0",
       "ecosystem": "backend",
       "license": "MIT",
       "usage": "报告与数据 ZIP 归档",
@@ -524,7 +524,7 @@
     {
       "name": "chrono",
       "package": "chrono",
-      "version": "0.4",
+      "version": "0.4.46",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "日期时间处理与序列化",
@@ -534,7 +534,7 @@
     {
       "name": "clap",
       "package": "clap",
-      "version": "4.6 / 4",
+      "version": "4.6.10",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端和扫描器命令行参数解析",
@@ -544,7 +544,7 @@
     {
       "name": "fs2",
       "package": "fs2",
-      "version": "0.4",
+      "version": "0.4.3",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端与扫描器文件锁和磁盘空间查询",
@@ -554,7 +554,7 @@
     {
       "name": "regex",
       "package": "regex",
-      "version": "1.12 / 1",
+      "version": "1.13.2",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端与扫描器正则匹配",
@@ -564,7 +564,7 @@
     {
       "name": "Reqwest",
       "package": "reqwest",
-      "version": "0.13",
+      "version": "0.13.5",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端 HTTP 与 LLM 网络传输、扫描器 HTTP 客户端",
@@ -574,7 +574,7 @@
     {
       "name": "Serde",
       "package": "serde",
-      "version": "1.0 / 1",
+      "version": "1.0.230",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端和扫描器数据序列化",
@@ -584,7 +584,7 @@
     {
       "name": "serde_json",
       "package": "serde_json",
-      "version": "1.0 / 1",
+      "version": "1.0.157",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端与扫描器 JSON 编解码",
@@ -594,7 +594,7 @@
     {
       "name": "Tokio",
       "package": "tokio",
-      "version": "1",
+      "version": "1.54.2",
       "ecosystem": "shared-rust",
       "license": "MIT",
       "usage": "服务端和扫描器异步运行时",
@@ -604,7 +604,7 @@
     {
       "name": "toml_edit",
       "package": "toml_edit",
-      "version": "0.25",
+      "version": "0.25.21",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "服务端与扫描器 TOML 配置读写及构建元数据处理",
@@ -614,7 +614,7 @@
     {
       "name": "tracing",
       "package": "tracing",
-      "version": "0.1",
+      "version": "0.1.44",
       "ecosystem": "shared-rust",
       "license": "MIT",
       "usage": "结构化日志与诊断",
@@ -624,7 +624,7 @@
     {
       "name": "tracing-appender",
       "package": "tracing-appender",
-      "version": "0.2",
+      "version": "0.2.5",
       "ecosystem": "shared-rust",
       "license": "MIT",
       "usage": "服务端与扫描器日志文件写入",
@@ -634,7 +634,7 @@
     {
       "name": "tracing-subscriber",
       "package": "tracing-subscriber",
-      "version": "0.3.23 / 0.3",
+      "version": "0.3.23",
       "ecosystem": "shared-rust",
       "license": "MIT",
       "usage": "服务端与扫描器日志格式化及过滤",
@@ -644,7 +644,7 @@
     {
       "name": "uuid",
       "package": "uuid",
-      "version": "1.18 / 1",
+      "version": "1.29.3",
       "ecosystem": "shared-rust",
       "license": "Apache-2.0 OR MIT",
       "usage": "服务端与扫描器标识符生成与序列化",
@@ -654,7 +654,7 @@
     {
       "name": "hickory-resolver",
       "package": "hickory-resolver",
-      "version": "0.26",
+      "version": "0.26.4",
       "ecosystem": "scanner",
       "license": "MIT OR Apache-2.0",
       "usage": "扫描器 DNS 解析与系统解析配置",
@@ -664,7 +664,7 @@
     {
       "name": "libc",
       "package": "libc",
-      "version": "0.2",
+      "version": "0.2.191",
       "ecosystem": "scanner",
       "license": "MIT OR Apache-2.0",
       "usage": "扫描器操作系统接口与底层调用",
@@ -674,7 +674,7 @@
     {
       "name": "quinn",
       "package": "quinn",
-      "version": "0.11",
+      "version": "0.11.12",
       "ecosystem": "scanner",
       "license": "MIT OR Apache-2.0",
       "usage": "QUIC 协议支持",
@@ -684,7 +684,7 @@
     {
       "name": "ring",
       "package": "ring",
-      "version": "0.17",
+      "version": "0.17.14",
       "ecosystem": "scanner",
       "license": "Apache-2.0 AND ISC",
       "usage": "扫描器加密与签名验证",
@@ -694,7 +694,7 @@
     {
       "name": "rusqlite",
       "package": "rusqlite",
-      "version": "0.44",
+      "version": "0.44.0",
       "ecosystem": "scanner",
       "license": "MIT",
       "usage": "扫描器本地 SQLite 持久化",
@@ -704,7 +704,7 @@
     {
       "name": "sha2",
       "package": "sha2",
-      "version": "0.11",
+      "version": "0.11.3",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "扫描器 SHA-256 摘要计算",
@@ -714,7 +714,7 @@
     {
       "name": "thiserror",
       "package": "thiserror",
-      "version": "2",
+      "version": "2.0.21",
       "ecosystem": "shared-rust",
       "license": "MIT OR Apache-2.0",
       "usage": "扫描器错误类型定义",
@@ -764,7 +764,7 @@
     {
       "name": "Lucide Vue",
       "package": "@lucide/vue",
-      "version": "^1.88.0",
+      "version": "^1.91.0",
       "ecosystem": "frontend",
       "license": "ISC",
       "usage": "界面图标组件",
@@ -794,7 +794,7 @@
     {
       "name": "ApexCharts",
       "package": "apexcharts",
-      "version": "^8.10.0",
+      "version": "^8.10.1",
       "ecosystem": "frontend",
       "license": "LicenseRef-ApexCharts (Community / Commercial / OEM)",
       "usage": "仪表盘数据可视化",
@@ -854,7 +854,7 @@
     {
       "name": "pnpm",
       "package": "pnpm",
-      "version": "^12.27.0",
+      "version": "^12.29.0",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端依赖管理与开发构建工具",
@@ -874,7 +874,7 @@
     {
       "name": "Vite",
       "package": "vite",
-      "version": "^8.4.1",
+      "version": "^8.4.2",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端开发与生产构建",
@@ -934,7 +934,7 @@
     {
       "name": "Vue Router",
       "package": "vue-router",
-      "version": "^5.6.1",
+      "version": "^5.7.1",
       "ecosystem": "frontend",
       "license": "MIT",
       "usage": "前端页面路由",
@@ -958,7 +958,7 @@
       "usage": "Tokio 上的可信 TLS 探测连接",
       "homepage": "https://github.com/rustls/tokio-rustls",
       "repository": "https://github.com/rustls/tokio-rustls",
-      "version": "0.26",
+      "version": "0.26.6",
       "ecosystem": "scanner"
     },
     {
@@ -968,7 +968,7 @@
       "usage": "读取系统可信 CA 证书",
       "homepage": "https://github.com/rustls/rustls-native-certs",
       "repository": "https://github.com/rustls/rustls-native-certs",
-      "version": "0.8",
+      "version": "0.8.5",
       "ecosystem": "scanner"
     },
     {
@@ -978,7 +978,7 @@
       "usage": "Vue 界面中英文翻译与格式化",
       "homepage": "https://vue-i18n.intlify.dev/",
       "repository": "https://github.com/intlify/vue-i18n",
-      "version": "11.4.26",
+      "version": "11.5.0",
       "ecosystem": "frontend"
     },
     {
