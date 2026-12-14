@@ -10,38 +10,86 @@
 Rust 使用 1.99.0、Node 26.11.1、pnpm 11.9.0；构建与运行环境采用 Debian 12，基础镜像固定多架构 digest。
 真实配置、TLS、日志、数据库、本机二进制和 Git 目录通过构建上下文允许清单排除，最终镜像没有编译器或源代码。
 
-部署已有镜像无需本地编译或单独构建前端，从[准备运行配置](#准备运行配置)开始。所有命令默认在 `network-mapping/` 执行，使用同一份 `docker/.env`、Compose 文件及项目名；`docker/runtime/` 路径相对于 Compose 文件所在目录。
+部署已有镜像无需本地编译或单独构建前端。首次安装从下方快速部署开始；后续命令均在准备好的 `network-mapping/` 目录执行，使用同一份 `docker/.env`、Compose 文件及项目名；`docker/runtime/` 路径相对于 Compose 文件所在目录。
 
 [准备配置](#准备运行配置) · [启动](#compose-示例) · [首次登录与联调](#首次登录与联调) · [升级与恢复](#升级与恢复) · [常见问题](#常见问题) · [本地构建](#固定前端与本地构建) · [CI 发布](#github-自动构建与发布)
 
-## 固定前端与本地构建
+## 首次部署：单机服务端与扫描端
 
-`.github/frontend-ref` 必须是前端完整 40 位提交。前端与后端独立版本，修改前端后先提交并推送前端，
-再通过后端 PR 更新 frontend-ref；不会因前端分支移动自动更换服务端镜像中的代码。
+以下路径适合首次在 Linux 主机体验：本机运行服务端、PostgreSQL、Elasticsearch 和扫描端，通过本机回环 HTTP 通信。本机浏览器访问控制台，不能直接从其他机器访问。此模式需要**所选服务端和扫描端版本均支持 Docker 本机 HTTP**；旧版可能不支持。两端版本各自独立，以[配套发布指南](RELEASING.md)和版本的发布说明为准。远程节点请使用下方的 HTTPS 路径。
 
-按前端 → 服务端 → 扫描器合并时，先完成本批前端 PR 合并，再读取前端 `main` 的最终完整 SHA（合并或 squash 后的主分支提交可能不同于 PR 头）。服务端阶段先合并更新 `.github/frontend-ref` 的 PR，其余未修改该文件的依赖 PR 会保留该引用。提交引用更新前验证 SHA 已在前端主分支上，并复核相应前端 CI；不要使用浮动分支名代替固定 SHA。
+> 当前已发布的服务端 `v0.1.31` 和扫描端 `v0.1.22` 不支持此本机 HTTP 配置。使用这些版本请走下方[已发布版本的 HTTPS 部署](#已发布版本的-https-部署)，不要添加本机 HTTP 专属变量。
 
-GitHub 服务端构建使用 `FRONTEND_REPO_TOKEN` 只读检出私有前端；前端公开时可不配置这个 Secret。
-源码 artifact 由 git archive 的明确文件清单导出，不含 .git、凭据、开发 TLS 或环境文件。
+### 1. 检查环境并获取示例
 
-PR 构建不提供私有前端 Token，仅验证后端 Rust 构建阶段；可信分支提交和正式 tag 构建完整镜像、
-执行全部前端工具测试、目标校验与构建。前端仓库自己的 CI 同时覆盖 main/dev 的前端变更。
-
-从 `network-mapping/` 运行，确保相邻前端目录已检出 frontend-ref 所记录的提交且工作区干净：
+需要 Linux Docker Engine、Docker Compose 2.20 以上、`wget`、`openssl`，以及镜像仓库和 GitHub 的网络访问。示例 ES 单独使用 1 GiB JVM 堆，PG、服务端、扫描器和操作系统还需要额外内存；请预留磁盘空间。先检查 Docker 和 ES 内核参数：
 
 ```sh
-test "$(git -C ../network-mapping-vue rev-parse HEAD)" = "$(cat .github/frontend-ref)"
-test -z "$(git -C ../network-mapping-vue status --porcelain)"
-docker buildx build --build-context frontend=../network-mapping-vue \
-  --build-arg REVISION="$(git rev-parse HEAD)" \
-  --build-arg FRONTEND_REVISION="$(cat .github/frontend-ref)" \
-  --tag cyberspace-mapping-server:local --load .
+docker --version
+docker compose version
+sysctl vm.max_map_count
 ```
 
-本地默认 VERSION 为 development，不作正式版本发布。镜像 `/opt/network-mapping/BUILD-INFO`
-和 OCI labels 记录后端/前端版本、提交和架构。前端构建使用明确 COPY 清单，不复制开发证书或环境文件。
+ES 如因 `vm.max_map_count` 启动失败，按主机环境配置；示例值和其他要求见[资源说明](#compose-示例)。镜像拉取权限以包实际可见性为准。
 
-启动配置检查同时适用于文件和 Docker 部署，不修改只读挂载文件；Web 提示和升级后的处理方式见 [启动配置检查](CONFIG_CHECK.md)。
+访问[服务端 Releases](https://github.com/wshijiang/cyberspace-mapping/releases)选择已发布且支持上述模式的版本。下面将 `SERVER_TAG` 替换为该版本的**实际 Git 标签**，例如 `v...`；镜像版本和示例文件使用同一发布版本。首次安装在空目录执行（不要覆盖已有配置）：
+
+```sh
+SERVER_TAG='替换为服务端发布标签'
+mkdir -p network-mapping/docker/runtime/tls
+cd network-mapping
+wget -O docker/compose.example.yml "https://raw.githubusercontent.com/wshijiang/cyberspace-mapping/${SERVER_TAG}/docker/compose.example.yml"
+wget -O docker/.env.example "https://raw.githubusercontent.com/wshijiang/cyberspace-mapping/${SERVER_TAG}/docker/.env.example"
+cp -n docker/.env.example docker/.env
+chmod 0600 docker/.env
+```
+
+若下载返回 404，检查标签、仓库可见性及该版本是否包含 Docker 示例，不要继续使用空文件。下载的模板可能包含旧镜像名称；以**所选版本的发布说明和模板**为准，不要擅自将历史镜像改为新名称。以下后续命令均从此 `cyberspace-mapping/` 执行。
+
+### 2. 配置并启动服务端
+
+生成三个独立随机值，依次填入 `docker/.env` 中的 `NM__SERVER__ENCRYPT_KEY`、`NM__SECURITY__SCANNER_TOKEN_PEPPER` 和 `NM__DATABASE__PASSWORD`；长期保存前两项和数据库密码。将 `SERVER_IMAGE` 的占位标签改为所选版本实际存在的镜像标签或 digest。保持 `COMPOSE_PROFILES=local-postgres,local-elasticsearch`，然后设置本机 HTTP：
+
+```sh
+openssl rand -base64 32
+openssl rand -hex 32
+openssl rand -hex 24
+```
+
+```dotenv
+NM__TLS__ENABLED=false
+NM__TLS__DOCKER_HTTP=local
+NM__SERVER__HOST=0.0.0.0
+SERVER_BIND_ADDRESS=127.0.0.1
+```
+
+修改模板中的同名行，不要重复添加。端口默认 9999；本机模式不需要证书。本机 HTTP 要求所选镜像和 Compose 模板支持该模式；如不支持，选用支持的已发布版本，或按[HTTPS 配置](#准备运行配置)部署。
+
+```sh
+docker compose --env-file docker/.env -f docker/compose.example.yml config --quiet
+docker compose --env-file docker/.env -f docker/compose.example.yml pull
+docker compose --env-file docker/.env -f docker/compose.example.yml up -d
+docker compose --env-file docker/.env -f docker/compose.example.yml ps
+docker compose --env-file docker/.env -f docker/compose.example.yml logs --tail=100 server
+```
+
+等待 PG、ES 和服务端就绪；首次空库的管理员用户名和随机密码一次性显示在服务端启动日志中。访问 `http://127.0.0.1:9999`，登录后立即修改密码。登录失败或服务未就绪时见[首次登录](#首次登录与联调)和[常见问题](#常见问题)，避免分享含密码的日志。
+
+### 3. 注册扫描器并验证
+
+在控制台侧栏打开**扫描器**，在“创建扫描器”中填写名称并提交，立即复制页面仅展示一次的 Scanner ID 和 Registration Token。按[扫描端 Docker 快速部署](https://docs.abdc.world/a/DOCKER/)在同一主机下载对应版本示例，配置 `127.0.0.1:9999`、HTTP 及上述凭据并启动。扫描端使用独立项目目录和数据卷。
+
+回到扫描器页面，确认节点在线、心跳持续且可接收任务。打开**创建任务**，使用明确授权的单个目标和少量已知端口创建端口扫描；在任务列表查看完成状态，再到资产搜索核对结果。健康状态只能证明依赖检查通过，不能代替任务与结果验收。
+
+### 已发布版本的 HTTPS 部署
+
+对于服务端 `v0.1.31` 和扫描端 `v0.1.22`，在上面的下载步骤分别填入对应标签；依旧填写三个随机密钥和模板内的实际镜像版本，但保持服务端 `NM__TLS__ENABLED=true`，不要添加 `NM__TLS__DOCKER_HTTP`。准备一个客户端能解析的域名及与其匹配的 PEM 证书和私钥，分别放到 `docker/runtime/tls/cert.pem`、`key.pem`，把能验证证书的 CA 链放到 `ca.pem`，将 `SERVER_TLS_NAME` 改为该域名。按[证书权限步骤](#准备运行配置)授权 UID 10001 后，用上面的 Compose 命令启动。
+
+默认 `SERVER_BIND_ADDRESS=127.0.0.1` 仅供同机访问；远程访问需按[连接模式](#docker-连接模式)设置入口、防火墙及可信 HTTPS。浏览器和扫描器都使用该域名与实际发布端口，证书还必须被各自信任。服务端健康探针成功不代表扫描端已信任该 CA。之后按[扫描端 HTTPS 步骤](https://docs.abdc.world/a/DOCKER/)完成注册和验收。
+
+### 远程浏览器或扫描节点
+
+本机 HTTP 不提供远程访问。远程部署需要可从浏览器和扫描节点访问的 HTTPS 域名、匹配的证书与可信 CA，以及相应端口和防火墙规则。可以使用服务端 HTTPS 直接发布，或在受信任的反向代理终止 HTTPS；先按[连接模式](#docker-连接模式)配置，再从扫描节点验证域名、证书和端口。扫描端配置实际对外域名和端口，私有 CA 按[扫描端指南](https://docs.abdc.world/a/DOCKER/)挂载；不要复制服务端私钥。
 
 ## 内置 SQL 与可选自定义 SQL
 
@@ -355,6 +403,35 @@ CI 从已验证 OCI 产物加载镜像，检查镜像配置 digest 一致后，�
 PG 就绪探测通过 TCP，避开初始化临时实例的 Unix socket；就绪等待按实际耗时限制为 180 秒，
 容器提前退出或被 OOM 杀死会立即报错。诊断和清理各命令限制为 10 秒，失败后仍继续清理并保留原始错误。
 生产仍需人工验证管理员登录、历史页面刷新、API 鉴权、扫描器联调、备份恢复和实际证书链。
+
+## 固定前端与本地构建
+
+`.github/frontend-ref` 必须是前端完整 40 位提交。前端与后端独立版本，修改前端后先提交并推送前端，
+再通过后端 PR 更新 frontend-ref；不会因前端分支移动自动更换服务端镜像中的代码。
+
+按前端 → 服务端 → 扫描器合并时，先完成本批前端 PR 合并，再读取前端 `main` 的最终完整 SHA（合并或 squash 后的主分支提交可能不同于 PR 头）。服务端阶段先合并更新 `.github/frontend-ref` 的 PR，其余未修改该文件的依赖 PR 会保留该引用。提交引用更新前验证 SHA 已在前端主分支上，并复核相应前端 CI；不要使用浮动分支名代替固定 SHA。
+
+GitHub 服务端构建使用 `FRONTEND_REPO_TOKEN` 只读检出私有前端；前端公开时可不配置这个 Secret。
+源码 artifact 由 git archive 的明确文件清单导出，不含 .git、凭据、开发 TLS 或环境文件。
+
+PR 构建不提供私有前端 Token，仅验证后端 Rust 构建阶段；可信分支提交和正式 tag 构建完整镜像、
+执行全部前端工具测试、目标校验与构建。前端仓库自己的 CI 同时覆盖 main/dev 的前端变更。
+
+从 `network-mapping/` 运行，确保相邻前端目录已检出 frontend-ref 所记录的提交且工作区干净：
+
+```sh
+test "$(git -C ../network-mapping-vue rev-parse HEAD)" = "$(cat .github/frontend-ref)"
+test -z "$(git -C ../network-mapping-vue status --porcelain)"
+docker buildx build --build-context frontend=../network-mapping-vue \
+  --build-arg REVISION="$(git rev-parse HEAD)" \
+  --build-arg FRONTEND_REVISION="$(cat .github/frontend-ref)" \
+  --tag cyberspace-mapping-server:local --load .
+```
+
+本地默认 VERSION 为 development，不作正式版本发布。镜像 `/opt/network-mapping/BUILD-INFO`
+和 OCI labels 记录后端/前端版本、提交和架构。前端构建使用明确 COPY 清单，不复制开发证书或环境文件。
+
+启动配置检查同时适用于文件和 Docker 部署，不修改只读挂载文件；Web 提示和升级后的处理方式见 [启动配置检查](CONFIG_CHECK.md)。
 
 ## GitHub 自动构建与发布
 
