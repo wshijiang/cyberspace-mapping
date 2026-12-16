@@ -488,11 +488,18 @@ async fn export_task_from_elasticsearch(
         .body(csv)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct DashboardQuery {
+    tasks_page: Option<i64>,
+    tasks_page_size: Option<i64>,
+}
+
 #[get("/api/dashboard/overview")]
 pub(crate) async fn dashboard_overview(
     req: HttpRequest,
     pool: web::Data<Pool>,
     user: UserBaseI,
+    query: web::Query<DashboardQuery>,
 ) -> impl Responder {
     if user.role != crate::access::ADMIN {
         return HttpResponse::Forbidden().finish();
@@ -577,10 +584,19 @@ pub(crate) async fn dashboard_overview(
     let mut task_conditions = vec!["t.task_status IN ('pending', 'running')".to_owned()];
     let mut task_params: Vec<&(dyn ToSql + Sync)> = Vec::new();
     push_task_owner_scope(&mut task_conditions, &mut task_params, &user, "t.user_id");
+    let task_total = summary.get::<_, i64>("pending") + summary.get::<_, i64>("running");
+    let task_size = query.tasks_page_size.unwrap_or(5).clamp(1, 50);
+    let task_pages = ((task_total + task_size - 1) / task_size).max(1);
+    let task_page = query.tasks_page.unwrap_or(1).clamp(1, task_pages);
+    let task_offset = (task_page - 1) * task_size;
+    task_params.push(&task_size);
+    let limit_index = task_params.len();
+    task_params.push(&task_offset);
+    let offset_index = task_params.len();
     let task_sql = format!(
-        "SELECT t.task_id, t.task_target::text[], t.task_initiator, t.task_status, t.remarks, COALESCE(s.name, t.assigned_scanner_id) AS scanner_name \
+        "SELECT t.task_id, CASE WHEN t.task_kind='dns' THEN t.dns_targets ELSE t.task_target::text[] END AS task_target, t.task_initiator, t.task_status, t.remarks, COALESCE(s.name, t.assigned_scanner_id) AS scanner_name \
          FROM scan_task t LEFT JOIN scanner_info s ON s.scanner_id = t.assigned_scanner_id \
-         WHERE {} ORDER BY t.task_level DESC, t.task_create_time LIMIT 10;",
+         WHERE {} ORDER BY t.task_level DESC, t.task_create_time, t.id LIMIT ${limit_index} OFFSET ${offset_index};",
         task_conditions.join(" AND ")
     );
     let task_rows = match connection.query(&task_sql, &task_params).await {
@@ -599,7 +615,8 @@ pub(crate) async fn dashboard_overview(
     HttpResponse::Ok().json(json!({"success": true, "data": {
         "online_scanners": online,
         "tasks": {"pending": summary.get::<_, i64>("pending"), "running": summary.get::<_, i64>("running"), "succeeded": summary.get::<_, i64>("succeeded"), "failed": summary.get::<_, i64>("failed"), "cancelled": summary.get::<_, i64>("cancelled")},
-        "avg_duration_ms": summary.get::<_, i64>("avg_duration_ms"), "trend": trend, "current_tasks": tasks
+        "avg_duration_ms": summary.get::<_, i64>("avg_duration_ms"), "trend": trend, "current_tasks": tasks,
+        "current_tasks_pagination": {"page":task_page,"page_size":task_size,"total":task_total,"total_pages":task_pages}
     }}))
 }
 
