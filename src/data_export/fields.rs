@@ -412,6 +412,27 @@ pub(crate) static CATALOG: &[FieldDef] = &[
     },
 ];
 
+/// Only fetch CSV dependencies; avoid unrelated product evidence and large payloads.
+pub(crate) fn source_fields(fields: &[&FieldDef]) -> Vec<&'static str> {
+    // Required to deserialize SearchSource and evaluate evidence freshness.
+    let mut source = vec!["ip", "port", "last_seen"];
+    for field in fields {
+        match field.key {
+            key if key.starts_with("os_") => source.push("os"),
+            key if key.starts_with("web_") || key == "tech" => source.push("web"),
+            "network_owner" => source.extend(["asn", "as_org", "isp"]),
+            "location" => {
+                source.extend(["country_name", "country_code", "region_name", "city_name"])
+            }
+            "scan_time" | "data_origin" => {}
+            key => source.push(key),
+        }
+    }
+    source.sort_unstable();
+    source.dedup();
+    source
+}
+
 pub(crate) fn find(key: &str) -> Option<&'static FieldDef> {
     CATALOG.iter().find(|field| field.key == key)
 }

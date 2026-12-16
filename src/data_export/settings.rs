@@ -7,7 +7,17 @@ use crate::runtime_config::{PersistError, Versioned, load_namespace, persist};
 use super::{DataExportConfig, storage::S3Config, task::Result};
 
 pub const NAMESPACE: &str = "data_export";
-pub const MAX_WORKERS: usize = 4;
+pub const MAX_BATCH_SIZE: u32 = 100_000;
+pub const MAX_WORKERS: usize = 64;
+pub const MAX_UPLOAD_CONCURRENCY: usize = 128;
+
+pub fn limits() -> Value {
+    serde_json::json!({
+        "batch_size": MAX_BATCH_SIZE,
+        "workers": MAX_WORKERS,
+        "upload_concurrency": MAX_UPLOAD_CONCURRENCY,
+    })
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,14 +47,16 @@ impl Settings {
         if !self.local && !self.s3 {
             return Err("至少选择一个导出保存位置".into());
         }
-        if !(1..=10_000).contains(&self.batch_size) {
-            return Err("每批读取行数须在 1 到 10000 之间".into());
+        if !(1..=MAX_BATCH_SIZE).contains(&self.batch_size) {
+            return Err(format!("每批读取行数须在 1 到 {MAX_BATCH_SIZE} 之间"));
         }
         if !(1..=MAX_WORKERS).contains(&self.workers) {
-            return Err("导出任务并发须在 1 到 4 之间".into());
+            return Err(format!("导出任务并发须在 1 到 {MAX_WORKERS} 之间"));
         }
-        if !(1..=8).contains(&self.upload_concurrency) {
-            return Err("S3 分片上传并发须在 1 到 8 之间".into());
+        if !(1..=MAX_UPLOAD_CONCURRENCY).contains(&self.upload_concurrency) {
+            return Err(format!(
+                "S3 分片上传并发须在 1 到 {MAX_UPLOAD_CONCURRENCY} 之间"
+            ));
         }
         if let Some(connection) = &self.s3_override {
             connection.validate()?;
@@ -225,10 +237,24 @@ mod tests {
         assert!(settings.validate().is_err());
         settings.s3 = true;
         settings.workers = MAX_WORKERS;
-        settings.batch_size = 10_000;
-        settings.upload_concurrency = 8;
+        settings.batch_size = MAX_BATCH_SIZE;
+        settings.upload_concurrency = MAX_UPLOAD_CONCURRENCY;
         assert!(settings.validate().is_ok());
         settings.workers += 1;
+        assert!(settings.validate().is_err());
+        settings.workers = 10;
+        assert!(settings.validate().is_ok());
+        for value in [0, MAX_BATCH_SIZE + 1] {
+            settings.batch_size = value;
+            assert!(settings.validate().is_err());
+        }
+        settings.batch_size = MAX_BATCH_SIZE;
+        for value in [0, MAX_UPLOAD_CONCURRENCY + 1] {
+            settings.upload_concurrency = value;
+            assert!(settings.validate().is_err());
+        }
+        settings.upload_concurrency = MAX_UPLOAD_CONCURRENCY;
+        settings.workers = 0;
         assert!(settings.validate().is_err());
     }
 }

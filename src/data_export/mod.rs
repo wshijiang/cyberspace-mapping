@@ -25,7 +25,7 @@ pub struct DataExportConfig {
     pub directory: PathBuf,
     /// 单任务「全部」导出行数上限（创建时按预览 count 校验，worker 兜底）。
     pub max_rows: u64,
-    /// Elasticsearch 每批拉取行数（PIT + search_after）。
+    /// 导出逻辑批次行数；ES 请求分段读取，每个逻辑批次更新进度。
     pub batch_size: u32,
     pub lease_seconds: u64,
     /// 终态任务文件与记录保留天数。
@@ -53,8 +53,11 @@ impl DataExportConfig {
         if self.max_rows == 0 {
             return Err("data_export.max_rows 必须大于 0".into());
         }
-        if self.batch_size == 0 || self.batch_size > 10_000 {
-            return Err("data_export.batch_size 须在 1..=10000".into());
+        if self.batch_size == 0 || self.batch_size > settings::MAX_BATCH_SIZE {
+            return Err(format!(
+                "data_export.batch_size 须在 1..={}",
+                settings::MAX_BATCH_SIZE
+            ));
         }
         if self.lease_seconds < 10 {
             return Err("data_export.lease_seconds 不能小于 10".into());
@@ -90,7 +93,7 @@ mod tests {
         );
         assert!(
             DataExportConfig {
-                batch_size: 10_001,
+                batch_size: settings::MAX_BATCH_SIZE + 1,
                 ..Default::default()
             }
             .validate()

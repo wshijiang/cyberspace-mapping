@@ -237,6 +237,7 @@ fn settings_response(config: &DataExportConfig, document: Settings, revision: i6
                           "workers": workers, "upload_concurrency": upload_concurrency },
             "revision": revision,
             "s3_configured": s3_configured,
+            "limits": settings::limits(),
         },
     }))
 }
@@ -915,5 +916,31 @@ pub(crate) async fn delete_task(
         }
         Ok(false) => bad("仅终态任务可以删除"),
         Err(error) => server_error(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    #[actix_web::test]
+    async fn preferences_response_advertises_the_same_limits_as_validation() {
+        let config = super::DataExportConfig::default();
+        let mut document = super::Settings::defaults(&config);
+        document.batch_size = super::settings::MAX_BATCH_SIZE;
+        document.workers = super::settings::MAX_WORKERS;
+        document.upload_concurrency = super::settings::MAX_UPLOAD_CONCURRENCY;
+        document.validate().unwrap();
+        let response = super::settings_response(&config, document, 7);
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["limits"], super::settings::limits());
+        for field in ["batch_size", "workers", "upload_concurrency"] {
+            assert_eq!(
+                value["data"]["document"][field],
+                value["data"]["limits"][field]
+            );
+        }
+        assert_eq!(value["data"]["revision"], 7);
     }
 }

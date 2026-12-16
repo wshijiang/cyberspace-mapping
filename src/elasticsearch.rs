@@ -2352,12 +2352,13 @@ impl ElasticsearchService {
         search_after: Option<&Value>,
         size: i64,
         track_total: bool,
+        source_fields: &[&str],
     ) -> Result<(Vec<ElasticsearchSearchItem>, i64, Option<Value>, String), String> {
         let mut body = json!({
             "size": size,
             "track_total_hits": track_total,
             "pit": {"id": pit_id, "keep_alive": "5m"},
-            "_source": {"excludes": ["http_body", "favicon.data_base64"]},
+            "_source": {"includes": source_fields},
             "query": {
                 "bool": {
                     "filter": [
@@ -5395,6 +5396,56 @@ mod tests {
     use crate::config::ElasticsearchConfig;
     use std::collections::BTreeSet;
     use std::time::Duration;
+
+    #[test]
+    fn export_source_projection_preserves_every_csv_column() {
+        use crate::data_export::fields::{self, FormatCtx};
+        use serde_json::{Value, json};
+        let source = json!({
+            "ip":"192.0.2.1", "port":443, "last_seen":"2026-12-16T00:00:00Z",
+            "protocol":"tcp", "service":"https", "banner":"nginx", "title":"Example",
+            "tls_mode":"implicit", "tls_version":"TLSv1.3", "tls_cipher_suite":"AES",
+            "tls_subject":"CN=example.invalid", "tls_issuer":"CA", "tls_names":["example.invalid"],
+            "tls_serial_number":"01", "tls_not_before":"2026-01-01T00:00:00Z",
+            "tls_not_after":"2027-01-01T00:00:00Z", "tls_fingerprint_sha256":"abc", "tls_self_signed":false,
+            "icon_md5":"icon", "favicon_url":"https://example.invalid/icon", "js_name":["app.js"], "js_md5":["js"],
+            "asn":"1234", "as_org":"Example Org", "isp":"Example ISP", "country_name":"China",
+            "country_code":"CN", "region_name":"Shanghai", "city_name":"Shanghai",
+            "tags":[{"id":1,"name":"prod","kind":"manual","description":null}],
+            "os":crate::os_detection::OsInference {
+                status: "identified".into(), family: Some("Linux".into()),
+                distribution: Some("Debian".into()), version: Some("12".into()),
+                observed_at: Some(1797379200000), ..Default::default()
+            },
+            "web":crate::web_detection::WebInference::pending(1797379200000),
+            "http_body":"x".repeat(256 * 1024), "service_fingerprint":{"raw":"x".repeat(64 * 1024)}
+        });
+        let ctx = FormatCtx::new("Asia/Shanghai");
+        let full = super::parse_search_hits(&[json!({"_source":source})]).unwrap();
+        for field in fields::CATALOG {
+            let keys = fields::source_fields(&[field]);
+            let projected: serde_json::Map<String, Value> = source
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(key, _)| keys.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let items = super::parse_search_hits(&[json!({"_source":projected})]).unwrap();
+            assert_eq!(
+                (field.extract)(&full[0], &ctx),
+                (field.extract)(&items[0], &ctx),
+                "{}",
+                field.key
+            );
+        }
+        let keys = fields::source_fields(&fields::CATALOG.iter().collect::<Vec<_>>());
+        assert!(!keys.contains(&"http_body"));
+        assert!(!keys.contains(&"service_fingerprint"));
+        assert!(!keys.contains(&"favicon"));
+        let minimal = fields::source_fields(&[fields::find("ip").unwrap()]);
+        assert_eq!(minimal, vec!["ip", "last_seen", "port"]);
+    }
 
     #[test]
     fn search_sort_uses_a_stable_tie_breaker_and_rejects_unknown_fields() {

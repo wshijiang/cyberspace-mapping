@@ -217,12 +217,14 @@ pub(super) async fn run_export(
     let mut total: Option<i64> = None;
     let mut query_ms = 0;
     let mut after: Option<Value> = None;
+    let mut batch = super::worker::ReadBatch::new(batch_size);
     loop {
         if *cancel.borrow() {
             return Ok(None);
         }
+        let size = batch.next_size();
         let mut body = json!({
-            "size": batch_size, "track_total_hits": total.is_none(),
+            "size": size, "track_total_hits": total.is_none(),
             "query": task.filter.clone(),
             "sort": [{"domain": "asc"}, {"scope_id": "asc"}],
             "_source": {"excludes": ["domain_reversed", "labels", "tenant_id"]}
@@ -264,10 +266,13 @@ pub(super) async fn run_export(
             writer.write_cells(&cells).await?;
             exported += 1;
         }
-        task::checkpoint(pool, task.id, attempt, exported, total).await?;
         after = hits.last().and_then(|hit| hit.get("sort").cloned());
-        if hits.len() < batch_size as usize || after.is_none() || exported >= config.max_rows as i64
-        {
+        let finished =
+            hits.len() < size as usize || after.is_none() || exported >= config.max_rows as i64;
+        if batch.advance(hits.len(), finished) {
+            task::checkpoint(pool, task.id, attempt, exported, total).await?;
+        }
+        if finished {
             break;
         }
     }
