@@ -23,3 +23,7 @@ CREATE TABLE IF NOT EXISTS domain_discovery_dns_target (
     task_id VARCHAR(36) NOT NULL REFERENCES scan_task(task_id) ON DELETE CASCADE,
     PRIMARY KEY(job_id,domain)
 );
+
+ALTER TABLE domain_discovery_job ADD COLUMN IF NOT EXISTS notify_on_completion BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE domain_discovery_job ADD COLUMN IF NOT EXISTS notified_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS domain_discovery_notify_pending ON domain_discovery_job(updated_at) WHERE notify_on_completion AND notified_at IS NULL;

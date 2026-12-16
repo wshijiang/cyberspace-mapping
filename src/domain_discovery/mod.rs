@@ -83,6 +83,8 @@ pub struct CreateInput {
     pub include_related: bool,
     #[serde(default)]
     pub refresh: bool,
+    #[serde(default)]
+    pub notify_on_completion: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Certificate {
@@ -178,7 +180,7 @@ fn canonical_name(name: &str) -> Option<String> {
 
 fn job(row: &tokio_postgres::Row) -> Value {
     json!({"id":row.get::<_,Uuid>("id"),"seed":row.get::<_,String>("seed"),"include_related":row.get::<_,bool>("include_related"),
-        "status":row.get::<_,String>("status"),"attempts":row.get::<_,i32>("attempts"),"summary":row.get::<_,Value>("summary"),
+        "notify_on_completion":row.get::<_,bool>("notify_on_completion"),"status":row.get::<_,String>("status"),"attempts":row.get::<_,i32>("attempts"),"summary":row.get::<_,Value>("summary"),
         "last_error":row.get::<_,Option<String>>("last_error"),"created_at":row.get::<_,DateTime<Utc>>("created_at"),"updated_at":row.get::<_,DateTime<Utc>>("updated_at")})
 }
 async fn owned(pool: &Pool, owner: i32, id: Uuid) -> Result<Value> {
@@ -210,6 +212,10 @@ pub async fn create(
     tx.query_one("SELECT pg_advisory_xact_lock(831917,$1)", &[&user.id])
         .await?;
     if let Some(row)=tx.query_opt("SELECT * FROM domain_discovery_job WHERE owner_id=$1 AND seed=$2 AND include_related=$3 AND (status IN ('pending','running') OR (NOT $4 AND status IN ('succeeded','partial') AND updated_at>NOW()-INTERVAL '24 hours')) ORDER BY created_at DESC LIMIT 1", &[&user.id,&seed,&input.include_related,&input.refresh]).await? {
+        let row = if matches!(row.get::<_, &str>("status"), "pending" | "running") {
+            tx.query_one("UPDATE domain_discovery_job SET notify_on_completion=$2 WHERE id=$1 RETURNING *", &[&row.get::<_,Uuid>("id"), &input.notify_on_completion]).await?
+        } else { row };
+        tx.commit().await?;
         return Ok(json!({"job":job(&row),"reused":true}));
     }
     // One global admission lock bounds the queue across users and instances.
@@ -223,7 +229,7 @@ pub async fn create(
         });
     }
     let id = Uuid::now_v7();
-    let row=tx.query_one("INSERT INTO domain_discovery_job(id,owner_id,seed,include_related) VALUES($1,$2,$3,$4) RETURNING *", &[&id,&user.id,&seed,&input.include_related]).await?;
+    let row=tx.query_one("INSERT INTO domain_discovery_job(id,owner_id,seed,include_related,notify_on_completion) VALUES($1,$2,$3,$4,$5) RETURNING *", &[&id,&user.id,&seed,&input.include_related,&input.notify_on_completion]).await?;
     let mut event = AuditEvent::user("task", "domain.discovery_create", "success", user)
         .resource("domain_discovery", id.to_string());
     event.metadata = json!({"seed":seed,"include_related":input.include_related});

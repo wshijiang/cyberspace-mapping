@@ -40,7 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_request_log_error
     ON request_log (error_level, occurred_at DESC);
 ```
 
-索引只保留 2 个：
+查询和清理索引：
 
 - `idx_request_log_time`：分页、趋势、保留清理。
 - `idx_request_log_error`：错误查询与错误率趋势。
@@ -135,7 +135,10 @@ summary 拆两层语义，避免大表实时 `percentile_cont` 全表扫描：
 ## 保留与清理
 
 - 配置 `retention_days`（默认 30 天）。
-- 当前使用单表和分批 `DELETE` 清理，避免长事务锁。
+- 使用 `delete_at TIMESTAMPTZ` 软删除，原始请求内容与删除时间保留，供数据库审计；不再运行过期日志 `DELETE`。
+- 后台每分钟检查，每批最多 200 行，单轮最多 10 批并在约 1 秒预算后退让；单条 SQL 最长 2 秒、锁等待最长 100 ms，使用 `FOR UPDATE SKIP LOCKED`。软删除依然有行锁、WAL 和索引维护成本，不保证任意数据量下都不会产生慢 SQL。
+- `request_log_visible` 视图统一过滤 `delete_at IS NULL`，日志查询、请求性能统计和 Syslog 回补均使用该视图；`idx_request_log_live_retention` 是活跃行的时间索引。
+- 软删除不释放磁盘空间。物理归档/清理需要另行安排；审计查询应直接读取 `request_log` 并包含 `delete_at`。
 - 当前未使用按天分区；应根据实际保留量和清理耗时评估容量。
 
 ## 配置

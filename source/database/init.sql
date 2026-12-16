@@ -1065,8 +1065,11 @@ CREATE TABLE IF NOT EXISTS request_log (
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS duration_us BIGINT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS route_pattern TEXT;
 ALTER TABLE request_log ADD COLUMN IF NOT EXISTS reason_code TEXT;
+ALTER TABLE request_log ADD COLUMN IF NOT EXISTS delete_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_request_log_live_retention ON request_log(occurred_at,id) WHERE delete_at IS NULL;
+CREATE OR REPLACE VIEW request_log_visible AS SELECT * FROM request_log WHERE delete_at IS NULL;
 
--- 只保留 2 个索引：分页/趋势/保留清理走 time 索引，错误查询与错误率趋势走 error 索引。
+-- time 用于时间分页和趋势，error 用于错误查询；活跃行保留清理使用上面的部分索引。
 CREATE INDEX IF NOT EXISTS idx_request_log_time
 	ON request_log (occurred_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_request_log_error

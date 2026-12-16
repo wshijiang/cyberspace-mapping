@@ -602,7 +602,7 @@ async fn fetch_access(
             "SELECT id, request_id, occurred_at, http_method, request_path, route_pattern, \
              status_code, duration_ms, duration_us, client_ip, user_agent, actor_id, actor_name, \
              error_level, error_type, reason_code \
-             FROM request_log \
+             FROM request_log_visible \
              WHERE occurred_at >= $1 AND occurred_at < $2 AND (occurred_at, id) > ($3, $4) \
              ORDER BY occurred_at, id LIMIT $5",
             &[

@@ -779,6 +779,27 @@ impl ElasticsearchService {
         Ok(result)
     }
 
+    pub(crate) async fn dns_task_observations_page(
+        &self,
+        task_id: &str,
+        after: Option<Value>,
+    ) -> Result<Value, String> {
+        if !self.can_read() {
+            return Err("Elasticsearch DNS read path is not ready".into());
+        }
+        let mut body = json!({"size":0,"query":{"term":{"scan.task_id":task_id}},"aggs":{"questions":{"composite":{"size":20,"sources":[{"name":{"terms":{"field":"dns.question.name"}}},{"type":{"terms":{"field":"dns.question.type"}}}]},"aggs":{"resolvers":{"terms":{"field":"resolver.id","size":1000,"missing":"system"},"aggs":{"latest":{"top_hits":{"size":1,"sort":[{"@timestamp":"desc"},{"event_id":"asc"}]}}}}}}}});
+        if let Some(after) = after {
+            body["aggs"]["questions"]["composite"]["after"] = after;
+        }
+        self.send_json_request(
+            ElasticsearchOperation::ScanQuery,
+            Method::POST,
+            &format!("{}/_search", self.inner.config.dns_observation_data_stream),
+            |request| request.json(&body),
+        )
+        .await
+    }
+
     pub(crate) async fn scan_asset_exists(&self, ip: &str) -> Result<bool, String> {
         let result = self
             .scan_query(

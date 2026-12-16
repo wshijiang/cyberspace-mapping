@@ -32,6 +32,11 @@ pub(crate) struct StatisticsQuery {
     metrics: Option<Vec<String>>,
     #[serde(default)]
     comparison: Option<String>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    search: Option<String>,
+    sort_key: Option<String>,
+    sort_direction: Option<i32>,
 }
 
 fn definitions() -> Value {
@@ -237,6 +242,13 @@ pub(crate) async fn query(
     let key=json!({"user":user.id,"role":user.role,"type":body.data_type,"group":body.group_by,"metrics":body.metrics,
         "comparison":body.comparison,"start":filters.start_at,"end":filters.end_at,"timezone":filters.timezone,
         "scanner":filters.scanner_id,"source":filters.task_source,"mode":mode,"mode_revision":settings.revision,"max_groups":max_groups,"version":2}).to_string();
+    let pagination = (
+        body.page,
+        body.page_size,
+        body.search.clone(),
+        body.sort_key.clone(),
+        body.sort_direction,
+    );
     let data_type = body.data_type.clone();
     let group_by = body.group_by.clone();
     let start_at = filters.start_at;
@@ -261,14 +273,97 @@ pub(crate) async fn query(
         output
     }).await;
     match result {
-        Ok((bytes, cache)) => HttpResponse::Ok()
-            .insert_header(("X-Statistics-Cache", cache))
-            .content_type("application/json; charset=utf-8")
-            .body(bytes),
+        Ok((bytes, cache)) => {
+            let bytes = if let Some(page) = pagination.0 {
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(mut value) => {
+                        project_page(&mut value, page, &pagination);
+                        match serde_json::to_vec(&value) {
+                            Ok(bytes) => web::Bytes::from(bytes),
+                            Err(_) => return failure("统计结果编码失败"),
+                        }
+                    }
+                    Err(_) => return failure("统计结果解析失败"),
+                }
+            } else {
+                bytes
+            };
+            HttpResponse::Ok()
+                .insert_header(("X-Statistics-Cache", cache))
+                .content_type("application/json; charset=utf-8")
+                .body(bytes)
+        }
         Err(e) => {
             tracing::warn!(event = "StatisticsQueryContext", request_id = %crate::logs::write::request_id(&req),
                 data_type, group_by, mode, %start_at, %end_at, has_scanner_filter, has_source_filter, comparison, error_code = e.0);
             error_response(&req, e, &data_type, Some(&group_by))
+        }
+    }
+}
+type PageOptions = (
+    Option<usize>,
+    Option<usize>,
+    Option<String>,
+    Option<String>,
+    Option<i32>,
+);
+fn project_page(value: &mut Value, page: usize, pagination: &PageOptions) {
+    if let Value::Array(mut rows) = value["data"]["rows"].take() {
+        let chart = rows.iter().take(100).cloned().collect::<Vec<_>>();
+        let total = rows.len();
+        let search = pagination.2.as_deref().unwrap_or("").to_lowercase();
+        rows.retain(|r| {
+            r["label"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains(&search)
+        });
+        let key = pagination
+            .3
+            .as_deref()
+            .filter(|k| matches!(*k, "label" | "count" | "percentage"))
+            .unwrap_or("label");
+        let direction = pagination.4.unwrap_or(1);
+        rows.sort_by(|a, b| {
+            let order = if key == "label" {
+                a[key].as_str().cmp(&b[key].as_str())
+            } else {
+                a[key]
+                    .as_f64()
+                    .partial_cmp(&b[key].as_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            };
+            if direction < 0 {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        let matched = rows.len();
+        let size = pagination.1.unwrap_or(20).clamp(1, 100);
+        value["data"]["rows"] = json!(
+            rows.into_iter()
+                .skip(page.max(1).saturating_sub(1).saturating_mul(size))
+                .take(size)
+                .collect::<Vec<_>>()
+        );
+        value["data"]["chart_rows"] = json!(chart);
+        value["data"]["pagination"] =
+            json!({"total":total,"matched":matched,"page":page,"page_size":size});
+        // Comparison rows are not rendered by the table; keep the global summary.
+        if value["comparison"].is_object() {
+            let previous = value["comparison"]["data"]["rows"].take();
+            value["comparison"]["data"]["chart_rows"] = json!(
+                previous
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(100)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+            value["comparison"]["data"]["rows"] = json!([]);
         }
     }
 }
@@ -834,6 +929,32 @@ fn fill_dates(rows: &mut Vec<Value>, f: &AnalysisFilters, group: &str, kind: &st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paginated_distribution_is_bounded_and_preserves_summary() {
+        let rows = (0..50000)
+            .map(|n| json!({"label":n.to_string(),"count":50000-n,"percentage":0.1}))
+            .collect::<Vec<_>>();
+        let mut value = json!({"data":{"rows":rows,"summary":{"count":1250025000_i64}},"meta":{}});
+        let full_bytes = serde_json::to_vec(&value).unwrap().len();
+        let start = std::time::Instant::now();
+        super::project_page(
+            &mut value,
+            2,
+            &(Some(2), Some(20), None, Some("count".into()), Some(-1)),
+        );
+        assert_eq!(value["data"]["rows"].as_array().unwrap().len(), 20);
+        assert_eq!(value["data"]["rows"][0]["count"], 49980);
+        assert_eq!(value["data"]["pagination"]["total"], 50000);
+        assert_eq!(value["data"]["summary"]["count"], 1250025000_i64);
+        assert_eq!(value["data"]["chart_rows"].as_array().unwrap().len(), 100);
+        let bytes = serde_json::to_vec(&value).unwrap().len();
+        assert!(bytes * 100 < full_bytes);
+        eprintln!(
+            "50000 groups: projection {:?}, full {full_bytes} bytes, page {bytes} bytes (debug functional measurement, excludes auth/database/cache parsing)",
+            start.elapsed()
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -673,6 +673,8 @@ pub struct TaskDetailQuery {
     page: Option<i64>,
     page_size: Option<i64>,
     execution_id: Option<Uuid>,
+    after: Option<String>,
+    vulnerability_after: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -705,7 +707,7 @@ struct TaskResultIp {
 fn task_result_pagination(page: Option<i64>, page_size: Option<i64>) -> (i64, i64, i64) {
     let page = page.unwrap_or(1).max(1);
     let page_size = page_size.unwrap_or(20).clamp(1, 100);
-    (page, page_size, (page - 1) * page_size)
+    (page, page_size, (page - 1).saturating_mul(page_size))
 }
 
 fn should_load_endpoint_results(task_kind: &str, result_count: i64) -> bool {
@@ -719,152 +721,126 @@ fn should_load_vulnerabilities(task_kind: &str, scan_profile: &str, result_count
 async fn load_execution_results_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     execution_id: &str,
-    offset: i64,
+    after: Option<Value>,
     page_size: i64,
-) -> Result<Vec<TaskResultIp>, String> {
-    let mut search_after: Option<Value> = None;
-    let mut skipped_ips = 0_i64;
+) -> Result<(Vec<TaskResultIp>, Option<Value>), String> {
     let mut results: Vec<TaskResultIp> = Vec::new();
-    let mut current_ip: Option<String> = None;
-    let mut collect_current = false;
-    loop {
-        let mut body = json!({
-            "size": 1000,
-            "query": {"term": {"execution_id": execution_id}},
-            "sort": [{"ip": "asc"}, {"port": "asc"}, {"protocol": "asc"}]
-        });
-        if let Some(value) = search_after.clone() {
-            body.as_object_mut()
-                .expect("query body is object")
-                .insert("search_after".to_owned(), value);
+    let mut body = json!({"size": page_size, "query":{"term":{"execution_id":execution_id}},
+        "sort":[{"ip":"asc"},{"port":"asc"},{"protocol":"asc"}]});
+    if let Some(after) = after {
+        body["search_after"] = after;
+    }
+    let response = elasticsearch
+        .scan_query(ScanQueryIndex::ExecutionEndpoints, &body)
+        .await?;
+    let hits = response
+        .pointer("/hits/hits")
+        .and_then(Value::as_array)
+        .ok_or("missing hits")?;
+    for hit in hits {
+        let source = hit
+            .get("_source")
+            .ok_or_else(|| "Elasticsearch execution hit is missing _source".to_owned())?;
+        let ip = source
+            .get("ip")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Elasticsearch execution hit is missing ip".to_owned())?;
+        if results.last().is_none_or(|row| row.ip != ip) {
+            let text = |field: &str| source.get(field).and_then(Value::as_str).map(str::to_owned);
+            results.push(TaskResultIp {
+                ip: ip.to_owned(),
+                asn: text("asn"),
+                isp: text("isp"),
+                as_org: text("as_org"),
+                country_code: text("country_code"),
+                country_name: text("country_name"),
+                region_name: text("region_name"),
+                city_name: text("city_name"),
+                ports: Vec::new(),
+            });
         }
-        let response = elasticsearch
-            .scan_query(ScanQueryIndex::ExecutionEndpoints, &body)
-            .await?;
-        let hits = response
-            .pointer("/hits/hits")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Elasticsearch execution query response is missing hits".to_owned())?;
-        if hits.is_empty() {
-            break;
-        }
-        for hit in hits {
-            let source = hit
-                .get("_source")
-                .ok_or_else(|| "Elasticsearch execution hit is missing _source".to_owned())?;
-            let ip = source
-                .get("ip")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Elasticsearch execution hit is missing ip".to_owned())?;
-            let is_new_ip = current_ip.as_deref() != Some(ip);
-            if is_new_ip {
-                current_ip = Some(ip.to_owned());
-                if skipped_ips < offset {
-                    skipped_ips += 1;
-                    collect_current = false;
-                    continue;
-                }
-                if results.len() >= page_size as usize {
-                    return Ok(results);
-                }
-                collect_current = true;
-                let text =
-                    |field: &str| source.get(field).and_then(Value::as_str).map(str::to_owned);
-                results.push(TaskResultIp {
-                    ip: ip.to_owned(),
-                    asn: text("asn"),
-                    isp: text("isp"),
-                    as_org: text("as_org"),
-                    country_code: text("country_code"),
-                    country_name: text("country_name"),
-                    region_name: text("region_name"),
-                    city_name: text("city_name"),
-                    ports: Vec::new(),
-                });
-            } else if !collect_current {
-                continue;
-            }
-            if let Some(asset) = results.last_mut().filter(|asset| asset.ip == ip) {
-                let kind = source.get("kind").and_then(Value::as_str).unwrap_or("port");
-                let other = if kind == "service" {
-                    json!({
-                        "observation_kind": kind,
-                        "source": source.get("source"),
-                        "data": source.get("data")
-                    })
-                } else {
-                    json!({
-                        "observation_kind": kind,
-                        "state": source.pointer("/data/state").and_then(Value::as_str).unwrap_or("open"),
-                        "source": source.get("source")
-                    })
-                };
-                asset.ports.push(TaskResultPort {
-                    web: crate::web_detection::endpoint_view(
-                        source
-                            .get("web")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok()),
-                        source
-                            .get("observed_at_ms")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default(),
-                        chrono::Utc::now().timestamp_millis(),
-                    ),
-                    os: crate::os_detection::endpoint_view(
-                        source
-                            .get("os")
-                            .cloned()
-                            .and_then(|value| serde_json::from_value(value).ok()),
-                        source
-                            .get("observed_at_ms")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default(),
-                        chrono::Utc::now().timestamp_millis(),
-                    ),
-                    icon_md5: source
-                        .get("icon_md5")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    favicon: source
-                        .get("favicon")
+        if let Some(asset) = results.last_mut().filter(|asset| asset.ip == ip) {
+            let kind = source.get("kind").and_then(Value::as_str).unwrap_or("port");
+            let other = if kind == "service" {
+                json!({
+                    "observation_kind": kind,
+                    "source": source.get("source"),
+                    "data": source.get("data")
+                })
+            } else {
+                json!({
+                    "observation_kind": kind,
+                    "state": source.pointer("/data/state").and_then(Value::as_str).unwrap_or("open"),
+                    "source": source.get("source")
+                })
+            };
+            asset.ports.push(TaskResultPort {
+                web: crate::web_detection::endpoint_view(
+                    source
+                        .get("web")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok()),
+                    source
+                        .get("observed_at_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default(),
+                    chrono::Utc::now().timestamp_millis(),
+                ),
+                os: crate::os_detection::endpoint_view(
+                    source
+                        .get("os")
                         .cloned()
                         .and_then(|value| serde_json::from_value(value).ok()),
-                    port: source.get("port").and_then(Value::as_i64).unwrap_or(0) as i32,
-                    protocol: source
-                        .get("protocol")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    service: source
-                        .get("service")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    banner: source
-                        .get("banner")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    other: Some(other),
-                    scan_time: source.get("observed_at_ms").and_then(Value::as_i64),
-                });
-            }
-        }
-        search_after = hits.last().and_then(|hit| hit.get("sort")).cloned();
-        if hits.len() < 1000 || search_after.is_none() {
-            break;
+                    source
+                        .get("observed_at_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default(),
+                    chrono::Utc::now().timestamp_millis(),
+                ),
+                icon_md5: source
+                    .get("icon_md5")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                favicon: source
+                    .get("favicon")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value(value).ok()),
+                port: source.get("port").and_then(Value::as_i64).unwrap_or(0) as i32,
+                protocol: source
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                service: source
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                banner: source
+                    .get("banner")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                other: Some(other),
+                scan_time: source.get("observed_at_ms").and_then(Value::as_i64),
+            });
         }
     }
-    Ok(results)
+    let next = (hits.len() == page_size as usize)
+        .then(|| hits.last().and_then(|h| h.get("sort")).cloned())
+        .flatten();
+    Ok((results, next))
 }
 
 async fn load_vulnerabilities_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     execution_id: &str,
-) -> Result<(Vec<Value>, i64), String> {
+    after: Option<Value>,
+) -> Result<(Vec<Value>, i64, Option<Value>), String> {
+    let mut body = vulnerability_search_body(execution_id);
+    body["size"] = json!(20);
+    if let Some(after) = after {
+        body["search_after"] = after;
+    }
     let response = elasticsearch
-        .scan_query(
-            ScanQueryIndex::Observations,
-            &vulnerability_search_body(execution_id),
-        )
+        .scan_query(ScanQueryIndex::Observations, &body)
         .await?;
     let total = response
         .pointer("/hits/total/value")
@@ -878,7 +854,13 @@ async fn load_vulnerabilities_from_elasticsearch(
         .filter_map(|hit| hit.get("_source"))
         .map(vulnerability_response)
         .collect();
-    Ok((findings, total))
+    let next = response["hits"]["hits"]
+        .as_array()
+        .filter(|h| h.len() == 20)
+        .and_then(|h| h.last())
+        .and_then(|h| h.get("sort"))
+        .cloned();
+    Ok((findings, total, next))
 }
 
 fn vulnerability_search_body(execution_id: &str) -> Value {
@@ -1852,7 +1834,22 @@ async fn get_task(
         "cancel_requested": row.get::<_, bool>("cancel_requested"),
         "summary": {"ip_count": row.get::<_, i64>("ip_count"), "port_count": row.get::<_, i64>("port_count"), "result_count": row.get::<_, i64>("result_count")}
     })).collect();
-    let (page, page_size, offset) = task_result_pagination(query.page, query.page_size);
+    let (page, page_size, _) = task_result_pagination(query.page, query.page_size);
+    let after = match query
+        .after
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()
+    {
+        Ok(value)
+            if value
+                .as_ref()
+                .is_none_or(|v| v.as_array().is_some_and(|a| a.len() == 3)) =>
+        {
+            value
+        }
+        _ => return HttpResponse::BadRequest().finish(),
+    };
     let ip_count = selected_execution.get::<_, i64>("ip_count");
     let port_count = selected_execution.get::<_, i64>("port_count");
     let result_count = selected_execution.get::<_, i64>("result_count");
@@ -1861,43 +1858,59 @@ async fn get_task(
     let stored_scan_profile = task.get::<_, String>("scan_profile");
     // Rows own their values; permission checks and metadata loading are complete.
     drop(connection);
-    let (results, endpoint_results_available) =
+    let (results, next_after, endpoint_results_available) =
         if should_load_endpoint_results(&task_kind, result_count) {
             match load_execution_results_from_elasticsearch(
                 elasticsearch.get_ref(),
                 selected_execution.get::<_, String>("execution_id").as_str(),
-                offset,
+                after,
                 page_size,
             )
             .await
             {
-                Ok(results) => (results, true),
+                Ok((results, next)) => (results, next, true),
                 Err(error) => {
                     error_logs(&req, "GetTaskResultsElasticsearchError", &error);
-                    (Vec::new(), false)
-                }
-            }
-        } else {
-            (Vec::new(), true)
-        };
-    let (vulnerabilities, vulnerability_count, vulnerabilities_available) =
-        if should_load_vulnerabilities(&task_kind, &stored_scan_profile, result_count) {
-            match load_vulnerabilities_from_elasticsearch(
-                elasticsearch.get_ref(),
-                selected_execution.get::<_, String>("execution_id").as_str(),
-            )
-            .await
-            {
-                Ok((vulnerabilities, vulnerability_count)) => {
-                    (vulnerabilities, Some(vulnerability_count), true)
-                }
-                Err(error) => {
-                    error_logs(&req, "GetTaskVulnerabilitiesElasticsearchError", &error);
                     (Vec::new(), None, false)
                 }
             }
         } else {
-            (Vec::new(), Some(0), true)
+            (Vec::new(), None, true)
+        };
+    let vulnerability_after = match query
+        .vulnerability_after
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()
+    {
+        Ok(value)
+            if value
+                .as_ref()
+                .is_none_or(|v| v.as_array().is_some_and(|a| a.len() == 2)) =>
+        {
+            value
+        }
+        _ => return HttpResponse::BadRequest().finish(),
+    };
+    let (vulnerabilities, vulnerability_count, vulnerability_next, vulnerabilities_available) =
+        if should_load_vulnerabilities(&task_kind, &stored_scan_profile, result_count) {
+            match load_vulnerabilities_from_elasticsearch(
+                elasticsearch.get_ref(),
+                selected_execution.get::<_, String>("execution_id").as_str(),
+                vulnerability_after,
+            )
+            .await
+            {
+                Ok((vulnerabilities, vulnerability_count, next)) => {
+                    (vulnerabilities, Some(vulnerability_count), next, true)
+                }
+                Err(error) => {
+                    error_logs(&req, "GetTaskVulnerabilitiesElasticsearchError", &error);
+                    (Vec::new(), None, None, false)
+                }
+            }
+        } else {
+            (Vec::new(), Some(0), None, true)
         };
     let display_scan_profile = crate::scan_control::creation::display_scan_profile(
         &stored_scan_profile,
@@ -1958,6 +1971,7 @@ async fn get_task(
             },
             "results": results,
             "vulnerabilities": vulnerabilities,
+            "vulnerability_next": vulnerability_next,
             "result_availability": {
                 "endpoints": endpoint_results_available,
                 "vulnerabilities": vulnerabilities_available,
@@ -1965,8 +1979,9 @@ async fn get_task(
             "pagination": {
                 "page": page,
                 "page_size": page_size,
-                "total_items": ip_count,
-                "total_pages": if ip_count == 0 { 1 } else { (ip_count + page_size - 1) / page_size },
+                "next_after": next_after,
+                "total_items": port_count,
+                "total_pages": if port_count == 0 { 1 } else { (port_count + page_size - 1) / page_size },
             }
         }
     }))
@@ -2116,6 +2131,7 @@ async fn get_dns_comparison(
     elasticsearch: web::Data<ElasticsearchService>,
     task_id: web::Path<Uuid>,
     user: UserBaseI,
+    query: web::Query<TaskDetailQuery>,
 ) -> impl Responder {
     let task_id = task_id.into_inner().to_string();
     let connection = match pool.get().await {
@@ -2142,10 +2158,42 @@ async fn get_dns_comparison(
         return HttpResponse::BadRequest()
             .json(json!({"success": false, "message": "task is not a DNS task"}));
     }
-    match elasticsearch.dns_task_observations(&task_id).await {
+    let after = match query
+        .after
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+        .transpose()
+    {
+        Ok(value) if value.as_ref().is_none_or(Value::is_object) => value,
+        _ => return HttpResponse::BadRequest().finish(),
+    };
+    match elasticsearch
+        .dns_task_observations_page(&task_id, after)
+        .await
+    {
         Ok(payload) => {
-            let records = build_dns_comparison(&payload);
-            HttpResponse::Ok().json(json!({"success": true, "data": {"records": records}}))
+            let mut hits = Vec::new();
+            for question in payload["aggregations"]["questions"]["buckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                for resolver in question["resolvers"]["buckets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    hits.extend(
+                        resolver["latest"]["hits"]["hits"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                }
+            }
+            let records = build_dns_comparison(&json!({"hits":{"hits":hits}}));
+            HttpResponse::Ok().json(json!({"success": true, "data": {"records": records,"next_after":payload["aggregations"]["questions"]["after_key"]}}))
         }
         Err(error) => {
             error_logs(&req, "GetDnsComparisonElasticsearchError", &error);

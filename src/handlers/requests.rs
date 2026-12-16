@@ -353,7 +353,7 @@ async fn query_performance_summary(
                 COALESCE(COUNT(*) FILTER (WHERE ${enabled_param}::boolean AND COALESCE((policy_rule.rule->>'enabled')::boolean, (${defaults_param}::jsonb->>'enabled')::boolean) \
                     AND {PERFORMANCE_DURATION_SQL} >= COALESCE((policy_rule.rule->>'warning_threshold_ms')::bigint, (${defaults_param}::jsonb->>'warning_threshold_ms')::bigint) * 1000)::DOUBLE PRECISION / NULLIF(COUNT(*), 0), 0) AS policy_slow_rate, \
                 COALESCE(COUNT(*) FILTER (WHERE route_pattern IS NOT NULL)::DOUBLE PRECISION / NULLIF(COUNT(*), 0), 0) AS normalized_coverage \
-         FROM request_log LEFT JOIN jsonb_to_recordset(${operations_param}::jsonb) AS policy_rule(operation TEXT, rule JSONB) \
+         FROM request_log_visible LEFT JOIN jsonb_to_recordset(${operations_param}::jsonb) AS policy_rule(operation TEXT, rule JSONB) \
          ON policy_rule.operation = http_method || ' ' || route_pattern{filter_sql}"
     );
     client
@@ -377,7 +377,7 @@ async fn query_performance_trend(
                 percentile_cont(0.50) WITHIN GROUP (ORDER BY ({PERFORMANCE_DURATION_SQL})::DOUBLE PRECISION) / 1000.0 AS p50_ms, \
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY ({PERFORMANCE_DURATION_SQL})::DOUBLE PRECISION) / 1000.0 AS p95_ms, \
                 percentile_cont(0.99) WITHIN GROUP (ORDER BY ({PERFORMANCE_DURATION_SQL})::DOUBLE PRECISION) / 1000.0 AS p99_ms \
-         FROM request_log{filter_sql} \
+         FROM request_log_visible{filter_sql} \
          GROUP BY bucket ORDER BY bucket"
     );
     params.push(&bucket_seconds);
@@ -428,7 +428,7 @@ async fn query_event_performance(
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY ({PERFORMANCE_DURATION_SQL})::DOUBLE PRECISION) / 1000.0 AS p95_ms, \
                 percentile_cont(0.99) WITHIN GROUP (ORDER BY ({PERFORMANCE_DURATION_SQL})::DOUBLE PRECISION) / 1000.0 AS p99_ms, \
                 MAX({PERFORMANCE_DURATION_SQL})::DOUBLE PRECISION / 1000.0 AS max_ms \
-         FROM request_log{filter_sql} \
+         FROM request_log_visible{filter_sql} \
          GROUP BY http_method, event_route \
          ORDER BY p95_ms DESC NULLS LAST, sample_count DESC LIMIT ${limit_index}"
     );
@@ -507,7 +507,7 @@ pub(crate) async fn list_requests(
     };
 
     let (filter_sql, params) = request_filter(&*query, &query.start, &query.end);
-    let count_sql = format!("SELECT COUNT(*) FROM request_log{filter_sql}");
+    let count_sql = format!("SELECT COUNT(*) FROM request_log_visible{filter_sql}");
     let total: i64 = match client.query_one(&count_sql, &params).await {
         Ok(row) => row.get(0),
         Err(error_value) => {
@@ -524,7 +524,7 @@ pub(crate) async fn list_requests(
     let list_sql = format!(
         "SELECT id, request_id, occurred_at, http_method, request_path, status_code, duration_ms, \
          client_ip, user_agent, actor_id, actor_name, error_level, error_type, reason_code \
-         FROM request_log{filter_sql} ORDER BY occurred_at DESC, id DESC \
+         FROM request_log_visible{filter_sql} ORDER BY occurred_at DESC, id DESC \
          LIMIT ${} OFFSET ${}",
         params.len() + 1,
         params.len() + 2,
@@ -599,7 +599,7 @@ pub(crate) async fn request_summary(
         "SELECT COUNT(*) AS total, \
                 COUNT(*) FILTER (WHERE error_level = 'client_error') AS client_errors, \
                 COUNT(*) FILTER (WHERE error_level = 'server_error') AS server_errors \
-         FROM request_log{filter_sql}"
+         FROM request_log_visible{filter_sql}"
     );
     let (total, client_errors, server_errors): (i64, i64, i64) =
         match client.query_one(&counts_sql, &params).await {
@@ -623,7 +623,7 @@ pub(crate) async fn request_summary(
 
     // 错误类型分布。
     let dist_sql = format!(
-        "SELECT error_type, COUNT(*) AS count FROM request_log{} \
+        "SELECT error_type, COUNT(*) AS count FROM request_log_visible{} \
          GROUP BY error_type ORDER BY count DESC LIMIT 20",
         add_filter_condition(&filter_sql, "error_type IS NOT NULL")
     );
@@ -668,14 +668,14 @@ pub(crate) async fn request_summary(
                         COUNT(*) AS total, \
                         COUNT(*) FILTER (WHERE error_level = 'client_error') AS client_errors, \
                         COUNT(*) FILTER (WHERE error_level = 'server_error') AS server_errors \
-                 FROM request_log{filter_sql} \
+                 FROM request_log_visible{filter_sql} \
                  GROUP BY bucket_start \
              ), status_agg AS ( \
                  SELECT bucket_start, jsonb_object_agg(status_code::TEXT, cnt) AS status_codes \
                  FROM ( \
                      SELECT (EXTRACT(EPOCH FROM occurred_at)::BIGINT / ${bucket_index}::BIGINT) * ${bucket_index}::BIGINT AS bucket_start, \
                             status_code, COUNT(*) AS cnt \
-                     FROM request_log{error_filter_sql} \
+                     FROM request_log_visible{error_filter_sql} \
                      GROUP BY bucket_start, status_code \
                  ) grouped \
                  GROUP BY bucket_start \
@@ -704,14 +704,14 @@ pub(crate) async fn request_summary(
                         COUNT(*) AS total, \
                         COUNT(*) FILTER (WHERE error_level = 'client_error') AS client_errors, \
                         COUNT(*) FILTER (WHERE error_level = 'server_error') AS server_errors \
-                 FROM request_log{filter_sql} \
+                 FROM request_log_visible{filter_sql} \
                  GROUP BY bucket_start \
              ), status_agg AS ( \
                  SELECT bucket_start, jsonb_object_agg(status_code::TEXT, cnt) AS status_codes \
                  FROM ( \
                      SELECT (EXTRACT(EPOCH FROM occurred_at)::BIGINT / ${bucket_index}::BIGINT) * ${bucket_index}::BIGINT AS bucket_start, \
                             status_code, COUNT(*) AS cnt \
-                     FROM request_log{error_filter_sql} \
+                     FROM request_log_visible{error_filter_sql} \
                      GROUP BY bucket_start, status_code \
                  ) grouped \
                  GROUP BY bucket_start \
@@ -757,7 +757,7 @@ pub(crate) async fn request_summary(
             let percentile_sql = format!(
                 "SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95, \
                         percentile_cont(0.99) WITHIN GROUP (ORDER BY duration_ms) AS p99 \
-                 FROM request_log{}",
+                 FROM request_log_visible{}",
                 add_filter_condition(&filter_sql, "duration_ms IS NOT NULL")
             );
             match client.query_one(&percentile_sql, &params).await {

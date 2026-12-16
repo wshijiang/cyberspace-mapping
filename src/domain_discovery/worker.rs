@@ -14,6 +14,9 @@ pub(crate) async fn run(
     federation_enabled: bool,
 ) {
     loop {
+        if let Err(error) = notify_completed(&pool).await {
+            tracing::warn!(event = "DiscoveryNotificationFailed", ?error);
+        }
         if !maintenance.snapshot().await.enabled
             && es.enabled()
             && process_one(
@@ -396,5 +399,24 @@ async fn fail(pool: &Pool, id: Uuid, token: Uuid, reason: &'static str) -> Resul
 }
 async fn retry(pool: &Pool, id: Uuid, token: Uuid, reason: &'static str) -> Result<()> {
     pool.get().await?.execute("UPDATE domain_discovery_job SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,last_error=$3,available_at=NOW()+INTERVAL '30 seconds'*attempts,claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND claim_token=$2 AND status='running' AND lease_until>NOW()", &[&id,&token,&reason]).await?;
+    Ok(())
+}
+
+async fn notify_completed(pool: &Pool) -> Result<()> {
+    let mut client = pool.get().await?;
+    let tx = client.transaction().await?;
+    let rows = tx.query("SELECT id,owner_id,seed,status,summary FROM domain_discovery_job WHERE notify_on_completion AND notified_at IS NULL AND status IN ('succeeded','partial','failed','cancelled') ORDER BY updated_at LIMIT 20 FOR UPDATE SKIP LOCKED", &[]).await?;
+    for row in rows {
+        let id: Uuid = row.get("id");
+        let status: String = row.get("status");
+        let seed: String = row.get("seed");
+        crate::notification::enqueue_inbox_only(&tx,"task.completed","info",&format!("discovery:{id}:terminal"),"域名发现任务已结束",&format!("{seed} · {status}"),None,json!({"user_id":row.get::<_,i32>("owner_id"),"discovery_job_id":id,"summary":row.get::<_,Value>("summary")})).await?;
+        tx.execute(
+            "UPDATE domain_discovery_job SET notified_at=NOW() WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }

@@ -234,6 +234,12 @@ pub fn is_spa_path(path: &str) -> bool {
         return true;
     }
 
+    if single_path_parameter(path, "/domains/").is_some() {
+        return true;
+    }
+    if let Some(id) = single_path_parameter(path, "/domain-discovery/scopes/") {
+        return uuid::Uuid::parse_str(id).is_ok();
+    }
     // Match Vue's single-segment report route; the API validates the report ID.
     if single_path_parameter(path, "/reports/").is_some() {
         return true;
@@ -434,6 +440,13 @@ mod tests {
     fn only_declared_paths_are_spa_routes() {
         assert!(is_spa_path("/"));
         assert!(is_spa_path("/audit"));
+        assert!(is_spa_path("/domain-discovery"));
+        assert!(is_spa_path(
+            "/domain-discovery/scopes/019c0000-0000-7000-8000-000000000001"
+        ));
+        assert!(is_spa_path("/domains/example.com"));
+        assert!(!is_spa_path("/domain-discovery/scopes/bad"));
+        assert!(!is_spa_path("/domains/example.com/extra"));
         assert!(is_spa_path("/requests"));
         assert!(is_spa_path("/reports"));
         assert!(is_spa_path("/reports/019c0000-0000-4000-8000-000000000001"));

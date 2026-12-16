@@ -241,9 +241,9 @@ async fn insert_batch(
     Ok(())
 }
 
-/// 分批删除超过 `retention_days` 的请求日志，避免长事务锁表。
+/// 使用 delete_at 分批软删除超过保留期的日志，保留原始内容供数据库审计。
 pub async fn run_retention(pool: Pool, config: RuntimeConfig<RequestsConfig>) {
-    // 小间隔检查配置，实际清理仍最多每天执行一次。这样保存保留期后无需重启。
+    // 小间隔检查配置，每分钟按预算清理，积压分轮续跑。这样保存保留期后无需重启。
     let mut ticker = tokio::time::interval(Duration::from_secs(60));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_run = None;
@@ -261,9 +261,7 @@ pub async fn run_retention(pool: Pool, config: RuntimeConfig<RequestsConfig>) {
         }
         let settings = settings.value;
         if !settings.enabled
-            || last_run.is_some_and(|at: std::time::Instant| {
-                at.elapsed() < Duration::from_secs(24 * 60 * 60)
-            })
+            || last_run.is_some_and(|at: std::time::Instant| at.elapsed() < Duration::from_secs(60))
         {
             continue;
         }
@@ -272,11 +270,12 @@ pub async fn run_retention(pool: Pool, config: RuntimeConfig<RequestsConfig>) {
         match purge_expired(&pool, retention_days).await {
             Ok(purged) => {
                 if purged > 0 {
+                    last_run = None;
                     info!(
                         event = "RequestLogRetention",
                         purged_rows = purged,
                         retention_days,
-                        "已清理过期请求日志"
+                        "已软删除过期请求日志"
                     );
                 }
             }
@@ -284,7 +283,7 @@ pub async fn run_retention(pool: Pool, config: RuntimeConfig<RequestsConfig>) {
                 let diagnostics = error_diagnostics(error_value.as_ref());
                 error!(
                     event = "RequestLogRetentionError",
-                    operation = "delete_expired_request_logs",
+                    operation = "soft_delete_expired_request_logs",
                     error_kind = "database",
                     error_code = "request_log_retention_failed",
                     error_message = %diagnostics.error_message,
@@ -301,32 +300,27 @@ pub async fn run_retention(pool: Pool, config: RuntimeConfig<RequestsConfig>) {
     }
 }
 
-const PURGE_BATCH_SIZE: i64 = 5000;
-
 async fn purge_expired(
     pool: &Pool,
     retention_days: i32,
 ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-    let client = pool.get().await?;
+    let mut client = pool.get().await?;
     let cutoff = Utc::now() - chrono::Duration::days(i64::from(retention_days));
-    let mut purged = 0u64;
-    loop {
-        let affected = client
-            .execute(
-                "DELETE FROM request_log WHERE id IN (\
-                 SELECT id FROM request_log WHERE occurred_at < $1 ORDER BY occurred_at ASC LIMIT $2)",
-                &[&cutoff, &PURGE_BATCH_SIZE],
-            )
+    let started = std::time::Instant::now();
+    let mut deleted = 0;
+    for _ in 0..10 {
+        let tx = client.transaction().await?;
+        tx.batch_execute("SET LOCAL lock_timeout='100ms'; SET LOCAL statement_timeout='2s'")
             .await?;
-        if affected == 0 {
+        let count = tx.execute("WITH batch AS (SELECT id FROM request_log WHERE delete_at IS NULL AND occurred_at<$1 ORDER BY occurred_at,id LIMIT 200 FOR UPDATE SKIP LOCKED) UPDATE request_log l SET delete_at=clock_timestamp() FROM batch WHERE l.id=batch.id", &[&cutoff]).await?;
+        tx.commit().await?;
+        deleted += count;
+        if count < 200 || started.elapsed() >= Duration::from_secs(1) {
             break;
         }
-        purged += affected;
-        if affected < PURGE_BATCH_SIZE as u64 {
-            break;
-        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    Ok(purged)
+    Ok(deleted)
 }
 
 #[cfg(test)]

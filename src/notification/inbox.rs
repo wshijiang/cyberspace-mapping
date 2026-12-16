@@ -30,6 +30,9 @@ pub(crate) fn category(event_type: &str) -> Option<&'static str> {
 
 /// 通知深链：前端点击后跳转并标记已读。
 pub(crate) fn link(event_type: &str, context: &Value) -> Option<String> {
+    if let Some(id) = context["discovery_job_id"].as_str() {
+        return Some(format!("/domain-discovery?job={id}"));
+    }
     if event_type.starts_with("task.") {
         return context["task_id"].as_str().map(|id| format!("/task/{id}"));
     }
