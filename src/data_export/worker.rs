@@ -395,8 +395,12 @@ async fn run_export(
         }
     } else {
         let mut batch = ReadBatch::new(batch_size);
-        let source_fields = fields::source_fields(fields);
+        let mut read_plan = elasticsearch
+            .prepare_export_read(fields::source_fields(fields))
+            .await;
         let mut pit_id = elasticsearch.open_search_pit().await?;
+        elasticsearch.verify_export_read(&mut read_plan).await;
+        info!(event="DataExportReadMode", task_id=%task.id, mode=read_plan.mode_name());
         let result: Result<Option<i64>> = async {
             let mut search_after: Option<serde_json::Value> = None;
             let mut total: Option<i64> = None;
@@ -406,6 +410,7 @@ async fn run_export(
                 }
                 let query_started = Instant::now();
                 let size = batch.next_size();
+                let previous_mode = read_plan.mode_name();
                 let (items, batch_total, next, refreshed_pit) = elasticsearch
                     .search_export_page(
                         &pit_id,
@@ -416,10 +421,13 @@ async fn run_export(
                         search_after.as_ref(),
                         i64::from(size),
                         total.is_none(),
-                        &source_fields,
+                        &mut read_plan,
                     )
                     .await?;
                 query_ms += query_started.elapsed().as_millis() as u64;
+                if previous_mode != read_plan.mode_name() {
+                    info!(event="DataExportReadFallback", task_id=%task.id, mode=read_plan.mode_name());
+                }
                 pit_id = refreshed_pit;
                 if total.is_none() {
                     if batch_total > config.max_rows as i64 {

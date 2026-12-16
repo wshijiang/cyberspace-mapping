@@ -99,7 +99,13 @@ def run_case(args, es, label, fields, batch, parallel, iteration):
     rows = [json.loads(line.split('EXPORT_BENCH ', 1)[1]) for line in log.splitlines() if 'EXPORT_BENCH {' in line]
     rounds = [json.loads(line.split('EXPORT_ROUND ', 1)[1]) for line in log.splitlines() if 'EXPORT_ROUND {' in line]
     csv_times = {}
+    read_modes = {}
     for line in log.splitlines():
+        if 'DataExportReadMode' in line or 'DataExportReadFallback' in line:
+            identity = re.search(r'\btask_id=([a-f0-9-]+)', line)
+            mode = re.search(r'\bmode="?([a-z_]+)', line)
+            if identity and mode:
+                read_modes[identity[1]] = mode[1]
         if 'DataExportCsvReady' in line:
             def number(key):
                 match = re.search(r'\b' + key + r'=(\d+)', line)
@@ -109,7 +115,10 @@ def run_case(args, es, label, fields, batch, parallel, iteration):
                 csv_times[identity[1]] = {'csv_ready_ms': number('elapsed_ms'), 'es_http_parse_ms': number('query_ms')}
     assert len(rows) == parallel and len(rounds) == 1
     for row in rows:
-        row.update(csv_times.get(row.pop('task_id'), {}))
+        task_id = row.pop('task_id')
+        row.update(csv_times.get(task_id, {}))
+        row['read_mode'] = read_modes.get(task_id, 'not_reported')
+        row['sample'] = iteration
     result = {'name': name, 'rows': rows, 'rounds': rounds,
               'process_elapsed_s': time.monotonic() - started,
               'client_cpu_s': usage.ru_utime + usage.ru_stime, 'client_peak_rss_bytes': usage.ru_maxrss * 1024,
@@ -193,6 +202,7 @@ def main():
         parser.add_argument('--' + flag, type=pathlib.Path)
     parser.add_argument('--es-pid', type=int)
     parser.add_argument('--columnar-only', action='store_true', help='only compare the three-column read-only prototype')
+    parser.add_argument('--scalar-compare', action='store_true', help='compare the scalar fast path, batch sizes, and source-path controls')
     parser.add_argument('--smoke', action='store_true', help='one current single-task sample only')
     args = parser.parse_args()
     for key in ('config', 'baseline', 'current', 'output', 'csv_directory'):
@@ -217,6 +227,14 @@ def main():
     results = []
     if args.smoke:
         results.append(run_case(args, es, 'current', 'small', 2000, 1, 0))
+    elif args.scalar_compare:
+        for iteration in range(3):
+            labels = ('baseline', 'current') if iteration % 2 == 0 else ('current', 'baseline')
+            for label in labels:
+                results.append(run_case(args, es, label, 'scalar', 2000, 1, iteration))
+        for fields, batch, parallel in [('scalar', 10000, 1), ('scalar', 100000, 1), ('scalar', 2000, 4), ('small', 2000, 1), ('all', 2000, 1)]:
+            for label in ('baseline', 'current'):
+                results.append(run_case(args, es, label, fields, batch, parallel, 0))
     else:
         # Counterbalance order instead of always letting current benefit from baseline warming.
         for fields in ('small', 'all'):
@@ -230,7 +248,7 @@ def main():
             results.append(run_case(args, es, 'current', 'small', batch, 1, 0))
         for parallel in (4, 8, 16):
             results.append(run_case(args, es, 'current', 'small', 10000, parallel, 0))
-    for fields in ('small', 'all'):
+    for fields in ('scalar', 'small', 'all'):
         hashes = {r['sha256'] for case in results for r in case['rows'] if r['fields'] == fields}
         assert len(hashes) <= 1, f'{fields}: output changed across versions/batches/concurrency or live source data changed'
     (args.output / 'results.json').write_text(json.dumps(results, indent=2))

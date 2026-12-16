@@ -38,8 +38,14 @@ async fn benchmark_native_export_end_to_end() {
         .parse()
         .unwrap();
     assert!((1..=5).contains(&iterations));
-    let full_fields = std::env::var("NM_EXPORT_BENCH_FIELDS").as_deref() == Ok("all");
-    let keys: Vec<String> = if full_fields {
+    let field_mode = std::env::var("NM_EXPORT_BENCH_FIELDS").unwrap_or("small".into());
+    let full_fields = field_mode == "all";
+    let keys: Vec<String> = if field_mode == "scalar" {
+        ["ip", "port", "scan_time"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    } else if full_fields {
         fields::default_keys()
     } else {
         ["ip", "port", "service", "title", "scan_time"]
@@ -185,7 +191,7 @@ async fn benchmark_native_export_end_to_end() {
                 let sha = hex::encode(Sha256::digest(&body));
                 assert_eq!(Some(&sha), finished.sha256.as_ref());
                 println!("EXPORT_BENCH {}", json!({"label":label,"iteration":iteration,"parallel":parallel,"batch":batch,
-                    "fields":if full_fields {"all"} else {"small"},"rows":count,"csv_bytes":body.len(),"sha256":sha,
+                    "fields":field_mode,"rows":count,"csv_bytes":body.len(),"sha256":sha,
                     "task_id":id,"preview_ms":preview_ms,"create_ms":create_ms,"worker_ms":worker_ms,
                     "download_ms":download_ms,"end_to_end_ms":started.elapsed().as_secs_f64()*1000.0}));
                 tokio::fs::remove_file(finished.file_path.unwrap()).await.unwrap();
@@ -195,7 +201,7 @@ async fn benchmark_native_export_end_to_end() {
                 if let Some(expected) = &expected_hash { assert_eq!(&sha, expected); } else { expected_hash=Some(sha); }
             }
             println!("EXPORT_ROUND {}",json!({"label":label,"iteration":iteration,"parallel":parallel,"batch":batch,
-                "fields":if full_fields {"all"} else {"small"},"round_ms":round_started.elapsed().as_secs_f64()*1000.0}));
+                "fields":field_mode,"round_ms":round_started.elapsed().as_secs_f64()*1000.0}));
         }
     }).catch_unwind().await;
     handle.stop(true).await;

@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
 mod asset_domains;
+mod export_read;
+pub(crate) use export_read::ExportReadPlan;
 mod domain_assets;
 pub(crate) use domain_assets::reversed_domain;
 mod domain_discovery;
@@ -2352,13 +2354,13 @@ impl ElasticsearchService {
         search_after: Option<&Value>,
         size: i64,
         track_total: bool,
-        source_fields: &[&str],
+        plan: &mut ExportReadPlan,
     ) -> Result<(Vec<ElasticsearchSearchItem>, i64, Option<Value>, String), String> {
         let mut body = json!({
             "size": size,
             "track_total_hits": track_total,
             "pit": {"id": pit_id, "keep_alive": "5m"},
-            "_source": {"includes": source_fields},
+            "_source": {"includes": plan.source_fields},
             "query": {
                 "bool": {
                     "filter": [
@@ -2375,34 +2377,63 @@ impl ElasticsearchService {
                 .expect("export search body is an object")
                 .insert("search_after".to_owned(), after.clone());
         }
-        let result = self
-            .send_json_request(
-                ElasticsearchOperation::AssetSearch,
-                Method::POST,
-                "/_search?allow_partial_search_results=false",
-                |request| request.json(&body),
-            )
-            .await
-            .inspect_err(|message| self.mark_error(message))?;
-        validate_scan_search_response(&result)?;
-        let total = result
-            .pointer("/hits/total/value")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let hits = result
-            .pointer("/hits/hits")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Elasticsearch 导出响应缺少 hits.hits".to_owned())?;
-        let next = hits.last().and_then(|hit| hit.get("sort")).cloned();
-        // ES 可能在每次 PIT 搜索时轮换 pit_id；后续批次与清理必须使用最新 id。
-        let refreshed_pit = result
-            .get("pit_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| pit_id.to_owned());
-        let items = parse_search_hits(hits)?;
-        self.mark_success();
-        Ok((items, total, next, refreshed_pit))
+        if plan.doc_values {
+            body["_source"] = json!(false);
+            body["stored_fields"] = json!("_none_");
+            body["docvalue_fields"] = json!(["ip", "port", "endpoint_key", {"field":"last_seen", "format":"strict_date_optional_time_nanos"}]);
+        }
+        loop {
+            let result = self
+                .send_json_request(
+                    ElasticsearchOperation::AssetSearch,
+                    Method::POST,
+                    "/_search?allow_partial_search_results=false",
+                    |request| request.json(&body),
+                )
+                .await
+                .inspect_err(|message| self.mark_error(message))?;
+            validate_scan_search_response(&result)?;
+            let total = result
+                .pointer("/hits/total/value")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let hits = result
+                .pointer("/hits/hits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Elasticsearch 导出响应缺少 hits.hits".to_owned())?;
+            let next = hits.last().and_then(|hit| hit.get("sort")).cloned();
+            let refreshed_pit = result
+                .get("pit_id")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| {
+                    body.pointer("/pit/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(pit_id)
+                })
+                .to_owned();
+            let items = if plan.doc_values {
+                if let Some(items) = export_read::parse_docvalue_hits(hits) {
+                    items
+                } else {
+                    // Retry precisely this page with the latest PIT and original cursor.
+                    // Once disabled, this task never retries the fast path on later pages.
+                    plan.doc_values = false;
+                    body["_source"] = json!({"includes": plan.source_fields});
+                    body["pit"]["id"] = json!(refreshed_pit);
+                    body.as_object_mut()
+                        .expect("export body is an object")
+                        .remove("stored_fields");
+                    body.as_object_mut()
+                        .expect("export body is an object")
+                        .remove("docvalue_fields");
+                    continue;
+                }
+            } else {
+                parse_search_hits(hits)?
+            };
+            self.mark_success();
+            return Ok((items, total, next, refreshed_pit));
+        }
     }
 
     pub(crate) async fn close_search_pit(&self, id: &str) {
