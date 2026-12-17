@@ -343,12 +343,12 @@ impl Drop for ActiveResource {
     }
 }
 
-/// Time-dependent presence has no database write when a heartbeat simply stops.
-/// One bounded shared sample detects transitions, only while a relevant view is open.
+/// Refresh heartbeat telemetry and time-dependent presence from one shared sample,
+/// only while a relevant view is open.
 pub(crate) async fn sample_presence(pool: Pool, events: ResourceEvents) {
     let mut previous = HashMap::new();
     let sql = format!(
-        "SELECT scanner_id, jsonb_build_array(last_seen_at >= NOW()-({})*INTERVAL '1 second', latency_measured_at >= NOW()-({})*INTERVAL '1 second', registration_token_expires_at > NOW()) FROM scanner_info WHERE deleted_at IS NULL",
+        "SELECT scanner_id, jsonb_build_array(last_seen_at, last_seen_at >= NOW()-({})*INTERVAL '1 second', latency_measured_at >= NOW()-({})*INTERVAL '1 second', registration_token_expires_at > NOW()) FROM scanner_info WHERE deleted_at IS NULL",
         crate::scanner_health::seconds_sql(),
         crate::scanner_health::latency_stale_seconds_sql()
     );
@@ -951,6 +951,148 @@ mod tests {
             change.key = "other-resource".into();
             assert!(!scope.matches(&change, &user(2, 1)));
         }
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires disposable REALTIME_TEST_DATABASE_URL"]
+    async fn heartbeat_telemetry_is_sampled_and_state_changes_notify_after_commit() {
+        use actix_web::{App, test};
+        use deadpool_postgres::Manager;
+
+        let mut config: tokio_postgres::Config = std::env::var("REALTIME_TEST_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let schema = format!("heartbeat_{}", Uuid::new_v4().simple());
+        config.options(format!("-c search_path={schema}"));
+        let pool = Pool::builder(Manager::new(config.clone(), tokio_postgres::NoTls))
+            .max_size(4)
+            .build()
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        for migration in [
+            include_str!("../source/database/init.sql"),
+            include_str!("../source/database/migrate_scanner_diagnostics.sql"),
+            include_str!("../source/database/migrate_resource_events.sql"),
+        ] {
+            client.batch_execute(migration).await.unwrap();
+        }
+
+        let scanner_id = Uuid::new_v4().to_string();
+        let token = "fixture-scanner-token";
+        let pepper = "fixture-pepper-for-scanner-heartbeat";
+        let token_hash = crate::identity::hash_scanner_token(token, pepper).unwrap();
+        client.execute("INSERT INTO scanner_info(scanner_id,create_user,is_enable,runtime_token_hash) VALUES($1,1,true,$2)", &[&scanner_id,&token_hash]).await.unwrap();
+        let events = ResourceEvents::new(RuntimeConfig::new(SseLimits::default(), 1));
+        let listener = tokio::spawn(listen_connection(config, events.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !events.online.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (latency_history, _receiver) = crate::scanner_latency::ScannerLatencyHistory::channel();
+        let maintenance = crate::system_maintenance::SystemMaintenanceState::from_database(&pool)
+            .await
+            .unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(crate::config::SecurityConfig {
+                    scanner_token_pepper: pepper.into(),
+                }))
+                .app_data(web::Data::new(latency_history))
+                .app_data(web::Data::new(maintenance))
+                .service(crate::handlers::task::scanner_heartbeat_handler),
+        )
+        .await;
+        let mut heartbeat = serde_json::json!({
+            "scanner_id": scanner_id, "scanner_version": "fixture", "state": "idle",
+            "system": {"os_name":"Linux","os_version":"test","cpu_model":"test","cpu_cores":2,"ram_total_mb":512,"uptime_seconds":30},
+            "diagnostic_health": {"status":"healthy","accepting_tasks":true,"dropped_events":3},
+            "config_state": {"supported_schema_versions":[1],"applied_revision":1,"status":"applied"}
+        });
+        let request = |body: &serde_json::Value| {
+            test::TestRequest::post()
+                .uri("/api/scanner/heartbeat")
+                .insert_header(("Authorization", format!("Bearer {token}")))
+                .set_json(body)
+                .to_request()
+        };
+        let mut changes = events.sender.subscribe();
+        let response = test::call_service(&app, request(&heartbeat)).await;
+        let status = response.status();
+        assert_eq!(status, 200, "{:?}", test::read_body(response).await);
+        let state = client.query_one("SELECT diagnostic_dropped_events, config_status, applied_config_revision FROM scanner_info WHERE scanner_id=$1", &[&scanner_id]).await.unwrap();
+        assert_eq!(state.get::<_, i64>("diagnostic_dropped_events"), 3);
+        assert_eq!(state.get::<_, String>("config_status"), "applied");
+        assert_eq!(state.get::<_, i64>("applied_config_revision"), 1);
+        let mut notified = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let change = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(change.key, scanner_id);
+            notified.insert(change.resource);
+        }
+        assert_eq!(
+            notified,
+            ["dashboard", "scanner_detail", "scanners"]
+                .map(str::to_owned)
+                .into()
+        );
+
+        heartbeat["system"]["uptime_seconds"] = 60.into();
+        heartbeat.as_object_mut().unwrap().remove("config_state");
+        assert_eq!(
+            test::call_service(&app, request(&heartbeat)).await.status(),
+            200
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), changes.recv())
+                .await
+                .is_err()
+        );
+        let status = client
+            .query_one(
+                "SELECT uptime, config_status FROM scanner_info WHERE scanner_id=$1",
+                &[&scanner_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.get::<_, i32>("uptime"), 60);
+        assert_eq!(status.get::<_, String>("config_status"), "applied");
+
+        events.active.lock().unwrap().insert("scanners", 1);
+        let sampler = tokio::spawn(sample_presence(pool.clone(), events.clone()));
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(2), changes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(
+            test::call_service(&app, request(&heartbeat)).await.status(),
+            200
+        );
+        let sampled = tokio::time::timeout(Duration::from_secs(7), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sampled.key, scanner_id);
+        sampler.abort();
+        listener.abort();
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
     }
 
     #[actix_web::test]

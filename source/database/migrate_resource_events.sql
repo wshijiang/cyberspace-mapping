@@ -6,6 +6,7 @@ DECLARE
     resource_key TEXT;
     resource_owner INTEGER;
     execution_key TEXT;
+    ignored_fields TEXT[] := ARRAY['lease_expires_at','lease_until','claim_token','locked_at','updated_at'];
 BEGIN
     IF TG_ARGV[0] = 'system_history' THEN
         IF TG_OP = 'UPDATE' AND
@@ -26,10 +27,22 @@ BEGIN
             END)::TEXT);
         RETURN NULL;
     END IF;
-    IF TG_OP = 'UPDATE' AND
-       (to_jsonb(NEW) - ARRAY['lease_expires_at','lease_until','claim_token','locked_at','updated_at']) =
-       (to_jsonb(OLD) - ARRAY['lease_expires_at','lease_until','claim_token','locked_at','updated_at']) THEN
-        RETURN NULL;
+    IF TG_OP = 'UPDATE' THEN
+        IF TG_TABLE_NAME = 'scanner_info' THEN
+            IF OLD.last_seen_at IS DISTINCT FROM NEW.last_seen_at THEN
+                -- The presence sampler invalidates open views after telemetry-only heartbeats.
+                -- Keep these high-frequency writes out of the shared NOTIFY queue at commit.
+                ignored_fields := ignored_fields || ARRAY[
+                    'last_seen_at','update_time','outage_monitored_at','uptime',
+                    'network_capabilities_updated_at','scan_capabilities_updated_at','config_reported_at',
+                    'latency_rtt_us','latency_network_rtt_us','latency_server_processing_us',
+                    'latency_probe_id','latency_measured_at'
+                ];
+            END IF;
+        END IF;
+        IF (to_jsonb(NEW) - ignored_fields) = (to_jsonb(OLD) - ignored_fields) THEN
+            RETURN NULL;
+        END IF;
     END IF;
     IF TG_OP = 'DELETE' THEN row_data := to_jsonb(OLD);
     ELSE row_data := to_jsonb(NEW); END IF;

@@ -40,6 +40,7 @@ fn log_scanner_result_error(
     upload: &ScannerResultUpload,
     error_value: &SaveScannerResultsError,
 ) {
+    crate::request_log::set_reason_if_absent(req, error_value.code());
     let diagnostics = error_diagnostics(error_value);
     let mut port_count = 0usize;
     let mut service_count = 0usize;
@@ -1081,6 +1082,17 @@ pub(crate) async fn scanner_heartbeat_handler(
     let latency_server_processing_us = latency.as_ref().map(|value| value.server_processing_us);
     let latency_measured_at = latency.as_ref().map(|value| value.measured_at);
     let latency_probe_id = latency.as_ref().map(|value| value.probe_id);
+    let diagnostic_health = heartbeat.diagnostic_health.as_ref();
+    let diagnostic_status = diagnostic_health.map_or("unknown", |health| health.status.as_str());
+    let accepting_tasks = diagnostic_health.is_none_or(|health| health.accepting_tasks);
+    let dropped_events =
+        diagnostic_health.map_or(0, |health| health.dropped_events.min(i64::MAX as u64)) as i64;
+    let diagnostics_capabilities = json!(heartbeat.diagnostics);
+    let local_config_check = heartbeat
+        .local_config_check
+        .as_ref()
+        .map(|report| json!(report));
+    let reports_configuration = !heartbeat.config_state.supported_schema_versions.is_empty();
     let update = scanner_transaction
         .query_opt(
             "UPDATE scanner_info SET system_version = $1, scanner_version = $2, cpu_model = $3, \
@@ -1105,7 +1117,13 @@ pub(crate) async fn scanner_heartbeat_handler(
                  THEN $21::UUID ELSE latency_probe_id END, \
              latency_measured_at = CASE WHEN $20::TIMESTAMPTZ IS NOT NULL \
                  AND (latency_measured_at IS NULL OR $20 >= latency_measured_at) \
-                 THEN $20::TIMESTAMPTZ ELSE latency_measured_at END \
+                 THEN $20::TIMESTAMPTZ ELSE latency_measured_at END, \
+             diagnostics_capabilities = $24, accepting_tasks = $25, diagnostic_health = $26, \
+             diagnostic_dropped_events = $27, local_config_check = $28, \
+             applied_config_revision = CASE WHEN $29 THEN $30 ELSE applied_config_revision END, \
+             config_status = CASE WHEN $29 THEN $31 ELSE config_status END, \
+             config_error = CASE WHEN $29 THEN $32 ELSE config_error END, \
+             config_reported_at = CASE WHEN $29 THEN NOW() ELSE config_reported_at END \
              WHERE scanner_id = $22 AND runtime_token_hash = $23 AND is_enable = TRUE \
              RETURNING id;",
             &[
@@ -1132,6 +1150,15 @@ pub(crate) async fn scanner_heartbeat_handler(
                 &latency_probe_id,
                 &scanner_id,
                 &token_hash,
+                &diagnostics_capabilities,
+                &accepting_tasks,
+                &diagnostic_status,
+                &dropped_events,
+                &local_config_check,
+                &reports_configuration,
+                &heartbeat.config_state.applied_revision,
+                &heartbeat.config_state.status,
+                &heartbeat.config_state.error,
             ],
         )
         .await;
@@ -1148,23 +1175,6 @@ pub(crate) async fn scanner_heartbeat_handler(
             return scanner_heartbeat_database_failure(&error);
         }
     }
-    let diagnostic_health = heartbeat
-        .diagnostic_health
-        .as_ref()
-        .map(|h| h.status.as_str())
-        .unwrap_or("unknown");
-    let accepting_tasks = heartbeat
-        .diagnostic_health
-        .as_ref()
-        .map(|h| h.accepting_tasks)
-        .unwrap_or(true);
-    if let Err(error) = scanner_transaction.execute(
-        "UPDATE scanner_info SET diagnostics_capabilities=$2, accepting_tasks=$3, diagnostic_health=$4, diagnostic_dropped_events=$5, local_config_check=$6 WHERE scanner_id=$1",
-        &[&scanner_id, &serde_json::json!(heartbeat.diagnostics), &accepting_tasks, &diagnostic_health, &(heartbeat.diagnostic_health.as_ref().map(|h| h.dropped_events).unwrap_or(0).min(i64::MAX as u64) as i64), &heartbeat.local_config_check.as_ref().map(|report| serde_json::json!(report))],
-    ).await {
-        error_logs_error(&req, "ScannerDiagnosticHealthError", "update_diagnostic_health", &error);
-        return scanner_heartbeat_database_failure(&error);
-    }
     let configuration =
         match crate::scanner_config::load_configuration(&scanner_transaction, &scanner_id).await {
             Ok(Some(value)) => value,
@@ -1179,28 +1189,6 @@ pub(crate) async fn scanner_heartbeat_handler(
                 return scanner_heartbeat_database_failure(error.as_ref());
             }
         };
-    if !heartbeat.config_state.supported_schema_versions.is_empty()
-        && let Err(error) = scanner_transaction
-            .execute(
-                "UPDATE scanner_info SET applied_config_revision = $1, config_status = $2, \
-                 config_error = $3, config_reported_at = NOW() WHERE scanner_id = $4;",
-                &[
-                    &heartbeat.config_state.applied_revision,
-                    &heartbeat.config_state.status,
-                    &heartbeat.config_state.error,
-                    &scanner_id,
-                ],
-            )
-            .await
-    {
-        error_logs_error(
-            &req,
-            "ScannerConfigurationStateError",
-            "update_configuration_state",
-            &error,
-        );
-        return scanner_heartbeat_database_failure(&error);
-    }
     let configuration_notice = heartbeat
         .config_state
         .supported_schema_versions
