@@ -714,16 +714,25 @@ async fn scan_snapshot<C: GenericClient + Sync>(
             return Err("legacy_timezone".into());
         }
     }
-    let label = match group {
-        "scanner" => "COALESCE(scanner_id, '未分配')".to_owned(),
-        "task_source" => "task_source".to_owned(),
-        _ => time_group(
-            "COALESCE(first_observed_at AT TIME ZONE $6, day_start::TIMESTAMP)",
-            group,
+    // Format dates after aggregation so PostgreSQL sorts compact dates, not one
+    // formatted string per fact. The period total still deduplicates IPs globally.
+    let local_day = "COALESCE((first_observed_at AT TIME ZONE $6)::DATE, day_start)";
+    let (bucket, calendar_group) = match group {
+        "scanner" => ("COALESCE(scanner_id, '未分配')".to_owned(), false),
+        "task_source" => ("task_source".to_owned(), false),
+        "day" => (local_day.to_owned(), true),
+        _ => (
+            format!("date_trunc('{group}', {local_day}::TIMESTAMP)::DATE"),
+            true,
         ),
     };
+    let label = if calendar_group {
+        format!("to_char(({bucket})::TIMESTAMP, 'YYYY-MM-DD')")
+    } else {
+        bucket.clone()
+    };
     let row_limit = max_groups + 2;
-    let result = client.query(&format!("SELECT {label} AS label, GROUPING({label}) AS is_total, COUNT(DISTINCT ip_address)::BIGINT AS count FROM analytics_discovery_fact WHERE {scope} AND {range} AND $6::TEXT IS NOT NULL GROUP BY GROUPING SETS (({label}),()) ORDER BY is_total DESC, label LIMIT {row_limit}"),params).await.map_err(|e|e.to_string())?;
+    let result = client.query(&format!("SELECT {label} AS label, GROUPING({bucket}) AS is_total, COUNT(DISTINCT ip_address)::BIGINT AS count FROM analytics_discovery_fact WHERE {scope} AND {range} AND $6::TEXT IS NOT NULL GROUP BY GROUPING SETS (({bucket}),()) ORDER BY is_total DESC, label LIMIT {row_limit}"),params).await.map_err(|e|e.to_string())?;
     if result.len().saturating_sub(1) > max_groups {
         return Err(budget_exceeded(
             kind,
@@ -1187,10 +1196,11 @@ mod tests {
             .expect("IP");
         assert_eq!(summary["unique_ips"], 1);
         assert_eq!(
-            rows.iter()
-                .map(|r| r["count"].as_i64().expect("count"))
-                .sum::<i64>(),
-            2
+            rows,
+            [
+                json!({"label":"2026-09-01","count":1}),
+                json!({"label":"2026-09-02","count":1}),
+            ]
         );
         let (rows, summary) = scan_snapshot(&client, &f, &user, "port", "port", 20_000)
             .await
@@ -1251,16 +1261,22 @@ mod tests {
                 .len(),
             2
         );
-        for group in ["week", "month", "task_source"] {
+        for (group, label) in [
+            ("week", "2026-08-31"),
+            ("month", "2026-09-01"),
+            ("task_source", "manual"),
+        ] {
             operations(&client, &f, &user, "tasks", group, true, 20_000)
                 .await
                 .expect("task groups");
             operations(&client, &f, &user, "scanners", group, true, 20_000)
                 .await
                 .expect("scanner groups");
-            scan_snapshot(&client, &f, &user, "discovery", group, 20_000)
+            let (rows, summary) = scan_snapshot(&client, &f, &user, "discovery", group, 20_000)
                 .await
                 .expect("discovery groups");
+            assert_eq!(rows, [json!({"label":label,"count":1})]);
+            assert_eq!(summary["unique_ips"], 1);
         }
         scan_snapshot(&client, &f, &user, "discovery", "scanner", 20_000)
             .await
@@ -1282,7 +1298,10 @@ mod tests {
             .await
             .expect("filter ports");
         assert_eq!(summary["count"], 3);
-        let admin = UserBaseI { role: 1, ..user };
+        let admin = UserBaseI {
+            role: 1,
+            ..user.clone()
+        };
         f.scanner_id = None;
         f.task_source = None;
         let (_, summary) = operations(&client, &f, &admin, "tasks", "task_source", true, 20_000)
@@ -1297,15 +1316,24 @@ mod tests {
             "legacy_timezone"
         );
         // Another owner's legacy facts cannot block a scoped user.
-        scan_snapshot(
-            &client,
-            &f,
-            &UserBaseI { role: 2, ..admin },
-            "discovery",
-            "day",
-            20_000,
-        )
-        .await
-        .expect("scoped legacy");
+        scan_snapshot(&client, &f, &user, "discovery", "day", 20_000)
+            .await
+            .expect("scoped legacy");
+        f.timezone = "Asia/Shanghai".into();
+        f.start_at = "2026-09-01T00:00:00+08:00".parse().expect("start");
+        f.end_at = "2026-09-03T00:00:00+08:00".parse().expect("end");
+        f.start_ms = f.start_at.timestamp_millis();
+        f.end_ms = f.end_at.timestamp_millis();
+        let (rows, summary) = scan_snapshot(&client, &f, &admin, "discovery", "day", 20_000)
+            .await
+            .expect("Shanghai legacy facts");
+        assert_eq!(
+            rows,
+            [
+                json!({"label":"2026-09-01","count":1}),
+                json!({"label":"2026-09-02","count":3}),
+            ]
+        );
+        assert_eq!(summary["unique_ips"], 3);
     }
 }
