@@ -2,6 +2,7 @@
 use super::os_detection::service_evidence_reference;
 use super::*;
 use crate::web_detection::{MAX_TECHNOLOGIES, RULESET_REVISION, infer_with_excerpt_limit};
+use tracing::Instrument;
 
 struct WebJob {
     execution_id: i32,
@@ -120,6 +121,7 @@ impl ElasticsearchService {
                     "aggs": {"legacy_matches": {"filters": {"filters": filters}}}
                 }),
             )
+            .instrument(tracing::info_span!("web_legacy_evidence_check"))
             .await?;
         let buckets = result
             .pointer("/aggregations/legacy_matches/buckets")
@@ -257,6 +259,7 @@ impl ElasticsearchService {
         }
         let result = self
             .scan_query(ScanQueryIndex::Observations, &query)
+            .instrument(tracing::info_span!("web_evidence_page"))
             .await?;
         let hits = result
             .pointer("/hits/hits")
