@@ -348,6 +348,23 @@ impl Access {
         if self.role == ADMIN {
             return true;
         }
+        let read = matches!(*method, Method::GET | Method::HEAD);
+        // Inbox handlers use the authenticated user's ID for every operation.
+        if matches!(self.role, USER | READ_ONLY | AUDITOR)
+            && ((read
+                && matches!(
+                    path,
+                    "/api/inbox/notifications"
+                        | "/api/inbox/unread-count"
+                        | "/api/inbox/preferences"
+                ))
+                || (*method == Method::POST && path == "/api/inbox/read")
+                || (*method == Method::PUT && path == "/api/inbox/preferences")
+                || (*method == Method::DELETE
+                    && resource_route(path, "/api/inbox/notifications/", "")))
+        {
+            return true;
+        }
         // Personal configuration is available independently of scan permissions.
         // User collections are additionally protected by type/owner checks in the service.
         if path == "/api/config-groups/user-options"
@@ -372,7 +389,6 @@ impl Access {
         if path == "/api/dashboard/overview" {
             return false;
         }
-        let read = matches!(*method, Method::GET | Method::HEAD);
         if (read
             && matches!(
                 path,
@@ -809,6 +825,40 @@ mod tests {
         assert!(!reader.allows_route(&Method::GET, "/api/reports/events"));
         assert!(!reader.allows_route(&Method::GET, "/api/config/scan"));
         assert!(!reader.allows_route(&Method::GET, "/api/task/invalid/events"));
+    }
+
+    #[test]
+    fn personal_inbox_is_available_without_business_permissions() {
+        let notification = format!("/api/inbox/notifications/{}", Uuid::new_v4());
+        for role in [USER, READ_ONLY, AUDITOR] {
+            let access = scoped(role, vec![]);
+            for (method, path) in [
+                (Method::GET, "/api/inbox/notifications"),
+                (Method::GET, "/api/inbox/unread-count"),
+                (Method::GET, "/api/inbox/events"),
+                (Method::GET, "/api/inbox/preferences"),
+                (Method::PUT, "/api/inbox/preferences"),
+                (Method::POST, "/api/inbox/read"),
+                (Method::DELETE, notification.as_str()),
+            ] {
+                assert!(
+                    access.allows_route(&method, path),
+                    "{role}: {method} {path}"
+                );
+            }
+            for (method, path) in [
+                (Method::POST, "/api/inbox/events"),
+                (Method::DELETE, "/api/inbox/notifications"),
+                (Method::DELETE, "/api/inbox/notifications/invalid"),
+                (Method::GET, "/api/notifications/preferences"),
+                (Method::PUT, "/api/notifications/preferences"),
+            ] {
+                assert!(
+                    !access.allows_route(&method, path),
+                    "{role}: {method} {path}"
+                );
+            }
+        }
     }
 
     #[test]
