@@ -11,10 +11,13 @@ const SPA_ROUTES: &[&str] = &[
     "/",
     "/create_scan",
     "/task",
+    "/task-generation",
     "/scanner",
     "/data",
     "/data/import",
     "/data/export",
+    "/data/export/settings",
+    "/data/export/settings/s3",
     "/data/federation",
     "/analysis",
     "/analysis/scan",
@@ -30,6 +33,7 @@ const SPA_ROUTES: &[&str] = &[
     "/admin/backups",
     "/audit",
     "/requests",
+    "/logs/syslog",
     "/reports",
     "/health",
     "/notifications",
@@ -38,10 +42,12 @@ const SPA_ROUTES: &[&str] = &[
     "/setting",
     "/setting/maintenance",
     "/setting/scan",
+    "/setting/product-rules",
     "/setting/runtime",
     "/setting/frontend-deployment",
     "/setting/human-verification",
     "/setting/mail-templates",
+    "/setting/notifications",
     "/setting/notification-templates",
     "/user/info",
     "/user/security",
@@ -59,6 +65,17 @@ const SPA_ROUTES: &[&str] = &[
     "/open-platform/docs",
     "/developer/open-api",
     "/domain-discovery",
+];
+
+const SPA_PARAMETER_ROUTES: &[&str] = &[
+    "/reports/{report_id}",
+    "/domain-discovery/scopes/{scope_id}",
+    "/domains/{domain}",
+    "/task/{task_id}",
+    "/scanner/{scanner_id}",
+    "/scanner/{scanner_id}/configuration",
+    "/scanner/{scanner_id}/generation",
+    "/admin/intel/articles/{article_id}/review",
 ];
 
 const REQUIRED_FRONTEND_FILES: &[&str] = &["index.html", "login.html", "search.html", "asset.html"];
@@ -159,7 +176,7 @@ fn configure_static_directory(
 }
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
-    for route in SPA_ROUTES {
+    for route in SPA_ROUTES.iter().chain(SPA_PARAMETER_ROUTES) {
         cfg.service(
             web::resource(*route)
                 .route(web::get().to(spa_entry))
@@ -168,36 +185,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
     }
 
     cfg.service(
-        web::resource("/reports/{report_id}")
-            .route(web::get().to(spa_entry))
-            .route(web::head().to(spa_entry)),
-    )
-    .service(
-        web::resource("/domain-discovery/scopes/{scope_id}")
-            .route(web::get().to(spa_entry))
-            .route(web::head().to(spa_entry)),
-    )
-    .service(
-        web::resource("/domains/{domain}")
-            .route(web::get().to(spa_entry))
-            .route(web::head().to(spa_entry)),
-    )
-    .service(
-        web::resource("/task/{task_id}")
-            .route(web::get().to(spa_entry))
-            .route(web::head().to(spa_entry)),
-    )
-    .service(
-        web::resource("/scanner/{scanner_id}")
-            .route(web::get().to(spa_entry))
-            .route(web::head().to(spa_entry)),
-    )
-    .service(
-        web::resource("/scanner/{scanner_id}/configuration")
-            .route(web::get().to(spa_entry))
-            .route(web::head().to(spa_entry)),
-    )
-    .service(
         web::resource("/login")
             .route(web::get().to(login_page))
             .route(web::head().to(login_page)),
@@ -254,20 +241,21 @@ pub fn is_spa_path(path: &str) -> bool {
             .unwrap_or(false);
     }
 
-    if let Some(scanner_id) = single_path_parameter(path, "/scanner/") {
+    let scanner_path = path
+        .strip_suffix("/configuration")
+        .or_else(|| path.strip_suffix("/generation"))
+        .unwrap_or(path);
+    if let Some(scanner_id) = single_path_parameter(scanner_path, "/scanner/") {
         return uuid::Uuid::parse_str(scanner_id)
             .map(|value| value.get_variant() == Variant::RFC4122)
             .unwrap_or(false);
     }
 
-    if let Some(scanner_id) = path
-        .strip_prefix("/scanner/")
-        .and_then(|value| value.strip_suffix("/configuration"))
-        .filter(|value| !value.is_empty() && !value.contains('/'))
+    if let Some(article_id) = path
+        .strip_suffix("/review")
+        .and_then(|path| single_path_parameter(path, "/admin/intel/articles/"))
     {
-        return uuid::Uuid::parse_str(scanner_id)
-            .map(|value| value.get_variant() == Variant::RFC4122)
-            .unwrap_or(false);
+        return uuid::Uuid::parse_str(article_id).is_ok();
     }
 
     false
@@ -622,7 +610,15 @@ mod tests {
             "/reports/019c0000-0000-4000-8000-000000000001",
             "/reports/not-a-uuid",
             "/analysis/statistics",
+            "/setting/product-rules",
+            "/setting/notifications",
             "/setting/runtime",
+            "/task-generation",
+            "/scanner/019c0000-0000-4000-8000-000000000001/generation",
+            "/data/export/settings",
+            "/data/export/settings/s3",
+            "/logs/syslog",
+            "/admin/intel/articles/019c0000-0000-7000-8000-000000000001/review?from=articles",
             "/user/groups",
         ] {
             for method in [actix_web::http::Method::GET, actix_web::http::Method::HEAD] {
@@ -656,7 +652,13 @@ mod tests {
             }
         }
 
-        for path in ["/api/reports/missing", "/reports/id/extra"] {
+        for path in [
+            "/api/reports/missing",
+            "/reports/id/extra",
+            "/scanner/not-a-uuid/generation",
+            "/admin/intel/articles/not-a-uuid/review",
+            "/setting/product-rules/extra",
+        ] {
             let request = actix_test::TestRequest::get().uri(path).to_request();
             assert_eq!(
                 actix_test::call_service(&app, request).await.status(),
@@ -683,7 +685,15 @@ mod tests {
             "/reports?page=2&status=ready",
             "/reports/019c0000-0000-4000-8000-000000000001",
             "/analysis/statistics",
+            "/setting/product-rules",
+            "/setting/notifications",
             "/setting/runtime",
+            "/task-generation",
+            "/scanner/019c0000-0000-4000-8000-000000000001/generation",
+            "/data/export/settings",
+            "/data/export/settings/s3",
+            "/logs/syslog",
+            "/admin/intel/articles/019c0000-0000-7000-8000-000000000001/review?from=articles",
             "/asset?ip=192.0.2.1",
             "/asset.html?ip=192.0.2.1",
             "/search.html?q=service%3Ahttps",
