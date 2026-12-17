@@ -1108,21 +1108,22 @@ impl ElasticsearchService {
         if let Some(started) = timing.backoff_started.take() {
             timing.backoff_ms += started.elapsed().as_millis() as u64;
         }
+        let operations = body.bytes().filter(|byte| *byte == b'\n').count() / 2;
+        let failure_kind = match result.as_ref() {
+            Ok(value) => {
+                bulk_response_has_item_failure(value, create_conflict_is_success, operations)
+                    .then_some("bulk_items")
+            }
+            Err(_) => Some("bulk_request"),
+        };
         info!(event = "ElasticsearchBulkCompleted", trace_id = %trace_id,
             duration_ms = started.elapsed().as_millis() as u64,
             queue_wait_ms = if timing.acquired { timing.queue_wait_ms } else { started.elapsed().as_millis() as u64 },
             request_ms = timing.request_ms, backoff_ms = timing.backoff_ms,
             attempts = timing.attempts, request_bytes = body.len(),
-            operations = body.bytes().filter(|byte| *byte == b'\n').count() / 2,
+            operations,
             es_took_ms = result.as_ref().ok().and_then(|value| value.get("took")).and_then(serde_json::Value::as_i64),
-            success = result.as_ref().is_ok_and(|value| value.get("errors").and_then(serde_json::Value::as_bool) == Some(false)));
-        let failure_kind = match result.as_ref() {
-            Ok(value) if value.get("errors").and_then(Value::as_bool) == Some(true) => {
-                Some("bulk_items")
-            }
-            Ok(_) => None,
-            Err(_) => Some("bulk_request"),
-        };
+            success = failure_kind.is_none());
         self.observe_elasticsearch(
             ElasticsearchOperation::BulkWrite,
             started,
@@ -3929,6 +3930,41 @@ fn is_retryable_bulk_status(status: StatusCode) -> bool {
     )
 }
 
+fn bulk_response_has_item_failure(
+    result: &Value,
+    create_conflict_is_success: bool,
+    operations: usize,
+) -> bool {
+    match result.get("errors").and_then(Value::as_bool) {
+        Some(false) => return false,
+        Some(true) if create_conflict_is_success => {}
+        _ => return true,
+    }
+    // The create-only callers still verify stored documents against the original payload.
+    let Some(items) = result
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|items| items.len() == operations)
+    else {
+        return true;
+    };
+    let mut saw_conflict = false;
+    for item in items {
+        let status = item
+            .as_object()
+            .filter(|actions| actions.len() == 1)
+            .and_then(|actions| actions.get("create"))
+            .and_then(|action| action.get("status"))
+            .and_then(Value::as_u64);
+        match status {
+            Some(200..=299) => {}
+            Some(409) => saw_conflict = true,
+            _ => return true,
+        }
+    }
+    !saw_conflict
+}
+
 fn bulk_response_is_retryable(result: &Value, create_conflict_is_success: bool) -> bool {
     if result.get("errors").and_then(Value::as_bool) != Some(true) {
         return false;
@@ -5746,6 +5782,39 @@ mod tests {
         });
         assert!(!bulk_response_is_retryable(&existing, true));
         assert!(!bulk_response_is_retryable(&existing, false));
+    }
+
+    #[test]
+    fn bulk_health_accepts_only_complete_replays_of_create_items() {
+        use super::bulk_response_has_item_failure;
+        use serde_json::json;
+
+        let replay = json!({"errors":true,"items":[
+            {"create":{"status":201}}, {"create":{"status":409}}
+        ]});
+        assert!(!bulk_response_has_item_failure(&replay, true, 2));
+        assert!(bulk_response_has_item_failure(&replay, false, 2));
+        assert!(bulk_response_has_item_failure(&replay, true, 3));
+
+        for item in [
+            json!({"create":{"status":429}}),
+            json!({"create":{"status":400}}),
+            json!({"update":{"status":409}}),
+            json!({"create":{}}),
+        ] {
+            let response = json!({"errors":true,"items":[{"create":{"status":409}}, item]});
+            assert!(bulk_response_has_item_failure(&response, true, 2));
+        }
+        assert!(!bulk_response_has_item_failure(
+            &json!({"errors":false}),
+            true,
+            0
+        ));
+        assert!(bulk_response_has_item_failure(
+            &json!({"errors":true,"items":[]}),
+            true,
+            0
+        ));
     }
 
     #[test]
