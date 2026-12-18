@@ -15,6 +15,8 @@ pub(crate) enum SearchStatisticsGroup {
     Port,
     Protocol,
     Country,
+    Asn,
+    Isp,
     Tech,
 }
 
@@ -25,6 +27,8 @@ impl SearchStatisticsGroup {
             Self::Port => Field::Port,
             Self::Protocol => Field::Protocol,
             Self::Country => Field::Country,
+            Self::Asn => Field::Asn,
+            Self::Isp => Field::Isp,
             Self::Tech => Field::Technology,
         }
     }
@@ -186,6 +190,12 @@ mod tests {
         assert_eq!(body["aggs"]["groups"]["terms"]["field"], "country_code");
         assert_eq!(body["aggs"]["groups"]["terms"]["size"], TOP_LIMIT);
         assert_eq!(body["aggs"]["missing"]["missing"]["field"], "country_code");
+        for field in ["asn", "isp"] {
+            let group = serde_json::from_value::<SearchStatisticsGroup>(json!(field)).unwrap();
+            let body = request_body("user", 7, json!({"match_all": {}}), group);
+            assert_eq!(body["aggs"]["groups"]["terms"]["field"], field);
+            assert_eq!(body["aggs"]["missing"]["missing"]["field"], field);
+        }
         assert!(serde_json::from_value::<SearchStatisticsGroup>(json!("banner")).is_err());
     }
 
