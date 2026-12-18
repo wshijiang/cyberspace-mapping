@@ -9,8 +9,13 @@ use crate::audit::{self, AuditContext, AuditEvent};
 use crate::open_api::{ApiError, Result};
 use crate::runtime_config::{PersistError, persist_in_transaction};
 
+pub(crate) mod browser;
 pub(crate) mod cli;
 pub(crate) mod http;
+mod lifecycle;
+pub(crate) mod provider;
+
+pub(crate) const LOGIN_SCHEMA: &str = include_str!("../../source/database/migrate_sso_login.sql");
 
 const NAMESPACE: &str = "sso";
 const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
@@ -23,7 +28,7 @@ enum ClientAuthentication {
     ClientSecretPost,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     display_name: String,
@@ -77,7 +82,7 @@ fn valid_text(value: &str, max_bytes: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Draft {
     document: Option<Settings>,
     secret_version: Option<i64>,
@@ -101,19 +106,27 @@ enum Actor<'a> {
     Cli,
 }
 
-fn status(revision: i64, draft: &Draft) -> Value {
-    json!({"revision": revision, "active_revision": null, "draft": draft})
+fn status(revision: i64, draft: &Draft, active_revision: Option<i64>, tested: bool) -> Value {
+    json!({"revision": revision, "active_revision": active_revision, "trial_passed": tested, "draft": draft})
 }
 
 async fn read(pool: &Pool) -> Result<Value> {
     let client = pool.get().await?;
     let row = client
         .query_one(
-            "SELECT document, revision FROM runtime_configuration WHERE namespace = $1",
+            "SELECT r.document, r.revision, a.active_revision,
+                    EXISTS (SELECT 1 FROM oidc_invitation i WHERE i.purpose='trial'
+                            AND i.revision=r.revision AND i.completed_at IS NOT NULL) AS tested
+             FROM runtime_configuration r CROSS JOIN sso_activation a WHERE r.namespace=$1 AND a.singleton",
             &[&NAMESPACE],
         )
         .await?;
-    Ok(status(row.get("revision"), &decode(row.get("document"))?))
+    Ok(status(
+        row.get("revision"),
+        &decode(row.get("document"))?,
+        row.get("active_revision"),
+        row.get("tested"),
+    ))
 }
 
 fn decode(document: Value) -> Result<Draft> {
@@ -300,8 +313,15 @@ async fn save(
         "secret_changed": previous_secret_version != draft.secret_version,
     });
     audit::write(&tx, context, &event).await?;
+    let active_revision = tx
+        .query_one(
+            "SELECT active_revision FROM sso_activation WHERE singleton",
+            &[],
+        )
+        .await?
+        .get(0);
     tx.commit().await?;
-    Ok(status(new_revision, &draft))
+    Ok(status(new_revision, &draft, active_revision, false))
 }
 
 #[cfg(test)]

@@ -1303,7 +1303,13 @@ pub async fn get_session_ttl_seconds_from_database(
     pool: &deadpool_postgres::Pool,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let conn = pool.get().await?;
-    let row = conn
+    session_ttl_seconds(&conn).await
+}
+
+pub(crate) async fn session_ttl_seconds(
+    client: &(impl deadpool_postgres::GenericClient + Sync),
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let row = client
         .query_opt(
             "SELECT value FROM setting WHERE item_type = $1 AND key = $2 LIMIT 1;",
             &[&SECURITY_SETTING_TYPE, &SESSION_TTL_SETTING_KEY],

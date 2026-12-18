@@ -3,13 +3,17 @@ use deadpool_postgres::Pool;
 use serde::Deserialize;
 
 use super::{Actor, Change, Revision, Settings, history, read, save, validate};
+use super::{
+    lifecycle::{self, Activation, BIND, TRIAL},
+    provider::Provider,
+};
 use crate::admin::{UserBaseI, UserSession};
 use crate::audit::AuditContext;
 use crate::config::ServerConfig;
 use crate::open_api::{ApiError, Result};
 use serde_json::{Value, json};
 
-fn response(req: &HttpRequest, result: Result<Value>) -> HttpResponse {
+pub(super) fn response(req: &HttpRequest, result: Result<Value>) -> HttpResponse {
     match result {
         Ok(data) => crate::open_api::response(req, Ok(data)),
         Err(error) => {
@@ -40,7 +44,21 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("", web::put().to(update))
             .route("/secret", web::put().to(set_secret))
             .route("/revisions", web::get().to(revisions))
-            .route("/validate", web::post().to(validate_revision)),
+            .route("/secret/{version}/retire", web::post().to(retire_secret))
+            .route("/revoke-sessions", web::post().to(revoke_sessions))
+            .route("/validate", web::post().to(validate_revision))
+            .route("/test", web::post().to(trial))
+            .route("/test/{id}", web::get().to(trial_status))
+            .route(
+                "/{operation:activate|rollback|disable}",
+                web::post().to(change_activation),
+            ),
+    );
+    cfg.service(
+        web::resource("/api/admin/users/{user_id}/oidc-binding")
+            .route(web::get().to(binding_status))
+            .route(web::post().to(binding_invite))
+            .route(web::delete().to(unbind)),
     );
 }
 
@@ -70,6 +88,8 @@ async fn revisions(req: HttpRequest, pool: web::Data<Pool>, user: UserBaseI) -> 
 #[serde(deny_unknown_fields)]
 struct ValidateInput {
     revision: Option<i64>,
+    #[serde(default)]
+    probe: bool,
 }
 
 async fn validate_revision(
@@ -77,16 +97,34 @@ async fn validate_revision(
     pool: web::Data<Pool>,
     user: UserBaseI,
     config: web::Data<ServerConfig>,
+    provider: Option<web::Data<Provider>>,
     input: web::Json<ValidateInput>,
 ) -> HttpResponse {
-    response(
-        &req,
-        if user.role == 1 {
-            validate(&pool, input.revision, &config.encrypt_key).await
-        } else {
-            Err(ApiError::forbidden())
-        },
-    )
+    let result = async {
+        if user.role != 1 {
+            return Err(ApiError::forbidden());
+        }
+        let mut outcome = validate(&pool, input.revision, &config.encrypt_key).await?;
+        if input.probe {
+            let client = pool.get().await?;
+            let candidate = lifecycle::candidate(
+                &client,
+                outcome["revision"]
+                    .as_i64()
+                    .ok_or_else(ApiError::unavailable)?,
+            )
+            .await?;
+            drop(client);
+            provider
+                .ok_or_else(ApiError::unavailable)?
+                .metadata(&candidate.settings, false)
+                .await?;
+            outcome["validation"] = json!("discovery");
+        }
+        Ok(outcome)
+    }
+    .await;
+    response(&req, result)
 }
 
 #[derive(Deserialize)]
@@ -142,6 +180,206 @@ async fn set_secret(
             input.revision,
             Change::Secret(input.secret),
             &config.encrypt_key,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct TrialInput {
+    revision: i64,
+    user_id: Option<i32>,
+}
+
+async fn trial(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    provider: web::Data<Provider>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Json<TrialInput>,
+) -> HttpResponse {
+    response(
+        &req,
+        lifecycle::invitation(
+            &pool,
+            &provider,
+            input.user_id.unwrap_or(user.id),
+            input.revision,
+            TRIAL,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+async fn trial_status(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    id: web::Path<uuid::Uuid>,
+) -> HttpResponse {
+    response(
+        &req,
+        if user.role == 1 {
+            lifecycle::trial_status(&pool, *id).await
+        } else {
+            Err(ApiError::forbidden())
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct TransitionInput {
+    #[serde(flatten)]
+    edit: Revision,
+    revision: Option<i64>,
+}
+
+async fn change_activation(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    provider: web::Data<Provider>,
+    config: web::Data<ServerConfig>,
+    user: UserBaseI,
+    session: UserSession,
+    operation: web::Path<String>,
+    input: web::Json<TransitionInput>,
+) -> HttpResponse {
+    let result = async {
+        let input = input.into_inner();
+        let requested = match operation.as_str() {
+            "activate" => {
+                Activation::Enable(input.revision.ok_or_else(|| ApiError::bad("请选择修订"))?)
+            }
+            "rollback" => {
+                Activation::Rollback(input.revision.ok_or_else(|| ApiError::bad("请选择修订"))?)
+            }
+            "disable" => Activation::Disable,
+            _ => return Err(ApiError::missing()),
+        };
+        lifecycle::change_activation(
+            &pool,
+            &provider,
+            &config.encrypt_key,
+            input.edit,
+            requested,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await
+    }
+    .await;
+    response(&req, result)
+}
+
+async fn binding_status(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    id: web::Path<i32>,
+) -> HttpResponse {
+    response(
+        &req,
+        if user.role == 1 {
+            lifecycle::identity_status(&pool, *id).await
+        } else {
+            Err(ApiError::forbidden())
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct BindingInput {
+    revision: i64,
+}
+
+async fn binding_invite(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    provider: web::Data<Provider>,
+    user: UserBaseI,
+    session: UserSession,
+    id: web::Path<i32>,
+    input: web::Json<BindingInput>,
+) -> HttpResponse {
+    response(
+        &req,
+        lifecycle::invitation(
+            &pool,
+            &provider,
+            *id,
+            input.revision,
+            BIND,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+async fn unbind(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    id: web::Path<i32>,
+) -> HttpResponse {
+    response(
+        &req,
+        lifecycle::unbind(
+            &pool,
+            *id,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+async fn retire_secret(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    version: web::Path<i64>,
+    edit: web::Json<Revision>,
+) -> HttpResponse {
+    response(
+        &req,
+        lifecycle::retire_secret(
+            &pool,
+            *version,
+            edit.into_inner(),
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct SessionRevocation {
+    issuer: String,
+    change_reason: String,
+}
+
+async fn revoke_sessions(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Json<SessionRevocation>,
+) -> HttpResponse {
+    response(
+        &req,
+        lifecycle::revoke_issuer(
+            &pool,
+            &input.issuer,
+            &input.change_reason,
             Actor::Admin(&user, &session),
             &AuditContext::from_request(&req),
         )

@@ -33,6 +33,52 @@ use crate::{
 };
 use uuid::Uuid;
 
+pub(crate) fn session_cookies(
+    req: &HttpRequest,
+    session: &str,
+    csrf: &str,
+    ttl: i32,
+) -> (Cookie<'static>, Cookie<'static>) {
+    let cookies = Cookie::build("session", session.to_owned())
+        .path("/")
+        .http_only(true)
+        .secure(crate::tls::request_uses_https(req))
+        .max_age(cookie::time::Duration::seconds(i64::from(ttl)))
+        .same_site(cookie::SameSite::Strict)
+        .finish();
+    let cookie_csrf_token = Cookie::build("csrf_token", csrf.to_owned())
+        .path("/")
+        .secure(crate::tls::request_uses_https(req))
+        .max_age(cookie::time::Duration::seconds(i64::from(ttl)))
+        .same_site(cookie::SameSite::Strict)
+        .finish();
+
+    (cookies, cookie_csrf_token)
+}
+
+pub(crate) async fn oidc_logout(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    session: UserSession,
+    user: UserBaseI,
+) -> HttpResponse {
+    if log_out(&session.session, &pool, "logout", Some(user.id))
+        .await
+        .is_err()
+    {
+        return HttpResponse::ServiceUnavailable().finish();
+    }
+    let mut event = AuditEvent::user("authentication", "auth.logout", "success", &user);
+    event.response_status = Some(200);
+    write_standalone(&pool, &AuditContext::from_request(&req), &event).await;
+    let (session_cookie, csrf_cookie) = expired_auth_cookies(&req, "", "");
+    HttpResponse::NoContent()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .cookie(session_cookie)
+        .cookie(csrf_cookie)
+        .finish()
+}
+
 fn expired_auth_cookies(
     req: &HttpRequest,
     session: &str,
@@ -58,7 +104,7 @@ fn request_source_ip(req: &HttpRequest) -> String {
     get_conn_ip(req)
 }
 
-fn queue_login_notification(
+pub(crate) fn queue_login_notification(
     pool: deadpool_postgres::Pool,
     encryption_key: String,
     user_id: i32,
@@ -252,23 +298,8 @@ pub(crate) async fn user_login_h(
             .json(json!({"success": false, "message": "登录状态保存失败，请重试"}));
     }
 
-    let cookies = Cookie::build("session", &t_session)
-        .path("/")
-        .http_only(true)
-        .secure(crate::tls::request_uses_https(&req))
-        .max_age(cookie::time::Duration::seconds(i64::from(
-            session_ttl_seconds,
-        )))
-        .same_site(cookie::SameSite::Strict)
-        .finish();
-    let cookie_csrf_token = Cookie::build("csrf_token", &csrf_token)
-        .path("/")
-        .secure(crate::tls::request_uses_https(&req))
-        .max_age(cookie::time::Duration::seconds(i64::from(
-            session_ttl_seconds,
-        )))
-        .same_site(cookie::SameSite::Strict)
-        .finish();
+    let (cookies, cookie_csrf_token) =
+        session_cookies(&req, &t_session, &csrf_token, session_ttl_seconds);
 
     let total_es = total_start.elapsed();
     let login_function = start.elapsed();

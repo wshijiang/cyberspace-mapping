@@ -228,3 +228,9 @@ send_remote_ip = false
 site_key = ""
 secret_key = ""
 allowed_hostnames = []
+
+[sso_trust]
+issuer = ""
+web_origin = ""
+callback_origin = ""
+ca_certificate_file = ""

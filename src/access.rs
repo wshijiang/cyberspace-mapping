@@ -430,6 +430,8 @@ impl Access {
                 path,
                 "/api/totp/verify"
                     | "/api/totp/bind"
+                    | crate::sso::browser::INVITATION_START
+                    | crate::sso::browser::LOGOUT
                     | "/api/user/password/update"
                     | "/api/userinfo/update"
                     | "/api/user/security/verify"

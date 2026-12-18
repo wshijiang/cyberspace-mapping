@@ -256,6 +256,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             &data_import_config,
             &config.data_export,
             (&config.frontend.deployment, config_source),
+            &config.sso_trust,
         )
         .await
         .map_err(|error| io::Error::other(format!("管理命令失败：{error}")))?;
@@ -270,6 +271,9 @@ pub async fn run(args: Clis) -> io::Result<()> {
         .await
         .map_err(io::Error::other)?,
     );
+    let oidc_provider = web::Data::new(crate::sso::provider::Provider::new(
+        config.sso_trust.clone(),
+    ));
     let (rebuild_concurrency, rebuild_page_size) = args.transport_rebuild_tuning();
     let elasticsearch_config = if args.rebuild_transport_endpoints {
         ElasticsearchService::transport_rebuild_config(
@@ -582,6 +586,17 @@ pub async fn run(args: Clis) -> io::Result<()> {
     );
     let elasticsearch_data = web::Data::new(elasticsearch_service.clone());
     let health_state = web::Data::new(crate::readiness::HealthState::default());
+    if !config.sso_trust.issuer.is_empty() {
+        let prune_pool = db_pool.clone();
+        background.spawn("oidc-expiry", async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if let Err(error) = crate::sso::browser::prune(&prune_pool).await {
+                    tracing::warn!(event = "OidcExpiryCleanupFailed", reason = error.code);
+                }
+            }
+        });
+    }
     background.spawn(
         "readiness",
         crate::readiness::run(
@@ -1048,6 +1063,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .app_data(web::Data::new(scanner_latency_history.clone()))
             .app_data(frontend_assets.clone())
             .app_data(frontend_deployment.clone())
+            .app_data(oidc_provider.clone())
             .app_data(scanner_diagnostics_data.clone())
             .app_data(web::Data::new(data_import_config.clone()))
             .app_data(web::Data::new(config.data_export.clone()))

@@ -65,6 +65,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     }
     assert!(!cli::storage_initialized(&pool).await.unwrap());
     client.batch_execute(MIGRATION).await.unwrap();
+    client.batch_execute(LOGIN_SCHEMA).await.unwrap();
     assert!(cli::storage_initialized(&pool).await.unwrap());
     let password_hash = crate::identity::generate_hash_password(
         PASSWORD,
@@ -252,6 +253,75 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         .unwrap()
         .get(0);
     assert_eq!(audit_count, 3);
+
+    let settings: Settings = serde_json::from_str(SETTINGS).unwrap();
+    let provider = provider::Provider::new(provider::TrustConfig {
+        issuer: settings.issuer,
+        web_origin: settings.web_origin.clone(),
+        callback_origin: settings.web_origin,
+        ca_certificate_file: None,
+    });
+    let activation = lifecycle::change_activation(
+        &pool,
+        &provider,
+        &key,
+        revision(4),
+        lifecycle::Activation::Rollback(3),
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(activation.code, "oidc_trial_required");
+    client
+        .batch_execute("UPDATE users SET enable_2fa=TRUE,totp_secret='fixture' WHERE id=1")
+        .await
+        .unwrap();
+    let invite = uuid::Uuid::new_v4();
+    client.execute("INSERT INTO oidc_invitation(id,purpose,user_id,revision,secret_version,started_at,completed_at) VALUES($1,'trial',1,3,3,NOW(),NOW())",&[&invite]).await.unwrap();
+    let state = "test-state";
+    let proof = "test-browser-secret";
+    let (nonce, tag, encrypted) =
+        crate::identity::encrypt_data(&[b'a'; 43], &encryption_key(&key).unwrap()).unwrap();
+    let ciphertext = [nonce, tag, encrypted].concat();
+    client.execute("INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,generation,nonce,encrypted_verifier,return_path)
+                    VALUES ($1,$2,3,1,'test-nonce',$3,'/')", &[&openssl::sha::sha256(state.as_bytes()).to_vec(),&openssl::sha::sha256(proof.as_bytes()).to_vec(),&ciphertext]).await.unwrap();
+    assert!(
+        browser::consume(&pool, &key, state, "wrong-browser")
+            .await
+            .is_err()
+    );
+    let (a, b) = tokio::join!(
+        browser::consume(&pool, &key, state, proof),
+        browser::consume(&pool, &key, state, proof)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let enabled = lifecycle::change_activation(
+        &pool,
+        &provider,
+        &key,
+        revision(4),
+        lifecycle::Activation::Rollback(3),
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(enabled["revision"], 5);
+    assert_eq!(enabled["active_revision"], 3);
+    let disabled = lifecycle::change_activation(
+        &pool,
+        &provider,
+        &key,
+        revision(5),
+        lifecycle::Activation::Disable,
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled["revision"], 6);
+    assert!(disabled["active_revision"].is_null());
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
