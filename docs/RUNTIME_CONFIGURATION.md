@@ -87,23 +87,7 @@ TOML/env 只初始化缺失记录；保存后的数据库记录优先。Secret �
 
 ## 单点登录草稿
 
-管理员可在“设置 → 单点登录”维护一个 OIDC 客户端草稿。写入需要有效 Session、CSRF 和用于 SSO 配置的近期身份验证。草稿与修订保存在 `runtime_configuration` 和 `runtime_configuration_revision`，当前生效修订为空，登录入口处于关闭状态。
-
-`GET /api/config/sso` 返回当前草稿和修订号。`PUT /api/config/sso` 接受 `document`、`expected_revision` 和 `change_reason`。用 `PUT /api/config/sso/secret` 独立更新密钥，字段为 `secret`、`expected_revision` 和 `change_reason`。两个写入口都在同一事务内保存修订和审计。预期修订不匹配时返回 409。`GET /api/config/sso/revisions` 返回最近 50 个修订。
-
-`document` 包含 `display_name`、`issuer`、`client_id`、`client_authentication`、`redirect_uri`、`web_origin` 和 `session_ttl_seconds`。客户端认证支持 `client_secret_basic` 和 `client_secret_post`。回调使用准确的 HTTPS 地址，路径为 `/api/auth/oidc/callback`。`web_origin` 填写公开前端的 HTTPS origin。会话上限可填 60 至 28800 秒。Issuer 和回调地址按照 OIDC 规范分别保存。 [OpenID Connect Discovery](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata)
-
-密钥使用 `server.encrypt_key` 加密后保存在 `sso_client_secret`。读取和历史仅包含密钥版本号。更改 issuer 或客户端 ID 后需为新草稿设置密钥。`POST /api/config/sso/validate` 接受可选的 `revision`，检查指定草稿的字段和密钥能否解密。此操作在本地完成。
-
-服务端 CLI 通过 `--config` 或 `--config-source env` 连接同一 PostgreSQL。命令结果以 JSON 写到标准输出，诊断日志写到标准错误。`sso set` 的文件是上述 `document` 对象。下例的修订号应使用上一次读回的值。
-
-```sh
-cyberspace-mapping-server sso show --format json
-cyberspace-mapping-server sso set --file /path/to/sso.json --expected-revision 1 --reason 'Configure OIDC draft'
-cyberspace-mapping-server sso secret set --stdin --expected-revision 2 --reason 'Set OIDC client secret' < /run/secrets/oidc_client_secret
-cyberspace-mapping-server sso validate --revision 3
-cyberspace-mapping-server sso history
-```
+管理员可在「设置 → 单点登录」或使用 `sso` CLI 维护 OIDC 客户端草稿。草稿和修订保存在 `runtime_configuration` 和 `runtime_configuration_revision`，独立加密的客户端密钥保存在 `sso_client_secret`。当前生效修订为空。配置字段、CLI 示例和 API 见 [企业单点登录](SSO.md)。
 
 ## 扫描器运行配置
 
