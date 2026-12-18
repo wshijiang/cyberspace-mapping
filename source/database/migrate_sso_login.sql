@@ -41,6 +41,18 @@ CREATE INDEX IF NOT EXISTS oidc_trial_success ON oidc_invitation(revision, secre
 CREATE INDEX IF NOT EXISTS oidc_invitation_pending ON oidc_invitation(user_id, purpose)
     WHERE completed_at IS NULL;
 
+CREATE TABLE IF NOT EXISTS oidc_registration_invitation (
+    id UUID PRIMARY KEY,
+    email TEXT NOT NULL,
+    generation BIGINT NOT NULL,
+    created_by INT NOT NULL REFERENCES users(id),
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '15 minutes'),
+    completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS oidc_registration_invitation_email
+    ON oidc_registration_invitation(generation, lower(email)) WHERE completed_at IS NULL;
+CREATE INDEX IF NOT EXISTS oidc_registration_invitation_expiry ON oidc_registration_invitation(expires_at);
+
 CREATE TABLE IF NOT EXISTS oidc_login_transaction (
     state_hash BYTEA PRIMARY KEY,
     browser_hash BYTEA NOT NULL,
@@ -55,6 +67,9 @@ CREATE TABLE IF NOT EXISTS oidc_login_transaction (
     CHECK ((invitation_id IS NULL AND local_session_id IS NULL AND generation IS NOT NULL)
         OR (invitation_id IS NOT NULL AND local_session_id IS NOT NULL AND generation IS NULL))
 );
+ALTER TABLE oidc_login_transaction ADD COLUMN IF NOT EXISTS registration_invitation_id UUID
+    REFERENCES oidc_registration_invitation(id) ON DELETE CASCADE
+    CHECK (registration_invitation_id IS NULL OR (generation IS NOT NULL AND invitation_id IS NULL));
 CREATE INDEX IF NOT EXISTS oidc_transaction_expiry ON oidc_login_transaction(expires_at);
 
 CREATE TABLE IF NOT EXISTS oidc_request_limit (

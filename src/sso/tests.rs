@@ -379,6 +379,61 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         "oidc_account_conflict"
     );
     tx.rollback().await.unwrap();
+    let admin = crate::admin::get_user_base_info(&pool, 1).await.unwrap();
+    let session = UserSession {
+        session: "admin-session".into(),
+    };
+    let invitation = registration::invite(
+        &pool,
+        &provider,
+        "invite@example.invalid",
+        3,
+        Actor::Admin(&admin, &session),
+        &context,
+    )
+    .await
+    .unwrap();
+    let id: uuid::Uuid = invitation["link"]
+        .as_str()
+        .unwrap()
+        .split('=')
+        .next_back()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let generation = lifecycle::active(&client)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    registration::check_invitation(&client, id, generation)
+        .await
+        .unwrap();
+    let tx = client.transaction().await.unwrap();
+    assert!(
+        registration::redeem(&tx, id, generation, "other@example.invalid")
+            .await
+            .is_err()
+    );
+    assert!(
+        registration::redeem(&tx, id, generation + 1, "invite@example.invalid")
+            .await
+            .is_err()
+    );
+    registration::redeem(&tx, id, generation, "Invite@example.invalid")
+        .await
+        .unwrap();
+    assert!(
+        registration::redeem(&tx, id, generation, "invite@example.invalid")
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        registration::check_invitation(&client, id, generation)
+            .await
+            .is_err()
+    );
     let disabled = lifecycle::change_activation(
         &pool,
         &provider,

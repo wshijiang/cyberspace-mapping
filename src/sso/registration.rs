@@ -1,8 +1,11 @@
 use actix_web::http::StatusCode;
-use deadpool_postgres::Transaction;
-use serde_json::json;
+use deadpool_postgres::{GenericClient, Pool, Transaction};
+use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::provider::Identity;
+use super::provider::Provider;
+use super::{Actor, lifecycle, valid_text};
 use crate::access::{Policy, READ_ONLY};
 use crate::audit::{self, AuditContext, AuditEvent};
 use crate::open_api::{ApiError, Result};
@@ -41,6 +44,106 @@ fn conflict() -> ApiError {
         "oidc_account_conflict",
         "企业身份无法自动创建账户，请先绑定已有账户或联系管理员",
     )
+}
+
+pub(super) fn invalid_invitation() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "oidc_invitation_invalid",
+        "此注册邀请无效、已过期或与登录邮箱不匹配",
+    )
+}
+
+pub(super) async fn invite(
+    pool: &Pool,
+    provider: &Provider,
+    email: &str,
+    expected_revision: i64,
+    caller: Actor<'_>,
+    context: &AuditContext,
+) -> Result<Value> {
+    let email = email.trim();
+    if !valid_text(email, 320) || email.parse::<lettre::Address>().is_err() {
+        return Err(ApiError::bad("请输入有效的受邀邮箱"));
+    }
+    let mut client = pool.get().await?;
+    let tx = client.transaction().await?;
+    let (actor, mut event) =
+        lifecycle::actor(&tx, caller, "config.sso.registration_invite").await?;
+    let actor = actor.ok_or_else(ApiError::forbidden)?;
+    lifecycle::config_lock(&tx).await?;
+    let active = lifecycle::active(&tx)
+        .await?
+        .ok_or_else(|| ApiError::bad("请先启用 SSO"))?;
+    if active.candidate.revision != expected_revision {
+        return Err(super::conflict());
+    }
+    provider.check(&active.candidate.settings)?;
+    if tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE lower(email)=lower($1))",
+            &[&email],
+        )
+        .await?
+        .get::<_, bool>(0)
+    {
+        return Err(conflict());
+    }
+    tx.execute(
+        "UPDATE oidc_registration_invitation SET expires_at=NOW()
+         WHERE generation=$1 AND lower(email)=lower($2) AND completed_at IS NULL AND expires_at>NOW()",
+        &[&active.generation,&email],
+    ).await?;
+    let id = Uuid::new_v4();
+    tx.execute(
+        "INSERT INTO oidc_registration_invitation(id,email,generation,created_by) VALUES($1,$2,$3,$4)",
+        &[&id,&email,&active.generation,&actor],
+    ).await?;
+    event.metadata = json!({"revision":active.candidate.revision});
+    audit::write(
+        &tx,
+        context,
+        &event.resource("oidc_registration_invitation", id.to_string()),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(json!({
+        "link":format!("{}/login?oidc_registration={id}",active.candidate.settings.web_origin),
+        "expires_in":900,
+    }))
+}
+
+pub(super) async fn check_invitation(
+    client: &(impl GenericClient + Sync),
+    id: Uuid,
+    generation: i64,
+) -> Result<()> {
+    client
+        .query_opt(
+            "SELECT id FROM oidc_registration_invitation WHERE id=$1 AND generation=$2
+         AND expires_at>NOW() AND completed_at IS NULL",
+            &[&id, &generation],
+        )
+        .await?
+        .ok_or_else(invalid_invitation)?;
+    Ok(())
+}
+
+pub(super) async fn redeem(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    generation: i64,
+    email: &str,
+) -> Result<()> {
+    tx.query_opt(
+        "UPDATE oidc_registration_invitation SET completed_at=NOW()
+         WHERE id=$1 AND generation=$2 AND lower(email)=lower($3) AND expires_at>NOW()
+           AND completed_at IS NULL RETURNING id",
+        &[&id, &generation, &email],
+    )
+    .await?
+    .ok_or_else(invalid_invitation)?;
+    Ok(())
 }
 
 /// The SSO configuration lock serializes provisioning and bindings.

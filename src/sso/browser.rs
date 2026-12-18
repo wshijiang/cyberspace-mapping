@@ -15,6 +15,7 @@ use super::{
     CALLBACK_PATH, encryption_key,
     lifecycle::{self, BIND, Candidate, TRIAL},
     provider::{Identity, Provider},
+    registration,
 };
 use crate::account_security::{self, Purpose};
 use crate::admin::{UserBaseI, UserSession};
@@ -140,6 +141,7 @@ async fn status(
 #[derive(Deserialize)]
 struct Start {
     redirect: Option<String>,
+    invitation: Option<Uuid>,
 }
 
 async fn start(
@@ -155,6 +157,9 @@ async fn start(
         let active = lifecycle::active(&client)
             .await?
             .ok_or_else(ApiError::missing)?;
+        if let Some(invitation) = query.invitation {
+            registration::check_invitation(&client, invitation, active.generation).await?;
+        }
         drop(client);
         let tx = StartTransaction {
             candidate: &active.candidate,
@@ -162,12 +167,17 @@ async fn start(
             return_path: safe_return(query.redirect.as_deref()),
             invitation: None,
             local_session: None,
+            registration_invitation: query.invitation,
         };
         begin(&pool, &provider, &config.encrypt_key, tx).await
     }
     .await;
     match result {
         Ok((url, cookie)) => redirect(&url, Some(cookie)),
+        Err(_) if query.invitation.is_some() => redirect(
+            &provider.completion_url("/login?oidc=invitation_invalid"),
+            None,
+        ),
         Err(error) => crate::open_api::response(&req, Err(error)),
     }
 }
@@ -225,6 +235,7 @@ async fn invited_start(
                 },
                 invitation: Some(input.id),
                 local_session: Some(local_session),
+                registration_invitation: None,
             },
         )
         .await
@@ -245,6 +256,7 @@ struct StartTransaction<'a> {
     return_path: &'a str,
     invitation: Option<Uuid>,
     local_session: Option<i32>,
+    registration_invitation: Option<Uuid>,
 }
 
 async fn begin(
@@ -265,10 +277,10 @@ async fn begin(
     let challenge = URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()));
     let client = pool.get().await?;
     client.execute(
-        "INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        "INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id,registration_invitation_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         &[&digest(&state),&digest(&browser),&transaction.candidate.revision,&transaction.generation,
-          &nonce,&encrypted_verifier,&transaction.return_path,&transaction.invitation,&transaction.local_session],
+          &nonce,&encrypted_verifier,&transaction.return_path,&transaction.invitation,&transaction.local_session,&transaction.registration_invitation],
     ).await?;
     let mut url = metadata.authorization.clone();
     url.query_pairs_mut().extend_pairs([
@@ -301,13 +313,14 @@ pub(super) struct Pending {
     return_path: String,
     invitation: Option<Uuid>,
     local_session: Option<i32>,
+    registration_invitation: Option<Uuid>,
 }
 
 pub(super) async fn consume(pool: &Pool, key: &str, state: &str, proof: &str) -> Result<Pending> {
     let client = pool.get().await?;
     let row = client.query_opt(
         "DELETE FROM oidc_login_transaction WHERE state_hash=$1 AND browser_hash=$2 AND expires_at>NOW()
-         RETURNING revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id",
+         RETURNING revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id,registration_invitation_id",
         &[&digest(state), &digest(proof)],
     ).await?.ok_or_else(denied)?;
     let revision = row.get("revision");
@@ -326,6 +339,7 @@ pub(super) async fn consume(pool: &Pool, key: &str, state: &str, proof: &str) ->
         return_path: row.get("return_path"),
         invitation: row.get("invitation_id"),
         local_session: row.get("local_session_id"),
+        registration_invitation: row.get("registration_invitation_id"),
     })
 }
 
@@ -425,7 +439,13 @@ async fn callback(
             let mut event = AuditEvent::anonymous("authentication", "auth.oidc", "denied");
             event.reason_code = Some(error.code.to_owned());
             audit::write_standalone(&pool, &context, &event).await;
-            redirect(&provider.completion_url("/login?oidc=failed"), expired)
+            let path = match error.code {
+                "oidc_invitation_invalid" => "/login?oidc=invitation_invalid",
+                "oidc_profile_required" => "/login?oidc=profile_required",
+                "oidc_account_conflict" => "/login?oidc=account_conflict",
+                _ => "/login?oidc=failed",
+            };
+            redirect(&provider.completion_url(path), expired)
         }
     }
 }
@@ -514,14 +534,16 @@ async fn make_session(
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
     let issuer = &pending.candidate.settings.issuer;
-    if pending.candidate.settings.registration_mode == super::RegistrationMode::Automatic {
+    if pending.candidate.settings.registration_mode == super::RegistrationMode::Automatic
+        || pending.registration_invitation.is_some()
+    {
         tx.query_one(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 1371952461))",
             &[&format!("{issuer}\n{}", identity.subject)],
         )
         .await?;
     }
-    let account = super::registration::linked_account(&tx, issuer, &identity.subject).await?;
+    let account = registration::linked_account(&tx, issuer, &identity.subject).await?;
     lifecycle::config_lock(&tx).await?;
     let active = lifecycle::active(&tx).await?.ok_or_else(denied)?;
     if Some(active.generation) != pending.generation
@@ -529,7 +551,13 @@ async fn make_session(
     {
         return Err(denied());
     }
-    let account = if let Some(account) = account {
+    let account = if let Some(invitation) = pending.registration_invitation {
+        if account.is_some() {
+            return Err(registration::invalid_invitation());
+        }
+        registration::redeem(&tx, invitation, active.generation, &identity.email).await?;
+        registration::provision(&tx, issuer, &identity, context).await?
+    } else if let Some(account) = account {
         if tx
             .query_opt(
                 "SELECT id FROM oidc_identity WHERE id=$1 AND revoked_at IS NULL",
@@ -542,7 +570,7 @@ async fn make_session(
         }
         account
     } else if active.candidate.settings.registration_mode == super::RegistrationMode::Automatic {
-        super::registration::provision(&tx, issuer, &identity, context).await?
+        registration::provision(&tx, issuer, &identity, context).await?
     } else {
         return Err(denied());
     };
@@ -650,7 +678,9 @@ pub(crate) async fn prune(pool: &Pool) -> Result<()> {
         "DELETE FROM oidc_login_transaction WHERE state_hash IN
              (SELECT state_hash FROM oidc_login_transaction WHERE expires_at<=NOW() ORDER BY expires_at LIMIT 1000);
          DELETE FROM oidc_request_limit WHERE (ip,bucket) IN
-             (SELECT ip,bucket FROM oidc_request_limit WHERE bucket<NOW()-INTERVAL '5 minutes' ORDER BY bucket LIMIT 1000);",
+             (SELECT ip,bucket FROM oidc_request_limit WHERE bucket<NOW()-INTERVAL '5 minutes' ORDER BY bucket LIMIT 1000);
+         DELETE FROM oidc_registration_invitation WHERE id IN
+             (SELECT id FROM oidc_registration_invitation WHERE expires_at<NOW()-INTERVAL '30 days' ORDER BY expires_at LIMIT 1000);",
     ).await?;
     Ok(())
 }

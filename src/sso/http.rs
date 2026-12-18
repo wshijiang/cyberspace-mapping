@@ -50,6 +50,10 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/test", web::post().to(trial))
             .route("/test/{id}", web::get().to(trial_status))
             .route(
+                "/registration-invitations",
+                web::post().to(registration_invite),
+            )
+            .route(
                 "/{operation:activate|rollback|disable}",
                 web::post().to(change_activation),
             ),
@@ -229,6 +233,35 @@ async fn trial_status(
         } else {
             Err(ApiError::forbidden())
         },
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistrationInvitationInput {
+    email: String,
+    active_revision: i64,
+}
+
+async fn registration_invite(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    provider: web::Data<Provider>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Json<RegistrationInvitationInput>,
+) -> HttpResponse {
+    response(
+        &req,
+        super::registration::invite(
+            &pool,
+            &provider,
+            &input.email,
+            input.active_revision,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
     )
 }
 
