@@ -49,6 +49,8 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/validate", web::post().to(validate_revision))
             .route("/test", web::post().to(trial))
             .route("/test/{id}", web::get().to(trial_status))
+            .route("/pilot", web::get().to(pilot_status))
+            .route("/pilot", web::post().to(super::browser::pilot_start))
             .route(
                 "/registration-invitations",
                 web::post().to(registration_invite),
@@ -234,6 +236,32 @@ async fn trial_status(
             Err(ApiError::forbidden())
         },
     )
+}
+
+#[derive(Deserialize)]
+struct PilotStatusQuery {
+    revision: i64,
+}
+
+async fn pilot_status(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    input: web::Query<PilotStatusQuery>,
+) -> HttpResponse {
+    let result = async {
+        if user.role != 1 {
+            return Err(ApiError::forbidden());
+        }
+        let client = pool.get().await?;
+        let candidate = lifecycle::candidate(&client, input.revision).await?;
+        let bound = lifecycle::bound_identity(&client, user.id, &candidate.settings.issuer)
+            .await?
+            .is_some();
+        Ok(json!({"bound":bound}))
+    }
+    .await;
+    response(&req, result)
 }
 
 #[derive(Deserialize)]

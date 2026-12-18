@@ -154,15 +154,18 @@ pub(super) async fn change_activation(
             provider.check(&settings.settings)?;
             secret(&tx, settings.secret_version, key).await?;
             let tested: bool = tx.query_one(
-                "SELECT EXISTS (SELECT 1 FROM oidc_invitation
-                 WHERE purpose='trial' AND revision=$1 AND secret_version=$2 AND completed_at IS NOT NULL)",
+                "SELECT EXISTS (SELECT 1 FROM oidc_invitation i
+                 JOIN oidc_identity b ON b.id=i.trial_identity_id AND b.revoked_at IS NULL
+                 JOIN users u ON u.id=b.user_id AND u.disabled_at IS NULL
+                      AND u.deleted_at IS NULL AND NOT u.limit_login AND u.role BETWEEN 1 AND 4
+                 WHERE i.purpose='trial' AND i.revision=$1 AND i.secret_version=$2 AND i.completed_at IS NOT NULL)",
                 &[&target, &settings.secret_version],
             ).await?.get(0);
             if !tested {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "oidc_trial_required",
-                    "此修订需要先完成试登",
+                    "请先绑定试点账户，并用已绑定的企业身份完成试登",
                 ));
             }
             let recovery: bool = tx.query_one(
@@ -248,22 +251,14 @@ pub(super) async fn invitation(
     }
     let candidate = candidate(&tx, revision).await?;
     trusted.check(&candidate.settings)?;
-    let id = Uuid::new_v4();
-    tx.execute(
-        "DELETE FROM oidc_login_transaction WHERE invitation_id IN
-         (SELECT id FROM oidc_invitation WHERE user_id=$1 AND purpose=$2 AND completed_at IS NULL)",
-        &[&user_id, &purpose],
-    )
-    .await?;
-    tx.execute(
-        "DELETE FROM oidc_invitation WHERE user_id=$1 AND purpose=$2 AND completed_at IS NULL",
-        &[&user_id, &purpose],
-    )
-    .await?;
-    tx.execute(
-        "INSERT INTO oidc_invitation(id,purpose,user_id,revision,secret_version) VALUES($1,$2,$3,$4,$5)",
-        &[&id, &purpose, &user_id, &revision, &candidate.secret_version],
-    ).await?;
+    if purpose == TRIAL
+        && bound_identity(&tx, user_id, &candidate.settings.issuer)
+            .await?
+            .is_none()
+    {
+        return Err(pilot_binding_required());
+    }
+    let id = create_local_invitation(&tx, &candidate, user_id, purpose, false).await?;
     event.metadata = json!({"revision":revision,"user_id":user_id});
     audit::write(&tx, context, &event.resource("user", user_id.to_string())).await?;
     tx.commit().await?;
@@ -272,18 +267,68 @@ pub(super) async fn invitation(
     )
 }
 
+pub(super) fn pilot_binding_required() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "oidc_pilot_binding_required",
+        "请先绑定试点企业身份",
+    )
+}
+
+pub(super) async fn create_local_invitation(
+    tx: &Transaction<'_>,
+    candidate: &Candidate,
+    user_id: i32,
+    purpose: &str,
+    started: bool,
+) -> Result<Uuid> {
+    let id = Uuid::new_v4();
+    tx.execute(
+        "DELETE FROM oidc_login_transaction WHERE invitation_id IN
+         (SELECT id FROM oidc_invitation WHERE user_id=$1 AND purpose=$2 AND revision=$3
+           AND active_generation IS NULL AND completed_at IS NULL)",
+        &[&user_id, &purpose, &candidate.revision],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM oidc_invitation WHERE user_id=$1 AND purpose=$2 AND revision=$3
+           AND active_generation IS NULL AND completed_at IS NULL",
+        &[&user_id, &purpose, &candidate.revision],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO oidc_invitation(id,purpose,user_id,revision,secret_version,started_at)
+         VALUES($1,$2,$3,$4,$5,CASE WHEN $6 THEN NOW() END)",
+        &[
+            &id,
+            &purpose,
+            &user_id,
+            &candidate.revision,
+            &candidate.secret_version,
+            &started,
+        ],
+    )
+    .await?;
+    Ok(id)
+}
+
 pub(super) async fn trial_status(pool: &Pool, id: Uuid) -> Result<Value> {
     let client = pool.get().await?;
     let row = client
         .query_opt(
-            "SELECT revision, started_at IS NOT NULL, completed_at IS NOT NULL, expires_at<=NOW()
+            "SELECT revision, started_at IS NOT NULL, completed_at IS NOT NULL, expires_at<=NOW(),
+                    trial_identity_id IS NOT NULL
          FROM oidc_invitation WHERE id=$1 AND purpose='trial'",
             &[&id],
         )
         .await?
         .ok_or_else(ApiError::missing)?;
     let state = if row.get::<_, bool>(2) {
-        "passed"
+        if row.get::<_, bool>(4) {
+            "passed"
+        } else {
+            "invalidated"
+        }
     } else if row.get::<_, bool>(3) {
         "expired"
     } else if row.get::<_, bool>(1) {
@@ -344,6 +389,12 @@ pub(super) async fn unbind(
             &[&user_id],
         )
         .await?;
+    tx.execute(
+        "UPDATE oidc_invitation t SET trial_identity_id=NULL FROM oidc_identity i
+         WHERE t.trial_identity_id=i.id AND i.user_id=$1",
+        &[&user_id],
+    )
+    .await?;
     let revoked = tx
         .execute(
             "UPDATE session s SET is_enable=FALSE,deleted_at=NOW() FROM oidc_identity i

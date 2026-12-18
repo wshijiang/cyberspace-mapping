@@ -280,13 +280,78 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         .batch_execute("UPDATE users SET enable_2fa=TRUE,totp_secret='fixture' WHERE id=1")
         .await
         .unwrap();
-    let invite = uuid::Uuid::new_v4();
-    client.execute("INSERT INTO oidc_invitation(id,purpose,user_id,revision,secret_version,started_at,completed_at) VALUES($1,'trial',1,3,3,NOW(),NOW())",&[&invite]).await.unwrap();
+    let trial = lifecycle::invitation(
+        &pool,
+        &provider,
+        1,
+        3,
+        lifecycle::TRIAL,
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(trial.code, "oidc_pilot_binding_required");
+    client
+        .execute(
+            "INSERT INTO oidc_identity(user_id,issuer,subject) VALUES(1,$1,'trial-subject')",
+            &[&issuer],
+        )
+        .await
+        .unwrap();
+    let trial = lifecycle::invitation(
+        &pool,
+        &provider,
+        1,
+        3,
+        lifecycle::TRIAL,
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+    let invite: uuid::Uuid = serde_json::from_value(trial["id"].clone()).unwrap();
     let state = "test-state";
     let proof = "test-browser-secret";
     let (nonce, tag, encrypted) =
         crate::identity::encrypt_data(&[b'a'; 43], &encryption_key(&key).unwrap()).unwrap();
     let ciphertext = [nonce, tag, encrypted].concat();
+    client
+        .execute(
+            "UPDATE oidc_invitation SET started_at=NOW() WHERE id=$1",
+            &[&invite],
+        )
+        .await
+        .unwrap();
+    client.execute(
+        "INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,nonce,encrypted_verifier,return_path,invitation_id,local_session_id)
+         VALUES($1,$2,3,'test-nonce',$3,'/setting/sso',$4,(SELECT id FROM session WHERE token='admin-session'))",
+        &[&openssl::sha::sha256(b"trial-state").to_vec(),&openssl::sha::sha256(proof.as_bytes()).to_vec(),&ciphertext,&invite],
+    ).await.unwrap();
+    let pending = browser::consume(&pool, &key, "trial-state", proof)
+        .await
+        .unwrap();
+    let identity = |subject: &str| provider::Identity {
+        subject: subject.into(),
+        username: "pilot".into(),
+        email: "pilot@example.invalid".into(),
+        sid: None,
+        auth_time: None,
+    };
+    assert_eq!(
+        browser::complete_invitation(&pool, &pending, invite, identity("unbound"), &context)
+            .await
+            .unwrap_err()
+            .code,
+        "oidc_pilot_binding_required"
+    );
+    browser::complete_invitation(&pool, &pending, invite, identity("trial-subject"), &context)
+        .await
+        .unwrap();
+    assert_eq!(
+        lifecycle::trial_status(&pool, invite).await.unwrap()["status"],
+        "passed"
+    );
     client.execute("INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,generation,nonce,encrypted_verifier,return_path)
                     VALUES ($1,$2,3,1,'test-nonce',$3,'/')", &[&openssl::sha::sha256(state.as_bytes()).to_vec(),&openssl::sha::sha256(proof.as_bytes()).to_vec(),&ciphertext]).await.unwrap();
     assert!(

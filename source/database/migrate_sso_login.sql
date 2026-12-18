@@ -37,8 +37,10 @@ CREATE TABLE IF NOT EXISTS oidc_invitation (
     completed_at TIMESTAMPTZ
 );
 ALTER TABLE oidc_invitation ADD COLUMN IF NOT EXISTS active_generation BIGINT;
+ALTER TABLE oidc_invitation ADD COLUMN IF NOT EXISTS trial_identity_id BIGINT REFERENCES oidc_identity(id);
 CREATE INDEX IF NOT EXISTS oidc_trial_success ON oidc_invitation(revision, secret_version, completed_at DESC)
     WHERE purpose = 'trial' AND completed_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS oidc_trial_identity ON oidc_invitation(trial_identity_id) WHERE trial_identity_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS oidc_invitation_pending ON oidc_invitation(user_id, purpose)
     WHERE completed_at IS NULL;
 CREATE INDEX IF NOT EXISTS oidc_invitation_expiry ON oidc_invitation(expires_at)

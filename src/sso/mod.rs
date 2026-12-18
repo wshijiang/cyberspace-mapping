@@ -126,8 +126,13 @@ async fn read(pool: &Pool) -> Result<Value> {
     let row = client
         .query_one(
             "SELECT r.document, r.revision, a.active_revision,
-                    EXISTS (SELECT 1 FROM oidc_invitation i WHERE i.purpose='trial'
-                            AND i.revision=r.revision AND i.completed_at IS NOT NULL) AS tested
+                    EXISTS (SELECT 1 FROM oidc_invitation i
+                            JOIN oidc_identity b ON b.id=i.trial_identity_id AND b.revoked_at IS NULL
+                            JOIN users u ON u.id=b.user_id AND u.disabled_at IS NULL
+                                 AND u.deleted_at IS NULL AND NOT u.limit_login AND u.role BETWEEN 1 AND 4
+                            WHERE i.purpose='trial' AND i.revision=r.revision
+                                 AND i.secret_version=(r.document->>'secret_version')::BIGINT
+                                 AND i.completed_at IS NOT NULL) AS tested
              FROM runtime_configuration r CROSS JOIN sso_activation a WHERE r.namespace=$1 AND a.singleton",
             &[&NAMESPACE],
         )

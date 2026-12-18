@@ -271,12 +271,98 @@ async fn invited_start(
         .await
     }
     .await;
+    local_start_response(&req, result)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PilotAction {
+    Bind,
+    Trial,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PilotInput {
+    revision: i64,
+    action: PilotAction,
+}
+
+pub(super) async fn pilot_start(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    provider: web::Data<Provider>,
+    config: web::Data<ServerConfig>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Json<PilotInput>,
+) -> HttpResponse {
+    let result = async {
+        limited(&pool, &req).await?;
+        let mut client = pool.get().await?;
+        let tx = client.transaction().await?;
+        let local_session = account_security::lock_oidc_verification(
+            &tx,
+            user.id,
+            &session.session,
+            Purpose::SsoConfiguration,
+            true,
+        )
+        .await?;
+        let (revision, _) = lifecycle::config_lock(&tx).await?;
+        if matches!(input.action, PilotAction::Bind) && input.revision != revision {
+            return Err(super::conflict());
+        }
+        let candidate = lifecycle::candidate(&tx, input.revision).await?;
+        provider.check(&candidate.settings)?;
+        let bound = lifecycle::bound_identity(&tx, user.id, &candidate.settings.issuer)
+            .await?
+            .is_some();
+        let purpose = match input.action {
+            PilotAction::Bind if !bound => BIND,
+            PilotAction::Bind => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "oidc_already_bound",
+                    "此账户已绑定企业身份",
+                ));
+            }
+            PilotAction::Trial if bound => TRIAL,
+            PilotAction::Trial => return Err(lifecycle::pilot_binding_required()),
+        };
+        let id =
+            lifecycle::create_local_invitation(&tx, &candidate, user.id, purpose, true).await?;
+        tx.commit().await?;
+        drop(client);
+        begin(
+            &pool,
+            &provider,
+            &config.encrypt_key,
+            StartTransaction {
+                candidate: &candidate,
+                generation: None,
+                return_path: "/setting/sso",
+                invitation: Some(id),
+                local_session: Some(local_session),
+                registration_invitation: None,
+            },
+        )
+        .await
+    }
+    .await;
+    local_start_response(&req, result)
+}
+
+fn local_start_response(
+    req: &HttpRequest,
+    result: Result<(String, Cookie<'static>)>,
+) -> HttpResponse {
     match result {
         Ok((url, cookie)) => HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "no-store"))
             .cookie(cookie)
             .json(json!({"data":{"url":url}})),
-        Err(error) => super::http::response(&req, Err(error)),
+        Err(error) => super::http::response(req, Err(error)),
     }
 }
 
@@ -324,6 +410,9 @@ async fn begin(
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
     ]);
+    if transaction.local_session.is_some() {
+        url.query_pairs_mut().append_pair("prompt", "login");
+    }
     Ok((url.into(), transaction_cookie(&state, browser, 300)))
 }
 
@@ -436,6 +525,8 @@ async fn callback(
                 complete_invitation(&pool, &pending, invitation, identity, &context).await?;
             let next = if purpose == TRIAL {
                 "/setting/sso?oidc=trial_passed"
+            } else if pending.return_path == "/setting/sso" {
+                "/setting/sso?oidc=pilot_bound"
             } else {
                 "/user/security?oidc=bound"
             };
@@ -488,7 +579,7 @@ async fn callback(
     }
 }
 
-async fn complete_invitation(
+pub(super) async fn complete_invitation(
     pool: &Pool,
     pending: &Pending,
     invitation: Uuid,
@@ -548,6 +639,15 @@ async fn complete_invitation(
         ).await?;
         "auth.oidc_bind"
     } else {
+        let identity_id: i64 = tx.query_opt(
+            "SELECT id FROM oidc_identity WHERE user_id=$1 AND issuer=$2 AND subject=$3 AND revoked_at IS NULL",
+            &[&user_id,&pending.candidate.settings.issuer,&identity.subject],
+        ).await?.ok_or_else(lifecycle::pilot_binding_required)?.get(0);
+        tx.execute(
+            "UPDATE oidc_invitation SET trial_identity_id=$2 WHERE id=$1",
+            &[&invitation, &identity_id],
+        )
+        .await?;
         "auth.oidc_trial"
     };
     let mut event = AuditEvent::anonymous("authentication", action, "success")
