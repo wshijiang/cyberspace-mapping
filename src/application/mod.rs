@@ -213,28 +213,33 @@ pub async fn run(args: Clis) -> io::Result<()> {
     .await
     .map_err(io::Error::other)?;
 
-    match db::init_database_table(&db_pool, &db_config.init_database_file).await {
-        Ok(_) => info!(target: "server::startup", "数据库结构初始化完成"),
-        Err(error_value) => {
-            let diagnostics = error_diagnostics(error_value.as_ref());
-            error!(
-                target: "server::startup",
-                event = "DatabaseStartupFailed",
-                operation = "initialize_database_schema",
-                error_kind = "database",
-                error_code = "database_schema_initialization_failed",
-                error_message = %diagnostics.error_message,
-                error_chain = %diagnostics.error_chain,
-                root_cause = %diagnostics.root_cause,
-                error_truncated = diagnostics.error_truncated,
-                retryable = false,
-                outcome = "process_stopping",
-                startup_stage = "schema_initialization",
-                "数据库结构初始化失败，服务即将终止"
-            );
-            panic!("初始化数据库错误：{}", diagnostics.error_chain);
+    // Running the full startup DDL on each management command can block live workers.
+    let sso_storage_ready = matches!(args.command, Some(config::ServerCommand::Sso { .. }))
+        && crate::sso::cli::storage_initialized(&db_pool).await?;
+    if !sso_storage_ready {
+        match db::init_database_table(&db_pool, &db_config.init_database_file).await {
+            Ok(_) => info!(target: "server::startup", "数据库结构初始化完成"),
+            Err(error_value) => {
+                let diagnostics = error_diagnostics(error_value.as_ref());
+                error!(
+                    target: "server::startup",
+                    event = "DatabaseStartupFailed",
+                    operation = "initialize_database_schema",
+                    error_kind = "database",
+                    error_code = "database_schema_initialization_failed",
+                    error_message = %diagnostics.error_message,
+                    error_chain = %diagnostics.error_chain,
+                    root_cause = %diagnostics.root_cause,
+                    error_truncated = diagnostics.error_truncated,
+                    retryable = false,
+                    outcome = "process_stopping",
+                    startup_stage = "schema_initialization",
+                    "数据库结构初始化失败，服务即将终止"
+                );
+                panic!("初始化数据库错误：{}", diagnostics.error_chain);
+            }
         }
-    };
+    }
     if args.command.is_none() {
         crate::service_products::management::initialize(
             &db_pool,

@@ -60,10 +60,12 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     for sql in [
         include_str!("../../source/database/init.sql"),
         include_str!("../../source/database/migrate_open_api.sql"),
-        MIGRATION,
     ] {
         client.batch_execute(sql).await.unwrap();
     }
+    assert!(!cli::storage_initialized(&pool).await.unwrap());
+    client.batch_execute(MIGRATION).await.unwrap();
+    assert!(cli::storage_initialized(&pool).await.unwrap());
     let password_hash = crate::identity::generate_hash_password(
         PASSWORD,
         crate::config::PasswordHashConfig { m: 1, t: 1, p: 1 },

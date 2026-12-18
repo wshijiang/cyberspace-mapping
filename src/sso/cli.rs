@@ -69,6 +69,15 @@ pub enum Command {
     History,
 }
 
+pub(crate) async fn storage_initialized(pool: &Pool) -> io::Result<bool> {
+    let client = pool.get().await.map_err(io::Error::other)?;
+    let row = client
+        .query_one("SELECT to_regclass('sso_client_secret') IS NOT NULL", &[])
+        .await
+        .map_err(io::Error::other)?;
+    Ok(row.get(0))
+}
+
 pub(crate) async fn execute(
     pool: &Pool,
     command: &Command,
