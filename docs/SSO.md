@@ -1,6 +1,6 @@
 # 企业单点登录（SSO）
 
-控制台支持企业 OIDC 与本地账号并行登录。部署初始状态为关闭。管理员可预先保存配置、验证身份提供方连接、试登并选择启用。企业身份需要显式绑定已有的本地账号，本地账号的角色、登录 IP 白名单和已启用的 TOTP 继续决定访问权限。
+控制台支持企业 OIDC 与本地账号并行登录。部署初始状态为关闭。管理员可以选择自动注册或邀请注册。在 IdP 客户端开放 `openid`、`profile` 和 `email`，并确认 ID Token 包含 `sub`、`preferred_username`、`email` 和值为 `true` 的 `email_verified`。系统以签发者和 `sub` 关联企业身份，为新账户分配本地用户 ID。
 
 ## 批准部署地址
 
@@ -19,11 +19,11 @@ ca_certificate_file = ""
 ## 在控制台准备草稿
 
 1. 以管理员身份打开「设置 → 单点登录」并填写下表字段。
-2. 填写变更原因，点击「保存草稿」。按提示输入当前密码，并在账号已启用双因素认证时输入验证码。
+2. 填写变更原因，点击「保存草稿」。需要重新验证时，使用密码或选择当前账户可用的验证码。
 3. 在「客户端密钥」中填写新密钥和变更原因，点击「保存密钥」。页面显示密钥版本号。
 4. 点击「本地校验」检查已保存草稿的格式和密钥能否解密。点击「修订历史」查看最近 50 个修订。
-5. 点击「连接校验」，确认部署地址、Discovery、S256 与 JWKS。发起试登并完成本地验证以及 IdP 浏览器登录。试登成功后，在「登录入口」填写变更原因并点击「启用 SSO」。启用过程检查是否有至少一个配置了本地 TOTP 的恢复管理员。
-6. 在「用户管理 → 企业身份」为选定用户创建一次性绑定邀请。用户用自己的本地账号登录，打开链接，重新验证身份后前往 IdP。绑定后的用户可从登录页选择企业单点登录。
+5. 点击「连接校验」，确认部署地址、Discovery、S256 与 JWKS。点击「绑定试点身份」，在 IdP 选择将用于试登的企业账户。
+6. 回到「单点登录」，点击「发起试登」并使用刚绑定的企业身份。如果成功，在「登录入口」填写变更原因并点击「启用 SSO」。系统会检查试点绑定仍然有效，并确认至少有一个启用了本地 TOTP 的恢复管理员。
 
 本地校验通过表示草稿格式正确且密钥可解密。校验过程完全在本地执行，IdP 的配置及回调须在试登阶段验证。
 
@@ -36,8 +36,18 @@ ca_certificate_file = ""
 | `redirect_uri` | 完整的 HTTPS 回调地址，路径固定为 `/api/auth/oidc/callback`。 |
 | `web_origin` | 浏览器访问控制台的 HTTPS 来源，填写协议、主机和可选端口。 |
 | `session_ttl_seconds` | 拟用于 SSO 会话的时长上限，可填 60 至 28800 秒。 |
+| `registration_mode` | `invitation` 为默认模式，`automatic` 允许用户首次 SSO 登录时自动注册。 |
 
 `issuer` 和 `redirect_uri` 禁止携带用户名、密码、查询串和片段。`web_origin` 示例为 `https://console.example.com`。修改 issuer 或客户端 ID 后，需要为新草稿重新设置密钥。
+
+## 注册、绑定和账户安全
+
+- **自动注册**。新用户从登录页进入企业单点登录。IdP 验证通过后，系统使用企业用户名和已验证的邮箱创建只读账户。用户名或邮箱与现有账户冲突时，用户可以先登录现有账户并绑定企业身份。
+- **邀请注册**。在「设置 → 单点登录 → 邀请新用户注册」输入受邀人的邮箱并生成链接。链接有效期为 15 分钟，受邀人必须使用同一已验证邮箱的企业身份。首次成功注册时链接即失效。自动注册模式也可以生成注册邀请。
+- **已有账户**。用户可在「用户 → 安全设置」验证当前身份并绑定企业账户。管理员也可在「用户管理 → 企业身份」为已有用户创建绑定邀请。绑定后仍按本地角色、登录 IP 白名单和已启用的 TOTP 检查登录。
+- **SSO 创建的账户**。这些账户不能使用本地密码登录或自行设置密码。绑定 TOTP 时，先用账户邮箱收到的验证码验证身份，再扫描认证器二维码并输入认证器验证码确认绑定。
+
+邮件验证码复用系统邮件通道，发送到当前账户邮箱。验证码有效期为 5 分钟，且仅能在发起请求的会话和验证用途下使用一次。配置 SMTP 后可在「用户 → 安全设置」验证收信。
 
 ## 使用服务端 CLI
 
@@ -53,7 +63,8 @@ ca_certificate_file = ""
   "client_authentication": "client_secret_basic",
   "redirect_uri": "https://console.example.com/api/auth/oidc/callback",
   "web_origin": "https://console.example.com",
-  "session_ttl_seconds": 28800
+  "session_ttl_seconds": 28800,
+  "registration_mode": "invitation"
 }
 ```
 
@@ -71,6 +82,8 @@ cyberspace-mapping-server --config ./config.toml sso history
 
 ```sh
 cyberspace-mapping-server --config ./config.toml sso validate --probe
+cyberspace-mapping-server --config ./config.toml sso user invite local-admin --revision 3
+# 试点管理员先打开绑定链接并完成企业身份绑定，再执行试登。
 cyberspace-mapping-server --config ./config.toml sso test start --revision 3 --user local-admin
 cyberspace-mapping-server --config ./config.toml sso activate --revision 3 --expected-revision 3 --reason '试登通过'
 cyberspace-mapping-server --config ./config.toml sso user invite example-user --revision 3
@@ -92,6 +105,9 @@ cyberspace-mapping-server --config ./config.toml sso disable --expected-revision
 | `GET /api/config/sso/revisions` | 按修订号倒序读取最近 50 个修订 | — |
 | `POST /api/config/sso/test` | 创建试登邀请 | `revision`、可选 `user_id` |
 | `GET /api/config/sso/test/{id}` | 查询试登状态 | — |
+| `GET /api/config/sso/pilot` | 读取当前管理员是否已绑定指定修订的身份提供方 | `revision` |
+| `POST /api/config/sso/pilot` | 直接启动试点绑定或试登 | `revision`、`action`（`bind` 或 `trial`） |
+| `POST /api/config/sso/registration-invitations` | 为新用户生成注册邀请 | `email`、`active_revision` |
 | `POST /api/config/sso/activate` 或 `/api/config/sso/rollback` | 激活或回滚 | `revision`、`expected_revision`、`change_reason` |
 | `POST /api/config/sso/disable` | 暂停新登录 | `expected_revision`、`change_reason` |
 | `GET`、`POST`、`DELETE /api/admin/users/{user_id}/oidc-binding` | 查看、邀请或解除企业身份绑定 | 创建邀请时填写 `revision` |
@@ -103,6 +119,8 @@ Web 和 CLI 共用 PostgreSQL 中的草稿及历史。每次写入在同一事�
 | 现象 | 处理方式 |
 | --- | --- |
 | 保存返回 `409` 或 CLI 提示修订冲突 | 重新读取草稿，核对他人修改后，用最新修订号重新提交。 |
-| Web 提示需要重新验证身份 | 使用当前管理员会话完成密码及已启用的双因素验证后重试。 |
+| Web 提示需要重新验证身份 | 使用当前密码或选择已启用的 2FA、邮件验证码中的一种方式。 |
+| IdP 登录成功后，控制台提示身份资料不完整 | 确认客户端已获准请求 `profile` 和 `email`，且 ID Token 返回用户名及已验证邮箱。 |
+| 邮件验证码发送失败 | 在系统邮件设置检查 SMTP 发件配置并测试连通性。 |
 | 校验提示需先配置客户端密钥 | 先保存当前草稿，再单独写入密钥。Issuer 或客户端 ID 变更后也需要这一步。 |
 | 草稿存在但校验提示服务暂不可用 | 检查数据库连通性，以及 CLI 和 Web 的 `server.encrypt_key` 是否与写入密钥时使用的值一致。 |
