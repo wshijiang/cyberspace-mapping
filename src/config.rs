@@ -2993,6 +2993,11 @@ pub enum ConfigSource {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCommand {
+    /// 管理单点登录草稿（仅需 PostgreSQL）
+    Sso {
+        #[command(subcommand)]
+        command: crate::sso::cli::Command,
+    },
     /// 管理前端部署拓扑
     Frontend {
         #[command(subcommand)]

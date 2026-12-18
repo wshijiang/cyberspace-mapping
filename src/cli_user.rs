@@ -34,6 +34,9 @@ pub(crate) async fn execute(
     frontend: (&crate::frontend_deployment::Overrides, &'static str),
 ) -> CliResult {
     match command {
+        ServerCommand::Sso { command } => {
+            crate::sso::cli::execute(pool, command, encrypt_key).await
+        }
         ServerCommand::Frontend { command } => {
             crate::frontend_deployment::execute(pool, command, frontend.0, frontend.1)
                 .await

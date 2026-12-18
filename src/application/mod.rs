@@ -2,7 +2,7 @@
 pub mod background;
 use actix_web::{App, HttpMessage, HttpServer, dev::Service, http::header, web};
 use core::panic;
-use std::io;
+use std::io::{self, IsTerminal};
 use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
 use tracing::{Instrument, error, info};
 
@@ -106,13 +106,25 @@ pub async fn run(args: Clis) -> io::Result<()> {
         _ => LogRollingMode::Never,
     };
     let log_debug_mode = args.debug_model;
-    let _guard = logs::init::init(
-        &config.log.directory,
-        &config.log.file_name,
-        &log_file_rolling,
-        &log_debug_mode,
-        args.terminal_verbose,
-    );
+    let _guard = if matches!(args.command, Some(config::ServerCommand::Sso { .. })) {
+        logs::init::init_with_console(
+            &config.log.directory,
+            &config.log.file_name,
+            &log_file_rolling,
+            &log_debug_mode,
+            args.terminal_verbose,
+            io::stderr,
+            io::stderr().is_terminal(),
+        )
+    } else {
+        logs::init::init(
+            &config.log.directory,
+            &config.log.file_name,
+            &log_file_rolling,
+            &log_debug_mode,
+            args.terminal_verbose,
+        )
+    };
     info!(target: "server::startup", config_source = ?args.config_source, "启动配置已加载");
     info!(
         target: "server::startup",

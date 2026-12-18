@@ -9,6 +9,26 @@ pub fn init(
     log_debug_mode: &bool,
     terminal_verbose: bool,
 ) -> tracing_appender::non_blocking::WorkerGuard {
+    init_with_console(
+        log_directory,
+        log_file_name,
+        log_file_rolling,
+        log_debug_mode,
+        terminal_verbose,
+        std::io::stdout,
+        std::io::stdout().is_terminal(),
+    )
+}
+
+pub(crate) fn init_with_console<W: std::io::Write + 'static>(
+    log_directory: impl AsRef<Path>,
+    log_file_name: impl AsRef<Path>,
+    log_file_rolling: &LogRollingMode,
+    log_debug_mode: &bool,
+    terminal_verbose: bool,
+    console: impl Fn() -> W + Send + Sync + 'static,
+    ansi: bool,
+) -> tracing_appender::non_blocking::WorkerGuard {
     let file_appender = log_file_rolling.build(log_directory, log_file_name);
     let (nb, guard) = tracing_appender::non_blocking(file_appender);
 
@@ -23,9 +43,9 @@ pub fn init(
 
     let console_layer = fmt::layer()
         .compact()
-        .with_writer(std::io::stdout)
+        .with_writer(console)
         .with_timer(ConsoleTime)
-        .with_ansi(std::io::stdout().is_terminal())
+        .with_ansi(ansi)
         .with_target(*log_debug_mode)
         .with_line_number(*log_debug_mode)
         .with_file(*log_debug_mode)

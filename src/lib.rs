@@ -33,6 +33,7 @@ pub mod login_allowlist;
 pub mod logs;
 pub mod mail_template;
 pub mod maxmind;
+mod sso;
 pub use nm_module_runtime as module_runtime;
 pub mod monitor;
 pub mod network_proxy;

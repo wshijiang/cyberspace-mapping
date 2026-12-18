@@ -59,6 +59,7 @@ fn reports(cfg: &mut web::ServiceConfig) {
 
 fn identity(cfg: &mut web::ServiceConfig) {
     cfg.configure(crate::human_verification::configure);
+    cfg.configure(crate::sso::http::configure);
     cfg.service(
         web::resource("/api/login")
             .app_data(web::JsonConfig::default().limit(crate::human_verification::LOGIN_BODY_LIMIT))

@@ -46,6 +46,7 @@ const SPA_ROUTES: &[&str] = &[
     "/setting/runtime",
     "/setting/frontend-deployment",
     "/setting/human-verification",
+    "/setting/sso",
     "/setting/mail-templates",
     "/setting/notifications",
     "/setting/notification-templates",

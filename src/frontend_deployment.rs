@@ -87,7 +87,7 @@ impl Settings {
     }
 }
 
-fn validate_origin(value: &str) -> Result<(), String> {
+pub(crate) fn validate_origin(value: &str) -> Result<(), String> {
     if value.len() <= 512
         && reqwest::Url::parse(value).is_ok_and(|url| {
             url.scheme() == "https"

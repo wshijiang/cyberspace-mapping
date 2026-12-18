@@ -14,6 +14,7 @@ use crate::open_api::{ApiError, Result};
 pub(crate) enum Purpose {
     TotpBinding,
     ProfileUpdate,
+    SsoConfiguration,
 }
 
 impl Purpose {
@@ -21,6 +22,7 @@ impl Purpose {
         match self {
             Self::TotpBinding => "account_binding_verified_until",
             Self::ProfileUpdate => "account_profile_verified_until",
+            Self::SsoConfiguration => "sso_configuration_verified_until",
         }
     }
 
@@ -28,6 +30,7 @@ impl Purpose {
         match self {
             Self::TotpBinding => "totp_binding",
             Self::ProfileUpdate => "profile_update",
+            Self::SsoConfiguration => "sso_configuration",
         }
     }
 }
@@ -75,7 +78,7 @@ fn step_up_required() -> ApiError {
 
 async fn lock_account(tx: &Transaction<'_>, user_id: i32) -> Result<Row> {
     tx.query_opt(
-        "SELECT username, password, email, enable_2fa, totp_secret, totp_last_step
+        "SELECT username, password, email, enable_2fa, totp_secret, totp_last_step, role
          FROM users WHERE id=$1 AND disabled_at IS NULL AND deleted_at IS NULL
            AND NOT limit_login AND role BETWEEN 1 AND 4 FOR UPDATE",
         &[&user_id],
@@ -117,6 +120,24 @@ pub(crate) async fn require_recent(
              AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000",
             purpose.column()
         ),
+        &[&token, &user_id],
+    ).await?;
+    permitted.ok_or_else(step_up_required)?;
+    Ok(())
+}
+
+pub(crate) async fn require_sso_admin(
+    tx: &Transaction<'_>,
+    user_id: i32,
+    token: &str,
+) -> Result<()> {
+    if lock_account(tx, user_id).await?.get::<_, i32>("role") != 1 {
+        return Err(ApiError::forbidden());
+    }
+    let permitted = tx.query_opt(
+        "SELECT id FROM session WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
+         AND totp_verify_successful AND sso_configuration_verified_until>clock_timestamp()
+         AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000 FOR UPDATE",
         &[&token, &user_id],
     ).await?;
     permitted.ok_or_else(step_up_required)?;

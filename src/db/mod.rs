@@ -296,6 +296,9 @@ pub async fn init_database_table(
         ))
         .await?;
     transaction
+        .batch_execute(include_str!("../../source/database/migrate_sso.sql"))
+        .await?;
+    transaction
         .batch_execute(include_str!(
             "../../source/database/migrate_notifications.sql"
         ))

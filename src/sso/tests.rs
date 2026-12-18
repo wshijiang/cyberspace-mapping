@@ -1,0 +1,257 @@
+use super::*;
+use actix_web::{App, cookie::Cookie, test as http_test, web};
+
+const SETTINGS: &str = r#"{
+    "display_name": "Enterprise SSO",
+    "issuer": "https://idp.example.com/tenant",
+    "client_id": "console",
+    "client_authentication": "client_secret_basic",
+    "redirect_uri": "https://console.example.com/api/auth/oidc/callback",
+    "web_origin": "https://console.example.com",
+    "session_ttl_seconds": 28800
+}"#;
+
+#[test]
+fn accepts_exact_https_endpoints_and_rejects_ambiguous_urls() {
+    let settings: Settings = serde_json::from_str(SETTINGS).unwrap();
+    settings.validate().unwrap();
+    assert!(https_url("https://idp.example.com").is_some());
+    for value in [
+        "http://idp.example.com",
+        "https://idp.example.com?",
+        "https://idp.example.com#",
+        "https://*.example.com",
+        "https://user@idp.example.com",
+        "https://idp.example.com:443",
+        "https://idp.example.com/a/../tenant",
+    ] {
+        assert!(https_url(value).is_none(), "{value}");
+    }
+    let mut settings = settings;
+    settings.redirect_uri.push('/');
+    assert!(settings.validate().is_err());
+}
+
+#[actix_web::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
+    const MIGRATION: &str = include_str!("../../source/database/migrate_sso.sql");
+    const PASSWORD: &str = "fixture-password";
+    const SECRET: &str = "fixture-client-secret";
+    let key = openssl::base64::encode_block(&[11; 32]);
+    let mut config: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let schema = format!("sso_test_{}", uuid::Uuid::new_v4().simple());
+    config.options(format!("-c search_path={schema} -c timezone=UTC"));
+    let pool = Pool::builder(deadpool_postgres::Manager::new(
+        config,
+        tokio_postgres::NoTls,
+    ))
+    .max_size(8)
+    .build()
+    .unwrap();
+    let client = pool.get().await.unwrap();
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("../../source/database/init.sql"),
+        include_str!("../../source/database/migrate_open_api.sql"),
+        MIGRATION,
+    ] {
+        client.batch_execute(sql).await.unwrap();
+    }
+    let password_hash = crate::identity::generate_hash_password(
+        PASSWORD,
+        crate::config::PasswordHashConfig { m: 1, t: 1, p: 1 },
+    )
+    .unwrap();
+    client.execute(
+        "INSERT INTO users(id,username,password,role) VALUES(1,'sso-admin',$1,1),(2,'sso-member',$1,2)",
+        &[&password_hash],
+    ).await.unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful)
+         VALUES(1,'admin-session','admin-csrf',TRUE),(2,'member-session','member-csrf',TRUE)",
+        )
+        .await
+        .unwrap();
+
+    let app = http_test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool.clone()))
+            .app_data(web::Data::new(crate::config::ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                encrypt_key: key.clone(),
+                max_body_size: 1024 * 1024,
+            }))
+            .configure(crate::http::configure)
+            .wrap(crate::middlewares::csrfmiddleware::CsrfMiddleware)
+            .wrap(crate::middlewares::smiddleware::AuthMiddleware)
+            .wrap(crate::api_response::ApiErrorMiddleware),
+    )
+    .await;
+    let path = "/api/config/sso";
+    let admin = |request: http_test::TestRequest| {
+        request
+            .cookie(Cookie::new("session", "admin-session"))
+            .insert_header(("X-CSRF-Token", "admin-csrf"))
+    };
+    let settings: Value = serde_json::from_str(SETTINGS).unwrap();
+    let payload = json!({"document":settings,"expected_revision":1,"change_reason":"SSO fixture"});
+    let get =
+        http_test::call_service(&app, http_test::TestRequest::get().uri(path).to_request()).await;
+    assert_eq!(get.status(), StatusCode::UNAUTHORIZED);
+    let get = http_test::call_service(
+        &app,
+        http_test::TestRequest::get()
+            .uri(path)
+            .cookie(Cookie::new("session", "member-session"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get.status(), StatusCode::FORBIDDEN);
+    let response = http_test::call_service(
+        &app,
+        http_test::TestRequest::put()
+            .uri(path)
+            .cookie(Cookie::new("session", "admin-session"))
+            .set_json(&payload)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri(path))
+            .set_json(&payload)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let denied: Value = http_test::read_body_json(response).await;
+    assert_eq!(denied["code"], "step_up_required");
+    let response = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::post().uri("/api/user/security/verify"))
+            .set_json(json!({"purpose":"sso_configuration", "password":PASSWORD}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri(path))
+            .set_json(&payload)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stale = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri(path))
+            .set_json(&payload)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(read(&pool).await.unwrap()["revision"], 2);
+
+    let revision = |expected_revision| Revision {
+        expected_revision,
+        change_reason: "CLI test".into(),
+    };
+    let context = AuditContext::cli("sso secret set");
+    let (first, second) = tokio::join!(
+        save(
+            &pool,
+            revision(2),
+            Change::Secret(SECRET.into()),
+            &key,
+            Actor::Cli,
+            &context
+        ),
+        save(
+            &pool,
+            revision(2),
+            Change::Secret(SECRET.into()),
+            &key,
+            Actor::Cli,
+            &context
+        ),
+    );
+    let (saved, error) = match (first, second) {
+        (Ok(saved), Err(error)) | (Err(error), Ok(saved)) => (saved, error),
+        results => panic!("expected one commit and one conflict: {results:?}"),
+    };
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(saved["draft"]["secret_version"], 3);
+    assert!(saved["active_revision"].is_null());
+    assert!(!saved.to_string().contains(SECRET));
+    let get = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::get().uri(path)).to_request(),
+    )
+    .await;
+    let body: Value = http_test::read_body_json(get).await;
+    assert_eq!(body["data"], saved);
+    assert_eq!(
+        validate(&pool, None, &key).await.unwrap()["secret_version"],
+        3
+    );
+    assert!(
+        validate(&pool, None, &openssl::base64::encode_block(&[12; 32]))
+            .await
+            .is_err()
+    );
+    let mut next: Settings = serde_json::from_str(SETTINGS).unwrap();
+    next.issuer.push_str("/new");
+    let changed = save(
+        &pool,
+        revision(3),
+        Change::Settings(next),
+        &key,
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+    assert!(changed["draft"]["secret_version"].is_null());
+    assert_eq!(
+        validate(&pool, Some(3), &key).await.unwrap()["secret_version"],
+        3
+    );
+
+    client.batch_execute(MIGRATION).await.unwrap();
+    let history = history(&pool).await.unwrap();
+    assert_eq!(history["revisions"].as_array().unwrap().len(), 4);
+    assert!(!history.to_string().contains(SECRET));
+    let ciphertext: Vec<u8> = client
+        .query_one("SELECT ciphertext FROM sso_client_secret", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        !ciphertext
+            .windows(SECRET.len())
+            .any(|window| window == SECRET.as_bytes())
+    );
+    let audit_count: i64 = client
+        .query_one(
+            "SELECT count(*) FROM audit_event WHERE action='config.sso.update'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(audit_count, 3);
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
