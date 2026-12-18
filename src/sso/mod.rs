@@ -14,6 +14,7 @@ pub(crate) mod cli;
 pub(crate) mod http;
 mod lifecycle;
 pub(crate) mod provider;
+mod registration;
 
 pub(crate) const LOGIN_SCHEMA: &str = include_str!("../../source/database/migrate_sso_login.sql");
 
@@ -28,6 +29,14 @@ enum ClientAuthentication {
     ClientSecretPost,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RegistrationMode {
+    #[default]
+    Invitation,
+    Automatic,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
@@ -38,6 +47,8 @@ struct Settings {
     redirect_uri: String,
     web_origin: String,
     session_ttl_seconds: u32,
+    #[serde(default)]
+    registration_mode: RegistrationMode,
 }
 
 impl Settings {

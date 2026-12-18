@@ -435,10 +435,11 @@ async fn verification_methods(
     req: HttpRequest,
     pool: web::Data<Pool>,
     user: UserBaseI,
+    input: web::Query<EmailVerificationRequest>,
 ) -> HttpResponse {
     crate::open_api::response(
         &req,
-        account_security::verification_methods(&pool, user.id).await,
+        account_security::verification_methods(&pool, user.id, input.purpose).await,
     )
 }
 
@@ -990,7 +991,7 @@ async fn change_password_h(
     };
     let row = match transaction
         .query_opt(
-            "SELECT password FROM users WHERE id = $1 AND role IN (1, 2, 3, 4) FOR UPDATE;",
+            "SELECT password,sso_only FROM users WHERE id = $1 AND role IN (1, 2, 3, 4) FOR UPDATE;",
             &[&user_base_i.id],
         )
         .await
@@ -1015,6 +1016,10 @@ async fn change_password_h(
             "message": "未找到当前用户"
         }));
     };
+    if row.get::<_, bool>("sso_only") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success":false,"message":"企业账户不允许修改本地密码"}));
+    }
     let password_hash: String = row.get("password");
     if !verify_password(current_password, &password_hash) {
         return HttpResponse::BadRequest().json(json!({

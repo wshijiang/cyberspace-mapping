@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS oidc_identity (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS oidc_identity_user_issuer_active
     ON oidc_identity(user_id, issuer) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS users_oidc_email_lookup ON users(lower(email)) WHERE email IS NOT NULL;
 
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_identity_id BIGINT REFERENCES oidc_identity(id);
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_sid TEXT;

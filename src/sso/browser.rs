@@ -276,7 +276,7 @@ async fn begin(
         ("redirect_uri", settings.redirect_uri.as_str()),
         ("response_type", "code"),
         ("response_mode", "query"),
-        ("scope", "openid"),
+        ("scope", "openid profile email"),
         ("state", &state),
         ("nonce", &nonce),
         ("code_challenge", &challenge),
@@ -513,29 +513,41 @@ async fn make_session(
 ) -> Result<LocalLogin> {
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
-    let row = tx.query_opt(
-        "SELECT u.id,u.username,u.enable_2fa,i.id AS identity_id FROM oidc_identity i JOIN users u ON u.id=i.user_id
-         WHERE i.issuer=$1 AND i.subject=$2 AND i.revoked_at IS NULL
-           AND u.role BETWEEN 1 AND 4 AND NOT u.limit_login AND u.disabled_at IS NULL AND u.deleted_at IS NULL
-         FOR UPDATE OF u",
-        &[&pending.candidate.settings.issuer,&identity.subject],
-    ).await?.ok_or_else(denied)?;
-    let user_id: i32 = row.get("id");
-    let identity_id: i64 = row.get("identity_id");
+    let issuer = &pending.candidate.settings.issuer;
+    if pending.candidate.settings.registration_mode == super::RegistrationMode::Automatic {
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1371952461))",
+            &[&format!("{issuer}\n{}", identity.subject)],
+        )
+        .await?;
+    }
+    let account = super::registration::linked_account(&tx, issuer, &identity.subject).await?;
     lifecycle::config_lock(&tx).await?;
     let active = lifecycle::active(&tx).await?.ok_or_else(denied)?;
     if Some(active.generation) != pending.generation
         || active.candidate.revision != pending.candidate.revision
-        || tx
-            .query_opt(
-                "SELECT id FROM oidc_identity WHERE id=$1 AND revoked_at IS NULL",
-                &[&identity_id],
-            )
-            .await?
-            .is_none()
     {
         return Err(denied());
     }
+    let account = if let Some(account) = account {
+        if tx
+            .query_opt(
+                "SELECT id FROM oidc_identity WHERE id=$1 AND revoked_at IS NULL",
+                &[&account.identity_id],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(denied());
+        }
+        account
+    } else if active.candidate.settings.registration_mode == super::RegistrationMode::Automatic {
+        super::registration::provision(&tx, issuer, &identity, context).await?
+    } else {
+        return Err(denied());
+    };
+    let user_id = account.id;
+    let identity_id = account.identity_id;
     let policy = crate::login_allowlist::read_policy(&tx, user_id, false)
         .await
         .map_err(|_| denied())?
@@ -552,8 +564,8 @@ async fn make_session(
         .await
         .map_err(|_| ApiError::unavailable())?
         .min(pending.candidate.settings.session_ttl_seconds as i32);
-    let username: String = row.get("username");
-    let totp: bool = row.get("enable_2fa");
+    let username = account.username;
+    let totp = account.totp;
     let (session, csrf) = crate::login::create_session_material(ttl, &username)
         .map_err(|_| ApiError::unavailable())?;
     insert_session(

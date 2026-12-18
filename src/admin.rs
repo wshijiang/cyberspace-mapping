@@ -1109,6 +1109,7 @@ pub struct UserInfo {
     pub username: String,
     pub role: i32,
     pub email: Option<String>,
+    pub sso_only: bool,
     pub create_time: i64,
     pub limit_login: bool,
     pub limit_at: Option<i64>,
@@ -1127,6 +1128,7 @@ impl Default for UserInfo {
             username: String::new(),
             role: -1,
             email: None,
+            sso_only: false,
             create_time: -1,
             limit_login: true,
             limit_at: None,
@@ -1151,7 +1153,7 @@ pub async fn get_user_info(
     pool: &deadpool_postgres::Pool,
 ) -> Result<Vec<UserInfo>, Box<dyn std::error::Error>> {
     const USER_SELECT_S: &str = "SELECT \
-            id, username, role, email, create_time, limit_login, limit_at, limit_time, \
+            id, username, role, email, sso_only, create_time, limit_login, limit_at, limit_time, \
             enable_2fa, last_login_at, last_login_ip, login_error_count, last_error_at \
         FROM users";
 

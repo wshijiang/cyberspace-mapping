@@ -52,7 +52,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     .max_size(8)
     .build()
     .unwrap();
-    let client = pool.get().await.unwrap();
+    let mut client = pool.get().await.unwrap();
     client
         .batch_execute(&format!("CREATE SCHEMA {schema}"))
         .await
@@ -60,6 +60,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     for sql in [
         include_str!("../../source/database/init.sql"),
         include_str!("../../source/database/migrate_open_api.sql"),
+        include_str!("../../source/database/migrate_account_security.sql"),
     ] {
         client.batch_execute(sql).await.unwrap();
     }
@@ -255,6 +256,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     assert_eq!(audit_count, 3);
 
     let settings: Settings = serde_json::from_str(SETTINGS).unwrap();
+    let issuer = settings.issuer.clone();
     let provider = provider::Provider::new(provider::TrustConfig {
         issuer: settings.issuer,
         web_origin: settings.web_origin.clone(),
@@ -310,6 +312,73 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     .unwrap();
     assert_eq!(enabled["revision"], 5);
     assert_eq!(enabled["active_revision"], 3);
+    client
+        .batch_execute(
+            "SELECT setval(pg_get_serial_sequence('users','id'),(SELECT max(id) FROM users))",
+        )
+        .await
+        .unwrap();
+    let identity = provider::Identity {
+        subject: "99999".into(),
+        username: "provisioned".into(),
+        email: "provisioned@example.invalid".into(),
+        sid: None,
+        auth_time: None,
+    };
+    let tx = client.transaction().await.unwrap();
+    lifecycle::config_lock(&tx).await.unwrap();
+    let account = registration::provision(&tx, &issuer, &identity, &context)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let user = client
+        .query_one(
+            "SELECT username,email,password,role,sso_only FROM users WHERE id=$1",
+            &[&account.id],
+        )
+        .await
+        .unwrap();
+    assert_ne!(account.id.to_string(), identity.subject);
+    assert_eq!(user.get::<_, &str>("username"), identity.username);
+    assert_eq!(user.get::<_, &str>("email"), identity.email);
+    assert_eq!(user.get::<_, &str>("password"), "1");
+    assert_eq!(user.get::<_, i32>("role"), crate::access::READ_ONLY);
+    assert!(user.get::<_, bool>("sso_only"));
+    client
+        .execute(
+            "UPDATE users SET password=$1,enable_2fa=TRUE,totp_secret='fixture' WHERE id=$2",
+            &[&password_hash, &account.id],
+        )
+        .await
+        .unwrap();
+    assert!(
+        crate::identity::get_password_and_id_from_database(&pool, &identity.username)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let methods = crate::account_security::verification_methods(
+        &pool,
+        account.id,
+        Some(crate::account_security::Purpose::TotpBinding),
+    )
+    .await
+    .unwrap();
+    assert_eq!(methods, json!({"password":false,"totp":false,"email":true}));
+    let tx = client.transaction().await.unwrap();
+    lifecycle::config_lock(&tx).await.unwrap();
+    let mut identity = identity;
+    identity.subject = "different".into();
+    identity.username = "different".into();
+    assert_eq!(
+        registration::provision(&tx, &issuer, &identity, &context)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "oidc_account_conflict"
+    );
+    tx.rollback().await.unwrap();
     let disabled = lifecycle::change_activation(
         &pool,
         &provider,

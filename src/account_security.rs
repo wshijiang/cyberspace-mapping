@@ -11,7 +11,7 @@ use crate::open_api::{ApiError, Result};
 
 pub(crate) mod email;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
     TotpBinding,
@@ -99,7 +99,7 @@ fn step_up_required() -> ApiError {
 
 async fn lock_account(tx: &Transaction<'_>, user_id: i32) -> Result<Row> {
     tx.query_opt(
-        "SELECT username, password, email, enable_2fa, totp_secret, totp_last_step, role
+        "SELECT username, password, email, enable_2fa, totp_secret, totp_last_step, role, sso_only
          FROM users WHERE id=$1 AND disabled_at IS NULL AND deleted_at IS NULL
            AND NOT limit_login AND role BETWEEN 1 AND 4 FOR UPDATE",
         &[&user_id],
@@ -127,20 +127,27 @@ async fn lock_session(
     .ok_or_else(session_ineligible)
 }
 
-pub(crate) async fn verification_methods(pool: &Pool, user_id: i32) -> Result<serde_json::Value> {
+pub(crate) async fn verification_methods(
+    pool: &Pool,
+    user_id: i32,
+    purpose: Option<Purpose>,
+) -> Result<serde_json::Value> {
     let row = pool
         .get()
         .await?
         .query_opt(
-            "SELECT COALESCE(enable_2fa,FALSE) AND COALESCE(totp_secret,'')<>'' AS totp, email FROM users
+            "SELECT COALESCE(enable_2fa,FALSE) AND COALESCE(totp_secret,'')<>'' AS totp, email, sso_only FROM users
          WHERE id=$1 AND disabled_at IS NULL AND deleted_at IS NULL AND NOT limit_login",
             &[&user_id],
         )
         .await?
         .ok_or_else(session_ineligible)?;
-    Ok(
-        json!({"password":true,"totp":row.get::<_,bool>("totp"),"email":email::address(&row).is_some()}),
-    )
+    let sso_only = row.get::<_, bool>("sso_only");
+    Ok(json!({
+        "password":!sso_only,
+        "totp":row.get::<_,bool>("totp") && !(sso_only && purpose == Some(Purpose::TotpBinding)),
+        "email":email::address(&row).is_some(),
+    }))
 }
 
 pub(crate) async fn require_recent(
@@ -217,8 +224,9 @@ pub(crate) async fn verify_credentials(
         return Ok(Verification::Denied(rate_limited()));
     }
     let session_id = session.get("id");
+    let sso_only = account.get::<_, bool>("sso_only");
     let valid = match credential {
-        Credential::Password(password) => {
+        Credential::Password(password) if !sso_only => {
             crate::identity::verify_password(password, account.get::<_, &str>("password"))
         }
         Credential::Email(code) => {
@@ -233,14 +241,17 @@ pub(crate) async fn verify_credentials(
             )
             .await?
         }
-        Credential::Totp(totp) if account.get::<_, Option<bool>>("enable_2fa") == Some(true) => {
+        Credential::Totp(totp)
+            if !(sso_only && purpose == Some(Purpose::TotpBinding))
+                && account.get::<_, Option<bool>>("enable_2fa") == Some(true) =>
+        {
             match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
                 TotpCheck::Accepted => true,
                 TotpCheck::Rejected => false,
                 TotpCheck::RateLimited => return Ok(Verification::Denied(rate_limited())),
             }
         }
-        Credential::Totp(_) => false,
+        Credential::Password(_) | Credential::Totp(_) => false,
     };
     Ok(if valid {
         Verification::Accepted(session_id)
@@ -436,6 +447,9 @@ pub(crate) async fn update_profile(
     let email = input.email.trim();
     let name_changed = username != current_name;
     let email_changed = email != current_email.unwrap_or("").trim();
+    if email_changed && account.get::<_, bool>("sso_only") {
+        return Err(ApiError::bad("企业账户邮箱由身份提供方管理"));
+    }
     if !(name_changed || email_changed) {
         return Ok(());
     }
@@ -917,7 +931,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            verification_methods(&pool, user.id).await.unwrap()["totp"],
+            verification_methods(&pool, user.id, None).await.unwrap()["totp"],
             true
         );
         verify_for_purpose(

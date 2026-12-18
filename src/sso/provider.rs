@@ -64,6 +64,8 @@ pub(super) struct Metadata {
 
 pub(super) struct Identity {
     pub subject: String,
+    pub username: String,
+    pub email: String,
     pub sid: Option<String>,
     pub auth_time: Option<i64>,
 }
@@ -534,8 +536,7 @@ fn verify(
         || (claims.audiences().len() > 1 && claims.authorized_party().is_none())
         || issued < now - 360
         || issued > now + 60
-        || claims.subject().is_empty()
-        || claims.subject().len() > 255
+        || !super::valid_text(claims.subject().as_str(), 255)
     {
         return Err(provider_error());
     }
@@ -557,8 +558,19 @@ fn verify(
     if auth_time.is_some_and(|time| time > now + 60) {
         return Err(provider_error());
     }
+    let username = payload["preferred_username"]
+        .as_str()
+        .filter(|value| super::valid_text(value, 200) && !value.chars().any(char::is_whitespace))
+        .ok_or_else(profile_required)?;
+    let email = payload["email"]
+        .as_str()
+        .filter(|value| super::valid_text(value, 320) && value.parse::<lettre::Address>().is_ok())
+        .filter(|_| payload["email_verified"].as_bool() == Some(true))
+        .ok_or_else(profile_required)?;
     Ok(Identity {
         subject: claims.subject().as_str().to_owned(),
+        username: username.to_owned(),
+        email: email.to_owned(),
         sid: payload
             .get("sid")
             .and_then(serde_json::Value::as_str)
@@ -566,6 +578,14 @@ fn verify(
             .map(str::to_owned),
         auth_time,
     })
+}
+
+fn profile_required() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "oidc_profile_required",
+        "企业身份必须提供用户名和已验证邮箱",
+    )
 }
 
 async fn document<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
@@ -624,7 +644,8 @@ mod tests {
         };
         let now = chrono::Utc::now().timestamp();
         let base = json!({"iss":settings.issuer,"sub":"opaque-subject","aud":"console",
-            "exp":now+300,"iat":now,"nonce":"expected","sid":"provider-session"});
+            "exp":now+300,"iat":now,"nonce":"expected","sid":"provider-session",
+            "preferred_username":"oidc-user","email":"oidc-user@example.invalid","email_verified":true});
         let sign = |payload: &serde_json::Value| {
             let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","kid":"trial"}"#);
             let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
@@ -646,6 +667,9 @@ mod tests {
             ("azp", json!("wrong-client")),
             ("exp", json!(now - 300)),
             ("nbf", json!(now + 120)),
+            ("preferred_username", json!("")),
+            ("email", json!("invalid")),
+            ("email_verified", json!(false)),
         ] {
             let mut invalid = base.clone();
             invalid[claim] = value;

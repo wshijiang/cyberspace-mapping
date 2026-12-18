@@ -166,7 +166,7 @@ pub(super) async fn change_activation(
                 ));
             }
             let recovery: bool = tx.query_one(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE role=1 AND NOT limit_login AND disabled_at IS NULL
+                "SELECT EXISTS(SELECT 1 FROM users WHERE role=1 AND NOT sso_only AND NOT limit_login AND disabled_at IS NULL
                  AND deleted_at IS NULL AND enable_2fa AND password IS NOT NULL AND password<>''
                  AND totp_secret IS NOT NULL AND totp_secret<>'')",
                 &[],
