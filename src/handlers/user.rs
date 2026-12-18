@@ -442,6 +442,35 @@ async fn verification_methods(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmailVerificationRequest {
+    purpose: Option<Purpose>,
+}
+
+#[post("/api/user/security/verification-email")]
+async fn send_verification_email(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    config: web::Data<ServerConfig>,
+    network_proxy: web::Data<crate::network_proxy::GlobalProxyState>,
+    input: web::Json<EmailVerificationRequest>,
+) -> HttpResponse {
+    let result = account_security::email::send_code(
+        &pool,
+        &user,
+        &session.session,
+        input.purpose,
+        &config.encrypt_key,
+        &network_proxy,
+    )
+    .await
+    .map(|()| json!({"expires_in":300,"resend_in":60}));
+    crate::open_api::response(&req, result)
+}
+
 /// 绑定 2FA 验证器并返回 otpauth URL。
 #[post("/api/totp/bind")]
 async fn bind_twofa_h(

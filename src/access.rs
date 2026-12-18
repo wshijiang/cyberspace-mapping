@@ -436,6 +436,7 @@ impl Access {
                     | "/api/user/password/update"
                     | "/api/userinfo/update"
                     | "/api/user/security/verify"
+                    | "/api/user/security/verification-email"
             ))
             || (*method == Method::PUT && path == "/api/user/security/login-ip-allowlist")
         {

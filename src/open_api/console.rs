@@ -194,8 +194,13 @@ pub(crate) async fn step_up(
     user: &UserBaseI,
     v: &Value,
 ) -> Result<Value> {
-    allowed_keys(v, &["password", "totp"])?;
-    let password = v["password"].as_str().unwrap_or_default();
+    allowed_keys(v, &["password", "totp", "email"])?;
+    use crate::account_security::{Credential, Verification};
+    let credential = Credential::from_fields(
+        v["password"].as_str().unwrap_or_default(),
+        v["totp"].as_str().unwrap_or_default(),
+        v["email"].as_str().unwrap_or_default(),
+    )?;
     let session = {
         use actix_web::HttpMessage;
         req.extensions().get::<crate::admin::UserSession>().cloned()
@@ -206,13 +211,12 @@ pub(crate) async fn step_up(
         .map_or("", |config| config.encrypt_key.as_str());
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
-    use crate::account_security::Verification;
     if let Verification::Denied(error) = crate::account_security::verify_credentials(
         &tx,
         user.id,
         &session.session,
-        password,
-        v["totp"].as_str().unwrap_or_default(),
+        None,
+        credential,
         encryption_key,
     )
     .await?

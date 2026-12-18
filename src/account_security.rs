@@ -9,6 +9,8 @@ use crate::admin::{UserBaseI, UserBaseInfo};
 use crate::audit::{self, AuditContext, AuditEvent};
 use crate::open_api::{ApiError, Result};
 
+pub(crate) mod email;
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
@@ -46,6 +48,25 @@ pub(crate) struct VerificationInput {
     pub password: String,
     #[serde(default)]
     pub totp: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+pub(crate) enum Credential<'a> {
+    Password(&'a str),
+    Totp(&'a str),
+    Email(&'a str),
+}
+
+impl<'a> Credential<'a> {
+    pub(crate) fn from_fields(password: &'a str, totp: &'a str, email: &'a str) -> Result<Self> {
+        match (password.is_empty(), totp.is_empty(), email.is_empty()) {
+            (false, true, true) if password.chars().count() <= 256 => Ok(Self::Password(password)),
+            (true, false, true) if totp.len() <= 6 => Ok(Self::Totp(totp)),
+            (true, true, false) if email.len() <= 6 => Ok(Self::Email(email)),
+            _ => Err(ApiError::bad("请选择一种方式验证身份")),
+        }
+    }
 }
 
 fn invalid_verification() -> ApiError {
@@ -111,13 +132,15 @@ pub(crate) async fn verification_methods(pool: &Pool, user_id: i32) -> Result<se
         .get()
         .await?
         .query_opt(
-            "SELECT COALESCE(enable_2fa,FALSE) AND COALESCE(totp_secret,'')<>'' FROM users
+            "SELECT COALESCE(enable_2fa,FALSE) AND COALESCE(totp_secret,'')<>'' AS totp, email FROM users
          WHERE id=$1 AND disabled_at IS NULL AND deleted_at IS NULL AND NOT limit_login",
             &[&user_id],
         )
         .await?
         .ok_or_else(session_ineligible)?;
-    Ok(json!({"password":true,"totp":row.get::<_,bool>(0)}))
+    Ok(
+        json!({"password":true,"totp":row.get::<_,bool>("totp"),"email":email::address(&row).is_some()}),
+    )
 }
 
 pub(crate) async fn require_recent(
@@ -178,13 +201,10 @@ pub(crate) async fn verify_credentials(
     tx: &Transaction<'_>,
     user_id: i32,
     session_token: &str,
-    password: &str,
-    totp: &str,
+    purpose: Option<Purpose>,
+    credential: Credential<'_>,
     encryption_key: &str,
 ) -> Result<Verification> {
-    if password.is_empty() == totp.is_empty() || password.chars().count() > 256 {
-        return Err(ApiError::bad("请选择一种方式验证身份"));
-    }
     let account = lock_account(tx, user_id).await?;
     let session = lock_session(tx, user_id, session_token, true).await?;
     if tx.query_opt(
@@ -196,20 +216,37 @@ pub(crate) async fn verify_credentials(
     ).await?.is_none() {
         return Ok(Verification::Denied(rate_limited()));
     }
-    if !password.is_empty() {
-        if !crate::identity::verify_password(password, account.get::<_, &str>("password")) {
-            return Ok(Verification::Denied(invalid_verification()));
+    let session_id = session.get("id");
+    let valid = match credential {
+        Credential::Password(password) => {
+            crate::identity::verify_password(password, account.get::<_, &str>("password"))
         }
-    } else if account.get::<_, Option<bool>>("enable_2fa") == Some(true) {
-        match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
-            TotpCheck::Accepted => {}
-            TotpCheck::Rejected => return Ok(Verification::Denied(invalid_verification())),
-            TotpCheck::RateLimited => return Ok(Verification::Denied(rate_limited())),
+        Credential::Email(code) => {
+            email::consume(
+                tx,
+                user_id,
+                session_id,
+                purpose,
+                &account,
+                code,
+                encryption_key,
+            )
+            .await?
         }
+        Credential::Totp(totp) if account.get::<_, Option<bool>>("enable_2fa") == Some(true) => {
+            match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
+                TotpCheck::Accepted => true,
+                TotpCheck::Rejected => false,
+                TotpCheck::RateLimited => return Ok(Verification::Denied(rate_limited())),
+            }
+        }
+        Credential::Totp(_) => false,
+    };
+    Ok(if valid {
+        Verification::Accepted(session_id)
     } else {
-        return Ok(Verification::Denied(invalid_verification()));
-    }
-    Ok(Verification::Accepted(session.get("id")))
+        Verification::Denied(invalid_verification())
+    })
 }
 
 pub(crate) async fn verify_for_purpose(
@@ -226,8 +263,8 @@ pub(crate) async fn verify_for_purpose(
         &tx,
         user.id,
         session_token,
-        &input.password,
-        &input.totp,
+        Some(input.purpose),
+        Credential::from_fields(&input.password, &input.totp, &input.email)?,
         encryption_key,
     )
     .await?;
@@ -530,6 +567,7 @@ mod tests {
                 String::new()
             },
             totp: totp.into(),
+            email: String::new(),
         }
     }
 
@@ -747,6 +785,93 @@ mod tests {
             .await
             .unwrap();
         assert!(!session.get::<_, bool>(0));
+        drop(client);
+        cleanup(pool, &schema).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn email_code_is_single_use_and_scoped_to_session_purpose_and_address() {
+        let (pool, schema, user, key) = database().await;
+        let audit = AuditContext::cli("account-security-test");
+        for token in ["email-session", "other-email-session"] {
+            make_session(&pool, user.id, token, true).await;
+        }
+        let client = pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE users SET email='original@example.invalid' WHERE id=$1",
+                &[&user.id],
+            )
+            .await
+            .unwrap();
+        let code = "045881";
+        let purpose = Purpose::TotpBinding;
+        email::reserve_code(&pool, user.id, "email-session", Some(purpose), &key, code)
+            .await
+            .unwrap();
+        assert_eq!(
+            email::reserve_code(&pool, user.id, "email-session", Some(purpose), &key, code)
+                .await
+                .unwrap_err()
+                .code,
+            "email_verification_rate_limited"
+        );
+        let request = VerificationInput {
+            purpose,
+            password: String::new(),
+            totp: String::new(),
+            email: code.into(),
+        };
+        let other_purpose = VerificationInput {
+            purpose: Purpose::ProfileUpdate,
+            email: code.into(),
+            password: String::new(),
+            totp: String::new(),
+        };
+        for (token, request) in [
+            ("other-email-session", &request),
+            ("email-session", &other_purpose),
+        ] {
+            assert_eq!(
+                verify_for_purpose(&pool, &user, token, request, &key, &audit)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "verification_failed"
+            );
+        }
+        client
+            .execute(
+                "UPDATE users SET email='changed@example.invalid' WHERE id=$1",
+                &[&user.id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_for_purpose(&pool, &user, "email-session", &request, &key, &audit)
+                .await
+                .unwrap_err()
+                .code,
+            "verification_failed"
+        );
+        client
+            .execute(
+                "UPDATE users SET email='original@example.invalid' WHERE id=$1",
+                &[&user.id],
+            )
+            .await
+            .unwrap();
+        verify_for_purpose(&pool, &user, "email-session", &request, &key, &audit)
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_for_purpose(&pool, &user, "email-session", &request, &key, &audit)
+                .await
+                .unwrap_err()
+                .code,
+            "verification_failed"
+        );
         drop(client);
         cleanup(pool, &schema).await;
     }

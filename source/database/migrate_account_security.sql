@@ -5,3 +5,13 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_last_step BIGINT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS account_binding_verified_until TIMESTAMPTZ;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS account_profile_verified_until TIMESTAMPTZ;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS pending_totp_authorized BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS account_email_verification (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    session_id INTEGER REFERENCES session(id) ON DELETE SET NULL,
+    purpose TEXT NOT NULL,
+    digest BYTEA,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    sends INTEGER NOT NULL DEFAULT 1
+);
