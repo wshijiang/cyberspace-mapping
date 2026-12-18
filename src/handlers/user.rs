@@ -430,6 +430,18 @@ async fn verify_account_action(
     crate::open_api::response(&req, result)
 }
 
+#[get("/api/user/security/verification-methods")]
+async fn verification_methods(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+) -> HttpResponse {
+    crate::open_api::response(
+        &req,
+        account_security::verification_methods(&pool, user.id).await,
+    )
+}
+
 /// 绑定 2FA 验证器并返回 otpauth URL。
 #[post("/api/totp/bind")]
 async fn bind_twofa_h(

@@ -185,7 +185,7 @@ pub(crate) async fn require_step_up(
     pool: &Pool,
     user: &UserBaseI,
 ) -> Result<()> {
-    if pool.get().await?.query_opt("SELECT user_id FROM api_console_verification WHERE session_hash=$1 AND user_id=$2 AND expires_at>NOW()",&[&session_hash(req)?,&user.id]).await?.is_none(){return Err(ApiError::new(StatusCode::FORBIDDEN,"step_up_required","请重新验证密码及已启用的 2FA，验证有效期为 5 分钟"));}
+    if pool.get().await?.query_opt("SELECT user_id FROM api_console_verification WHERE session_hash=$1 AND user_id=$2 AND expires_at>NOW()",&[&session_hash(req)?,&user.id]).await?.is_none(){return Err(ApiError::new(StatusCode::FORBIDDEN,"step_up_required","请重新验证身份，验证有效期为 5 分钟"));}
     Ok(())
 }
 pub(crate) async fn step_up(

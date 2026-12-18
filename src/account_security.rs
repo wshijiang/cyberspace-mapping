@@ -42,6 +42,7 @@ impl Purpose {
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerificationInput {
     pub purpose: Purpose,
+    #[serde(default)]
     pub password: String,
     #[serde(default)]
     pub totp: String,
@@ -72,11 +73,7 @@ fn rate_limited() -> ApiError {
 }
 
 fn step_up_required() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "step_up_required",
-        "请重新验证密码及已启用的双因素认证",
-    )
+    ApiError::new(StatusCode::FORBIDDEN, "step_up_required", "请重新验证身份")
 }
 
 async fn lock_account(tx: &Transaction<'_>, user_id: i32) -> Result<Row> {
@@ -107,6 +104,20 @@ async fn lock_session(
     )
     .await?
     .ok_or_else(session_ineligible)
+}
+
+pub(crate) async fn verification_methods(pool: &Pool, user_id: i32) -> Result<serde_json::Value> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT COALESCE(enable_2fa,FALSE) AND COALESCE(totp_secret,'')<>'' FROM users
+         WHERE id=$1 AND disabled_at IS NULL AND deleted_at IS NULL AND NOT limit_login",
+            &[&user_id],
+        )
+        .await?
+        .ok_or_else(session_ineligible)?;
+    Ok(json!({"password":true,"totp":row.get::<_,bool>(0)}))
 }
 
 pub(crate) async fn require_recent(
@@ -171,8 +182,8 @@ pub(crate) async fn verify_credentials(
     totp: &str,
     encryption_key: &str,
 ) -> Result<Verification> {
-    if password.is_empty() || password.chars().count() > 256 {
-        return Err(ApiError::bad("请输入当前密码"));
+    if password.is_empty() == totp.is_empty() || password.chars().count() > 256 {
+        return Err(ApiError::bad("请选择一种方式验证身份"));
     }
     let account = lock_account(tx, user_id).await?;
     let session = lock_session(tx, user_id, session_token, true).await?;
@@ -185,15 +196,18 @@ pub(crate) async fn verify_credentials(
     ).await?.is_none() {
         return Ok(Verification::Denied(rate_limited()));
     }
-    if !crate::identity::verify_password(password, account.get::<_, &str>("password")) {
-        return Ok(Verification::Denied(invalid_verification()));
-    }
-    if account.get("enable_2fa") {
+    if !password.is_empty() {
+        if !crate::identity::verify_password(password, account.get::<_, &str>("password")) {
+            return Ok(Verification::Denied(invalid_verification()));
+        }
+    } else if account.get::<_, Option<bool>>("enable_2fa") == Some(true) {
         match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
             TotpCheck::Accepted => {}
             TotpCheck::Rejected => return Ok(Verification::Denied(invalid_verification())),
             TotpCheck::RateLimited => return Ok(Verification::Denied(rate_limited())),
         }
+    } else {
+        return Ok(Verification::Denied(invalid_verification()));
     }
     Ok(Verification::Accepted(session.get("id")))
 }
@@ -510,7 +524,11 @@ mod tests {
     fn input(purpose: Purpose, totp: &str) -> VerificationInput {
         VerificationInput {
             purpose,
-            password: PASSWORD.into(),
+            password: if totp.is_empty() {
+                PASSWORD.into()
+            } else {
+                String::new()
+            },
             totp: totp.into(),
         }
     }
@@ -773,6 +791,20 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            verification_methods(&pool, user.id).await.unwrap()["totp"],
+            true
+        );
+        verify_for_purpose(
+            &pool,
+            &user,
+            verified.get(0),
+            &input(Purpose::ProfileUpdate, ""),
+            &key,
+            &audit,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             verify_for_purpose(
                 &pool,

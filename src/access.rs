@@ -417,6 +417,7 @@ impl Access {
                     | "/api/userinfo/get"
                     | "/api/totp/get"
                     | "/api/user/security/login-ip-allowlist"
+                    | "/api/user/security/verification-methods"
                     | "/api/version"
                     | "/api/user/login-records"
                     | "/api/system/preferences"
