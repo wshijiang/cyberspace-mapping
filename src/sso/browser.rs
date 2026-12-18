@@ -37,6 +37,7 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     cfg.route(STATUS, web::get().to(status))
         .route(START, web::get().to(start))
         .route(CALLBACK_PATH, web::get().to(callback))
+        .route(INVITATION_START, web::get().to(binding_status))
         .route(INVITATION_START, web::post().to(invited_start))
         .route(LOGOUT, web::post().to(crate::handlers::user::oidc_logout));
 }
@@ -183,8 +184,26 @@ async fn start(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InvitationStart {
-    id: Uuid,
+    id: Option<Uuid>,
+}
+
+async fn binding_status(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    provider: web::Data<Provider>,
+    user: UserBaseI,
+) -> HttpResponse {
+    let result = async {
+        let client = pool.get().await?;
+        let active = lifecycle::active(&client).await?
+            .filter(|active| provider.check(&active.candidate.settings).is_ok());
+        let Some(active) = active else { return Ok(json!({"available":false})); };
+        let bound = lifecycle::bound_identity(&client, user.id, &active.candidate.settings.issuer).await?.is_some();
+        Ok(json!({"available":true,"bound":bound,"display_name":active.candidate.settings.display_name}))
+    }.await;
+    super::http::response(&req, result)
 }
 
 async fn invited_start(
@@ -208,17 +227,28 @@ async fn invited_start(
             false,
         )
         .await?;
-        let row = local_tx
-            .query_opt(
+        let (id, candidate, trial) = if let Some(id) = input.id {
+            let row = local_tx.query_opt(
                 "UPDATE oidc_invitation SET started_at=NOW() WHERE id=$1 AND user_id=$2
-             AND started_at IS NULL AND expires_at>NOW() RETURNING revision,purpose",
-                &[&input.id, &user.id],
-            )
-            .await?
-            .ok_or_else(denied)?;
-        let revision: i64 = row.get(0);
-        let purpose: String = row.get(1);
-        let candidate = lifecycle::candidate(&local_tx, revision).await?;
+                 AND started_at IS NULL AND expires_at>NOW() RETURNING revision,purpose",
+                &[&id, &user.id],
+            ).await?.ok_or_else(denied)?;
+            (id, lifecycle::candidate(&local_tx, row.get(0)).await?, row.get::<_, &str>(1) == TRIAL)
+        } else {
+            lifecycle::config_lock(&local_tx).await?;
+            let active = lifecycle::active(&local_tx).await?.ok_or_else(ApiError::missing)?;
+            provider.check(&active.candidate.settings)?;
+            if lifecycle::bound_identity(&local_tx, user.id, &active.candidate.settings.issuer).await?.is_some() {
+                return Err(ApiError::new(StatusCode::CONFLICT,"oidc_already_bound","此账户已绑定企业身份"));
+            }
+            let id = Uuid::new_v4();
+            local_tx.execute(
+                "INSERT INTO oidc_invitation(id,purpose,user_id,revision,secret_version,active_generation,started_at)
+                 VALUES($1,'bind',$2,$3,$4,$5,NOW())",
+                &[&id,&user.id,&active.candidate.revision,&active.candidate.secret_version,&active.generation],
+            ).await?;
+            (id,active.candidate,false)
+        };
         local_tx.commit().await?;
         drop(connection);
         begin(
@@ -228,12 +258,12 @@ async fn invited_start(
             StartTransaction {
                 candidate: &candidate,
                 generation: None,
-                return_path: if purpose == TRIAL {
+                return_path: if trial {
                     "/setting/sso"
                 } else {
                     "/user/security"
                 },
-                invitation: Some(input.id),
+                invitation: Some(id),
                 local_session: Some(local_session),
                 registration_invitation: None,
             },
@@ -353,6 +383,7 @@ async fn callback(
     let state = query.state.as_deref().filter(|value| valid_token(value));
     let expired = state.map(|state| transaction_cookie(state, String::new(), 0));
     let context = AuditContext::from_request(&req);
+    let mut local_return = None;
     let result = async {
         limited(&pool, &req).await?;
         let state = state.ok_or_else(denied)?;
@@ -361,6 +392,13 @@ async fn callback(
             .filter(|value| valid_token(value.value()))
             .ok_or_else(denied)?;
         let pending = consume(&pool, &config.encrypt_key, state, cookie.value()).await?;
+        if pending.local_session.is_some() {
+            local_return = Some(if pending.return_path == "/setting/sso" {
+                "/setting/sso?oidc=local_failed"
+            } else {
+                "/user/security?oidc=local_failed"
+            });
+        }
         if query.error.is_some()
             || query
                 .iss
@@ -439,12 +477,12 @@ async fn callback(
             let mut event = AuditEvent::anonymous("authentication", "auth.oidc", "denied");
             event.reason_code = Some(error.code.to_owned());
             audit::write_standalone(&pool, &context, &event).await;
-            let path = match error.code {
+            let path = local_return.unwrap_or(match error.code {
                 "oidc_invitation_invalid" => "/login?oidc=invitation_invalid",
                 "oidc_profile_required" => "/login?oidc=profile_required",
                 "oidc_account_conflict" => "/login?oidc=account_conflict",
                 _ => "/login?oidc=failed",
-            };
+            });
             redirect(&provider.completion_url(path), expired)
         }
     }
@@ -463,7 +501,7 @@ async fn complete_invitation(
         .query_opt(
             "SELECT i.user_id FROM oidc_invitation i JOIN users u ON u.id=i.user_id
          WHERE i.id=$1 AND u.role BETWEEN 1 AND 4 AND NOT u.limit_login AND u.disabled_at IS NULL
-           AND u.deleted_at IS NULL FOR UPDATE OF u",
+           AND u.deleted_at IS NULL AND NULLIF(btrim(u.username),'') IS NOT NULL FOR UPDATE OF u",
             &[&invitation],
         )
         .await?
@@ -479,7 +517,10 @@ async fn complete_invitation(
         .query_opt(
             "UPDATE oidc_invitation SET completed_at=NOW()
          WHERE id=$1 AND revision=$2 AND secret_version=$3 AND expires_at>NOW()
-           AND started_at IS NOT NULL AND completed_at IS NULL RETURNING purpose",
+           AND started_at IS NOT NULL AND completed_at IS NULL
+           AND (active_generation IS NULL OR active_generation=(
+               SELECT generation FROM sso_activation WHERE singleton AND active_revision=$2
+           )) RETURNING purpose",
             &[
                 &invitation,
                 &pending.candidate.revision,
@@ -501,6 +542,10 @@ async fn complete_invitation(
         if row.is_none() {
             return Err(denied());
         }
+        tx.execute(
+            "UPDATE users SET email=$2,update_at=NOW() WHERE id=$1 AND NULLIF(btrim(email),'') IS NULL",
+            &[&user_id,&identity.email],
+        ).await?;
         "auth.oidc_bind"
     } else {
         "auth.oidc_trial"
@@ -680,7 +725,11 @@ pub(crate) async fn prune(pool: &Pool) -> Result<()> {
          DELETE FROM oidc_request_limit WHERE (ip,bucket) IN
              (SELECT ip,bucket FROM oidc_request_limit WHERE bucket<NOW()-INTERVAL '5 minutes' ORDER BY bucket LIMIT 1000);
          DELETE FROM oidc_registration_invitation WHERE id IN
-             (SELECT id FROM oidc_registration_invitation WHERE expires_at<NOW()-INTERVAL '30 days' ORDER BY expires_at LIMIT 1000);",
+             (SELECT id FROM oidc_registration_invitation WHERE expires_at<NOW()-INTERVAL '30 days' ORDER BY expires_at LIMIT 1000);
+         DELETE FROM oidc_invitation WHERE id IN (SELECT i.id FROM oidc_invitation i
+             WHERE i.expires_at<NOW()-INTERVAL '1 day' AND i.completed_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM oidc_login_transaction t WHERE t.invitation_id=i.id)
+             ORDER BY i.expires_at LIMIT 1000);",
     ).await?;
     Ok(())
 }

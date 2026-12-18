@@ -418,6 +418,7 @@ impl Access {
                     | "/api/totp/get"
                     | "/api/user/security/login-ip-allowlist"
                     | "/api/user/security/verification-methods"
+                    | crate::sso::browser::INVITATION_START
                     | "/api/version"
                     | "/api/user/login-records"
                     | "/api/system/preferences"

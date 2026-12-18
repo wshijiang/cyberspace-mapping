@@ -304,6 +304,20 @@ pub(super) async fn identity_status(pool: &Pool, user_id: i32) -> Result<Value> 
     })).collect::<Vec<_>>() }))
 }
 
+pub(super) async fn bound_identity(
+    client: &(impl GenericClient + Sync),
+    user_id: i32,
+    issuer: &str,
+) -> Result<Option<i64>> {
+    Ok(client
+        .query_opt(
+            "SELECT id FROM oidc_identity WHERE user_id=$1 AND issuer=$2 AND revoked_at IS NULL",
+            &[&user_id, &issuer],
+        )
+        .await?
+        .map(|row| row.get(0)))
+}
+
 pub(super) async fn unbind(
     pool: &Pool,
     user_id: i32,

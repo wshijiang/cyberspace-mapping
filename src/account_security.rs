@@ -459,6 +459,14 @@ pub(crate) async fn update_profile(
     {
         return Err(step_up_required());
     }
+    if email_changed && email.is_empty()
+        && tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM oidc_identity WHERE user_id=$1 AND revoked_at IS NULL)",
+            &[&user.id],
+        ).await?.get::<_,bool>(0)
+    {
+        return Err(ApiError::bad("已绑定企业身份的账户必须保留邮箱"));
+    }
     if name_changed {
         crate::handlers::admin_user::validate_username(username).map_err(ApiError::bad)?;
     }

@@ -36,9 +36,12 @@ CREATE TABLE IF NOT EXISTS oidc_invitation (
     started_at TIMESTAMPTZ,
     completed_at TIMESTAMPTZ
 );
+ALTER TABLE oidc_invitation ADD COLUMN IF NOT EXISTS active_generation BIGINT;
 CREATE INDEX IF NOT EXISTS oidc_trial_success ON oidc_invitation(revision, secret_version, completed_at DESC)
     WHERE purpose = 'trial' AND completed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS oidc_invitation_pending ON oidc_invitation(user_id, purpose)
+    WHERE completed_at IS NULL;
+CREATE INDEX IF NOT EXISTS oidc_invitation_expiry ON oidc_invitation(expires_at)
     WHERE completed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS oidc_registration_invitation (
@@ -71,6 +74,8 @@ ALTER TABLE oidc_login_transaction ADD COLUMN IF NOT EXISTS registration_invitat
     REFERENCES oidc_registration_invitation(id) ON DELETE CASCADE
     CHECK (registration_invitation_id IS NULL OR (generation IS NOT NULL AND invitation_id IS NULL));
 CREATE INDEX IF NOT EXISTS oidc_transaction_expiry ON oidc_login_transaction(expires_at);
+CREATE INDEX IF NOT EXISTS oidc_transaction_invitation ON oidc_login_transaction(invitation_id)
+    WHERE invitation_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS oidc_request_limit (
     ip INET NOT NULL,
