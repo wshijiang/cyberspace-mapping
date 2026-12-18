@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS api_credential (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_api_credential_client ON api_credential(client_id,created_at DESC);
+ALTER TABLE api_credential ADD COLUMN IF NOT EXISTS auth_kind TEXT NOT NULL DEFAULT 'api_key';
 CREATE TABLE IF NOT EXISTS api_approval_request (
     id UUID PRIMARY KEY,
     client_id INTEGER NOT NULL REFERENCES api_client(id),
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS api_call_log (
     source_ip INET,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE api_call_log ADD COLUMN IF NOT EXISTS auth_kind TEXT;
 CREATE INDEX IF NOT EXISTS idx_api_call_client_time ON api_call_log(client_id,created_at DESC,id DESC);
 CREATE TABLE IF NOT EXISTS api_audit (
     id BIGSERIAL PRIMARY KEY,

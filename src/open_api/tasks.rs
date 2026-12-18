@@ -602,6 +602,7 @@ pub(crate) async fn follow_up_scope(
         return Ok(None);
     };
     let p = Principal {
+        oauth: false,
         client_pk: id as i32,
         client_id: row.get("client_id"),
         credential_id: row.get("id"),

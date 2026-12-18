@@ -7,7 +7,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use openidconnect::core::{
     CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
 };
-use openidconnect::{ClientId, IssuerUrl, Nonce};
+use openidconnect::{ClientId, IssuerUrl, JsonWebKey, Nonce};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -26,6 +26,9 @@ pub struct TrustConfig {
     pub web_origin: String,
     pub callback_origin: String,
     pub ca_certificate_file: Option<std::path::PathBuf>,
+    pub open_api_oauth_enabled: bool,
+    pub open_api_oauth_audience: String,
+    pub open_api_oauth_token_url: String,
 }
 
 pub(crate) struct Provider {
@@ -90,6 +93,8 @@ impl Provider {
         if !trust.issuer.is_empty() {
             https_url(&trust.issuer)
                 .ok_or_else(|| std::io::Error::other("sso_trust.issuer 无效"))?;
+        }
+        if !trust.web_origin.is_empty() || !trust.callback_origin.is_empty() {
             crate::frontend_deployment::validate_origin(&trust.web_origin)
                 .and_then(|_| crate::frontend_deployment::validate_origin(&trust.callback_origin))
                 .map_err(std::io::Error::other)?;
@@ -115,6 +120,34 @@ impl Provider {
         self.client.as_ref().map_err(|_| provider_error())
     }
 
+    #[cfg(test)]
+    pub(crate) fn machine_fixture(keys: serde_json::Value) -> Self {
+        let trust = TrustConfig {
+            issuer: "https://issuer.example.com/realm".into(),
+            open_api_oauth_audience: "https://resource.example.com/open-api/v1".into(),
+            open_api_oauth_token_url: "https://issuer.example.com/token".into(),
+            open_api_oauth_enabled: true,
+            ..TrustConfig::default()
+        };
+        let provider = Self::new(trust.clone());
+        Self {
+            cache: Mutex::new(Cache {
+                loaded: Some((
+                    Instant::now(),
+                    Arc::new(Metadata {
+                        authorization: Url::parse("https://issuer.example.com/authorize").unwrap(),
+                        token: Url::parse(&trust.open_api_oauth_token_url).unwrap(),
+                        algorithms: vec![CoreJwsSigningAlgorithm::EdDsa],
+                        auth_methods: None,
+                        jwks: serde_json::from_value(keys).unwrap(),
+                    }),
+                )),
+                last_attempt: Some(Instant::now()),
+            }),
+            ..provider
+        }
+    }
+
     pub(super) fn check(&self, settings: &Settings) -> Result<()> {
         settings.validate()?;
         if self.trust.issuer.is_empty()
@@ -135,12 +168,17 @@ impl Provider {
         refresh: bool,
     ) -> Result<Arc<Metadata>> {
         self.check(settings)?;
+        let metadata = self.cached_metadata(refresh).await?;
+        metadata.check_auth_method(settings)?;
+        Ok(metadata)
+    }
+
+    async fn cached_metadata(&self, refresh: bool) -> Result<Arc<Metadata>> {
         let mut cache = self.cache.lock().await;
         if !refresh
             && let Some((loaded, value)) = &cache.loaded
             && loaded.elapsed() < METADATA_TTL
         {
-            value.check_auth_method(settings)?;
             return Ok(Arc::clone(value));
         }
         if cache
@@ -150,16 +188,104 @@ impl Provider {
             if let Some((loaded, value)) = &cache.loaded
                 && loaded.elapsed() < METADATA_TTL
             {
-                value.check_auth_method(settings)?;
                 return Ok(Arc::clone(value));
             }
             return Err(provider_error());
         }
         cache.last_attempt = Some(Instant::now());
         let value = Arc::new(self.fetch_metadata().await?);
-        value.check_auth_method(settings)?;
         cache.loaded = Some((Instant::now(), Arc::clone(&value)));
         Ok(value)
+    }
+
+    pub(crate) fn oauth_config(&self) -> Option<OAuthConfig<'_>> {
+        let issuer = https_url(&self.trust.issuer)?;
+        let url = https_url(&self.trust.open_api_oauth_token_url)?;
+        if !self.trust.open_api_oauth_enabled
+            || url.origin() != issuer.origin()
+            || !super::valid_text(&self.trust.open_api_oauth_audience, 512)
+        {
+            return None;
+        }
+        Some(OAuthConfig {
+            issuer: &self.trust.issuer,
+            audience: &self.trust.open_api_oauth_audience,
+            token_url: &self.trust.open_api_oauth_token_url,
+        })
+    }
+
+    pub(crate) async fn machine_claims(&self, token: &str) -> Result<MachineClaims> {
+        let config = self
+            .oauth_config()
+            .ok_or_else(crate::open_api::auth::unauthorized)?;
+        let invalid = crate::open_api::auth::unauthorized;
+        if token.len() > 16 * 1024 {
+            return Err(invalid());
+        }
+        let (message, signature) = token.rsplit_once('.').ok_or_else(invalid)?;
+        let (raw_header, raw_claims) = message.split_once('.').ok_or_else(invalid)?;
+        let header = decode_b64(raw_header).ok_or_else(invalid)?;
+        let header: serde_json::Value = serde_json::from_slice(&header).map_err(|_| invalid())?;
+        if header
+            .get("typ")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|typ| {
+                !typ.eq_ignore_ascii_case("at+jwt")
+                    && !typ.eq_ignore_ascii_case("application/at+jwt")
+            })
+            || ["crit", "jku", "jwk", "x5u", "x5c"]
+                .iter()
+                .any(|field| header.get(*field).is_some())
+        {
+            return Err(invalid());
+        }
+        let kid = header
+            .get("kid")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| super::valid_text(id, 256))
+            .ok_or_else(invalid)?;
+        let algorithm = match header.get("alg").and_then(serde_json::Value::as_str) {
+            Some("RS256") => CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            Some("ES256") => CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+            Some("EdDSA") => CoreJwsSigningAlgorithm::EdDsa,
+            _ => return Err(invalid()),
+        };
+        let mut metadata = self
+            .cached_metadata(false)
+            .await
+            .map_err(|_| ApiError::unavailable())?;
+        if metadata.token.as_str() != config.token_url {
+            return Err(ApiError::unavailable());
+        }
+        if !metadata
+            .jwks
+            .keys()
+            .iter()
+            .any(|key| key.key_id().is_some_and(|id| id.as_str() == kid))
+        {
+            metadata = self
+                .cached_metadata(true)
+                .await
+                .map_err(|_| ApiError::unavailable())?;
+        }
+        if metadata.token.as_str() != config.token_url {
+            return Err(ApiError::unavailable());
+        }
+        let mut matching = metadata
+            .jwks
+            .keys()
+            .iter()
+            .filter(|key| key.key_id().is_some_and(|id| id.as_str() == kid));
+        let key = matching.next().ok_or_else(invalid)?;
+        if matching.next().is_some() {
+            return Err(invalid());
+        }
+        let signature = decode_b64(signature).ok_or_else(invalid)?;
+        key.verify_signature(&algorithm, message.as_bytes(), &signature)
+            .map_err(|_| invalid())?;
+        let payload = decode_b64(raw_claims).ok_or_else(invalid)?;
+        let claims: AccessClaims = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+        verified_machine_claims(config, claims, chrono::Utc::now().timestamp())
     }
 
     async fn fetch_metadata(&self) -> Result<Metadata> {
@@ -250,10 +376,11 @@ impl Provider {
             .and_then(|header| serde_json::from_slice::<Header>(header).ok())
             .and_then(|header| header.kid)
             .is_some_and(|kid| {
-                !metadata.jwks.keys().iter().any(|key| {
-                    use openidconnect::JsonWebKey;
-                    key.key_id().is_some_and(|id| id.as_str() == kid)
-                })
+                !metadata
+                    .jwks
+                    .keys()
+                    .iter()
+                    .any(|key| key.key_id().is_some_and(|id| id.as_str() == kid))
             }) {
             self.metadata(settings, true).await?
         } else {
@@ -261,6 +388,77 @@ impl Provider {
         };
         verify(&metadata, settings, &token.id_token, nonce)
     }
+}
+
+pub(crate) struct OAuthConfig<'a> {
+    pub issuer: &'a str,
+    pub audience: &'a str,
+    pub token_url: &'a str,
+}
+
+pub(crate) struct MachineClaims {
+    pub client_id: String,
+    pub subject: String,
+    pub scope: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct AccessClaims {
+    iss: String,
+    aud: Audience,
+    sub: String,
+    client_id: String,
+    iat: i64,
+    exp: i64,
+    nbf: Option<i64>,
+    jti: String,
+    #[serde(default)]
+    scope: String,
+}
+
+fn verified_machine_claims(
+    config: OAuthConfig<'_>,
+    claims: AccessClaims,
+    now: i64,
+) -> Result<MachineClaims> {
+    let valid_aud = match claims.aud {
+        Audience::Single(aud) => aud == config.audience,
+        Audience::Multiple(auds) => {
+            auds.len() <= 8 && auds.iter().any(|aud| aud == config.audience)
+        }
+    };
+    if claims.iss != config.issuer
+        || !valid_aud
+        || !super::valid_text(&claims.sub, 256)
+        || !super::valid_text(&claims.client_id, 256)
+        || !super::valid_text(&claims.jti, 256)
+        || claims.exp <= now
+        || claims.iat > now + 30
+        || claims.nbf.is_some_and(|nbf| nbf > now + 30)
+        || !claims
+            .exp
+            .checked_sub(claims.iat)
+            .is_some_and(|ttl| (1..=300).contains(&ttl))
+        || claims.scope.len() > 2048
+    {
+        return Err(crate::open_api::auth::unauthorized());
+    }
+    Ok(MachineClaims {
+        client_id: claims.client_id,
+        subject: claims.sub,
+        scope: claims
+            .scope
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect(),
+    })
 }
 
 #[derive(Deserialize)]

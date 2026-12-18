@@ -260,6 +260,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         web_origin: settings.web_origin.clone(),
         callback_origin: settings.web_origin,
         ca_certificate_file: None,
+        ..provider::TrustConfig::default()
     });
     let activation = lifecycle::change_activation(
         &pool,

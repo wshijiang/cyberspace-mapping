@@ -73,7 +73,7 @@ pub(crate) async fn dispatch_at(
     let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
     match e.path {
         "/capabilities" => Ok(
-            json!({"api_version":"v1","endpoints":super::catalog::ENDPOINTS.iter().filter(|e|p.has(e.scope)&&super::contract::additional_scopes(e).iter().all(|scope|p.has(scope))).collect::<Vec<_>>(),"user_management":false}),
+            json!({"api_version":"v1","endpoints":super::catalog::ENDPOINTS.iter().filter(|e|(!p.oauth||super::oauth::operation(**e))&&p.has(e.scope)&&super::contract::additional_scopes(e).iter().all(|scope|p.has(scope))).collect::<Vec<_>>(),"user_management":false}),
         ),
         "/me" => Ok(
             json!({"client_id":p.client_id,"name":p.name,"environment":p.environment,"credential_id":p.credential_id,"expires_at":p.expires_at,"policy_revision":p.revision}),

@@ -7,6 +7,19 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+fn cursor_namespace(p: &Principal, query: &str) -> String {
+    if !p.oauth {
+        return query.to_owned();
+    }
+    let mut scopes = p
+        .scopes
+        .iter()
+        .filter(|scope| p.has(scope))
+        .collect::<Vec<_>>();
+    scopes.sort_unstable();
+    model::fingerprint(serde_json::json!([query, scopes]).to_string().as_bytes())
+}
+
 pub(crate) async fn db_after(
     pool: &Pool,
     p: &Principal,
@@ -16,6 +29,7 @@ pub(crate) async fn db_after(
     let Some(cursor) = cursor else {
         return Ok(i32::MAX as i64);
     };
+    let label = cursor_namespace(p, label);
     let row=pool.get().await?.query_opt("SELECT after_value FROM api_cursor WHERE id=$1 AND client_id=$2 AND credential_id=$3 AND policy_revision=$4 AND query_hash=$5 AND expires_at>NOW()",&[&cursor,&p.client_pk,&p.credential_id,&p.revision,&label]).await?.ok_or_else(||ApiError::bad("游标失效"))?;
     row.get::<_, Value>(0)
         .as_i64()
@@ -23,6 +37,7 @@ pub(crate) async fn db_after(
 }
 pub(crate) async fn db_next(pool: &Pool, p: &Principal, after: i64, label: &str) -> Result<Uuid> {
     let id = Uuid::new_v4();
+    let label = cursor_namespace(p, label);
     pool.get().await?.execute("INSERT INTO api_cursor(id,client_id,credential_id,policy_revision,query_hash,after_value) VALUES($1,$2,$3,$4,$5,$6)",&[&id,&p.client_pk,&p.credential_id,&p.revision,&label,&json!(after)]).await?;
     Ok(id)
 }
@@ -488,6 +503,7 @@ async fn page_impl(
         .map_err(|_| ApiError::bad("查询格式无效"))?
         .as_bytes(),
     );
+    let hash = cursor_namespace(p, &hash);
     if let Some(cursor) = s.cursor {
         let row=pool.get().await?.query_opt("SELECT after_value FROM api_cursor WHERE id=$1 AND client_id=$2 AND credential_id=$3 AND policy_revision=$4 AND query_hash=$5 AND expires_at>NOW()",&[&cursor,&p.client_pk,&p.credential_id,&p.revision,&hash]).await?.ok_or_else(||ApiError::bad("游标失效或与当前查询不匹配"))?;
         body["search_after"] = row.get::<_, Value>(0);

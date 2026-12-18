@@ -234,3 +234,6 @@ issuer = ""
 web_origin = ""
 callback_origin = ""
 ca_certificate_file = ""
+open_api_oauth_enabled = false
+open_api_oauth_audience = ""
+open_api_oauth_token_url = ""
