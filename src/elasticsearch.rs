@@ -1044,6 +1044,32 @@ impl ElasticsearchService {
         });
     }
 
+    pub(crate) fn current_endpoint_index_name(&self) -> String {
+        self.inner.config.current_endpoint_index.clone()
+    }
+
+    pub(crate) async fn raw_search(&self, index: &str, body: &Value) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::AssetSearch,
+            Method::POST,
+            &format!("{index}/_search"),
+            |request| request.json(body),
+        )
+        .await
+    }
+
+    pub(crate) async fn raw_bulk(&self, body: &str) -> Result<Value, String> {
+        self.send_bulk_with_retry(
+            &format!(
+                "/_bulk?wait_for_active_shards={}",
+                self.inner.config.write_wait_for_active_shards
+            ),
+            body,
+            false,
+        )
+        .await
+    }
+
     async fn send_bulk_with_retry(
         &self,
         path: &str,

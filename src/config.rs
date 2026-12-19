@@ -3053,6 +3053,11 @@ pub enum ServerCommand {
         #[command(subcommand)]
         command: ProductRulesCommand,
     },
+    /// CDN 识别规则、数据集与重算管理
+    Cdn {
+        #[command(subcommand)]
+        command: crate::cdn::cli::CdnCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]

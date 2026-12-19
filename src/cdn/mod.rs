@@ -1,8 +1,14 @@
 //! CDN, cloud WAF, and edge-proxy identification engine.
 #![allow(dead_code)]
+pub mod cli;
+pub(crate) mod feeds;
 pub(crate) mod infer;
 pub(crate) mod matcher;
 pub(crate) mod model;
+pub(crate) mod rebuild;
+pub(crate) mod routes;
+pub(crate) mod settings;
+pub(crate) mod store;
 
 #[allow(unused_imports)]
 pub(crate) use infer::{EndpointInput, extract_tls_default_cert, infer_domain, infer_endpoint};

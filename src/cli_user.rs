@@ -74,6 +74,9 @@ pub(crate) async fn execute(
         ServerCommand::ProductRules { command } => {
             crate::service_products::execute_rules_command(command).map_err(Into::into)
         }
+        ServerCommand::Cdn { command } => crate::cdn::cli::execute(command, pool, encrypt_key)
+            .await
+            .map_err(|error| error.into()),
     }
 }
 

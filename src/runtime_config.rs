@@ -35,6 +35,7 @@ pub const SYSLOG_NAMESPACE: &str = crate::syslog::config::NAMESPACE;
 
 pub const FEDERATION_NAMESPACE: &str = crate::federation::policy::NAMESPACE;
 pub const DOMAIN_DISCOVERY_NAMESPACE: &str = crate::domain_scope::runtime::NAMESPACE;
+pub const CDN_NAMESPACE: &str = crate::cdn::settings::NAMESPACE;
 
 #[derive(Clone, Debug)]
 pub struct Versioned<T> {

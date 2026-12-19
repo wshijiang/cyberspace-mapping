@@ -404,6 +404,11 @@ pub async fn init_database_table(
             "../../source/database/migrate_config_groups.sql"
         ))
         .await?;
+    transaction
+        .batch_execute(include_str!(
+            "../../source/database/migrate_cdn_identification.sql"
+        ))
+        .await?;
     transaction.commit().await?;
 
     Ok(())

@@ -229,6 +229,9 @@ pub async fn run(args: Clis) -> io::Result<()> {
             config.product_rules.file.as_deref(),
         )
         .await?;
+        if let Err(error) = crate::cdn::store::initialize(&db_pool).await {
+            tracing::warn!(event = "CdnStoreInitFailed", %error, "CDN 规则库回退到内置快照");
+        }
     }
     if let Some(command) = args.command.as_ref() {
         cli_user::execute(
@@ -764,6 +767,14 @@ pub async fn run(args: Clis) -> io::Result<()> {
             elasticsearch_service.clone(),
             system_maintenance_state.clone(),
         ),
+    );
+    background.spawn(
+        "cdn-feed-refresh",
+        crate::cdn::feeds::run_scheduler(db_pool.clone(), network_proxy.clone()),
+    );
+    background.spawn(
+        "cdn-rebuild",
+        crate::cdn::rebuild::run_worker(db_pool.clone(), elasticsearch_service.clone()),
     );
     let rate_limiter = RateLimitMiddleware::default();
     background.spawn(
