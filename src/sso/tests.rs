@@ -61,6 +61,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         include_str!("../../source/database/init.sql"),
         include_str!("../../source/database/migrate_open_api.sql"),
         include_str!("../../source/database/migrate_account_security.sql"),
+        include_str!("../../source/database/migrate_config_groups.sql"),
     ] {
         client.batch_execute(sql).await.unwrap();
     }
@@ -701,6 +702,7 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
         include_str!("../../source/database/init.sql"),
         include_str!("../../source/database/migrate_open_api.sql"),
         include_str!("../../source/database/migrate_account_security.sql"),
+        include_str!("../../source/database/migrate_config_groups.sql"),
         include_str!("../../source/database/migrate_sso.sql"),
         LOGIN_SCHEMA,
         SCIM_SCHEMA,
@@ -1253,6 +1255,54 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
         .unwrap()
         .get(0);
     assert!(bob_oidc_revoked);
+
+    // Reusable IP group allowlist works and fails closed if group is deleted
+    let ip_group_id = uuid::Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO user_config_group(id, owner_id, kind, name, entries)
+             VALUES($1, 1, 'ip', 'SCIM IdP Egress', '[\"198.51.100.0/24\"]'::jsonb)",
+            &[&ip_group_id],
+        )
+        .await
+        .unwrap();
+    let group_saved = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri("/api/config/sso/scim"))
+            .set_json(json!({
+                "enabled": true,
+                "allow_profile_sync": false,
+                "ip_allowlist": ["203.0.113.0/24"],
+                "ip_group_ids": [ip_group_id],
+                "change_reason": "attach ip group"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(group_saved.status(), StatusCode::OK);
+    let group_body: Value = http_test::read_body_json(group_saved).await;
+    assert_eq!(group_body["data"]["ip_group_ids"], json!([ip_group_id]));
+    assert_eq!(group_body["data"]["ip_allowlist_valid"], json!(true));
+    let from_group_ok = http_test::call_service(
+        &app,
+        http_test::TestRequest::get()
+            .uri("/api/scim/v2/Users")
+            .peer_addr("198.51.100.42:443".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {bearer}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(from_group_ok.status(), StatusCode::OK);
+    client
+        .execute("DELETE FROM user_config_group WHERE id=$1", &[&ip_group_id])
+        .await
+        .unwrap();
+    let group_deleted_closed = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::get().uri("/api/scim/v2/Users")).to_request(),
+    )
+    .await;
+    assert_eq!(group_deleted_closed.status(), StatusCode::FORBIDDEN);
 
     // Revoke token disables SCIM
     let revoke = http_test::call_service(

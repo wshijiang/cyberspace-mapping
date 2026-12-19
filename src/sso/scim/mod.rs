@@ -220,8 +220,24 @@ async fn authenticate(req: &HttpRequest, pool: &Pool) -> Result<ScimContext, Sci
             "SCIM v2 provisioning is disabled",
         ));
     }
+    let effective_allowlist = match settings.ip_policy.effective() {
+        Ok(allowlist) => allowlist,
+        Err(_) => {
+            let mut event =
+                AuditEvent::anonymous("authentication", "scim.source_rejected", "denied");
+            event.reason_code = Some("scim_ip_allowlist_invalid".to_owned());
+            event.response_status = Some(403);
+            audit::write_standalone(pool, &context, &event).await;
+            return Err(ScimError::new(
+                StatusCode::FORBIDDEN,
+                None,
+                "scim_ip_allowlist_invalid",
+                "SCIM IP allowlist group configuration is invalid",
+            ));
+        }
+    };
     let source_ip = request_ip(req);
-    if !login_ip_is_allowed(&settings.ip_allowlist, source_ip) {
+    if !login_ip_is_allowed(&effective_allowlist, source_ip) {
         let mut event = AuditEvent::anonymous("authentication", "scim.source_rejected", "denied");
         event.reason_code = Some("scim_ip_not_allowlisted".to_owned());
         event.response_status = Some(403);

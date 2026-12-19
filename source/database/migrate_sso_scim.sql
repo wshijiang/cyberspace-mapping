@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS sso_scim_settings (
     enabled BOOLEAN NOT NULL DEFAULT FALSE,
     allow_profile_sync BOOLEAN NOT NULL DEFAULT TRUE,
     ip_allowlist CIDR[] NOT NULL DEFAULT ARRAY[]::CIDR[],
+    ip_group_ids UUID[] NOT NULL DEFAULT ARRAY[]::UUID[],
     token_hash TEXT,
     token_prefix TEXT,
     token_created_at TIMESTAMPTZ,
@@ -11,6 +12,20 @@ CREATE TABLE IF NOT EXISTS sso_scim_settings (
     updated_by_user_id INT REFERENCES users(id),
     CHECK (cardinality(ip_allowlist) <= 64)
 );
+ALTER TABLE sso_scim_settings
+    ADD COLUMN IF NOT EXISTS ip_group_ids UUID[] NOT NULL DEFAULT ARRAY[]::UUID[];
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'sso_scim_settings'::regclass
+          AND conname = 'sso_scim_settings_ip_group_ids_size_check'
+    ) THEN
+        ALTER TABLE sso_scim_settings
+            ADD CONSTRAINT sso_scim_settings_ip_group_ids_size_check
+            CHECK (cardinality(ip_group_ids) <= 50 AND array_position(ip_group_ids, NULL) IS NULL);
+    END IF;
+END $$;
 INSERT INTO sso_scim_settings(singleton) VALUES(TRUE) ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS scim_user (

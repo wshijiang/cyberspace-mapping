@@ -123,7 +123,7 @@ IdP 发送签名退出令牌后，带 `sid` 的通知撤销对应客户端会话
 
 - **账号归类**：通过 SCIM v2 `POST /api/scim/v2/Users` 创建的账号与自动注册归类一致（`sso_only = TRUE`、默认只读角色 `READ_ONLY`、无可用本地密码、记录 `auth.oidc_provision` 审计事件）。创建时要求 `userName` 与有效邮箱；提供 `externalId` 时自动绑定 `oidc_identity`。未提供 `externalId` 的账号在首次使用已验证邮箱完成 OIDC 登录时自动关联。
 - **自动更新资料与管理员保护**：开启「自动更新用户资料」后，`PUT` / `PATCH /api/scim/v2/Users/{id}` 会同步非管理员用户的用户名和邮箱，并支持通过 `active` 启停账号（停用会立即失效其活动会话）以及通过 `DELETE` 软删除非管理员账号。**如果目标用户是管理员（`role = 1`），系统会直接忽略更新或删除请求**，不做任何数据库修改，并记录 `scim.user_ignored` 审计事件。
-- **服务器白名单**：管理员可在控制台或 CLI 配置 SCIM 服务器 IP/CIDR 白名单（最多 64 条，留空表示不限制来源，生产环境建议配置为 IdP 出口地址）。非白名单来源会被拒绝并返回 `403` 与 `scim.source_rejected` 审计事件。
+- **服务器白名单**：管理员可在控制台或 CLI 配置 SCIM 服务器 IP/CIDR 白名单（直接地址最多 64 条）以及复用的 IP 组（`user_config_group`，最多 50 个管理员拥有的 IP 组，展开合并后最多 10000 条）。直接地址和 IP 组均为空时表示不限制来源，生产环境建议配置为 IdP 出口地址；若引用的 IP 组被删除或为空，请求将按失败关闭（fail-closed）策略拒绝并返回 `403`（`scim_ip_allowlist_invalid`）。非白名单来源会被拒绝并返回 `403` 与 `scim.source_rejected` 审计事件。
 - **Bearer 令牌**：令牌以 `nm_scim_` 开头，数据库仅保存 SHA-256 摘要，生成或轮换后仅展示一次。吊销令牌会自动关闭 SCIM v2。
 - **支持的协议端点**（基础路径 `/api/scim/v2`，响应 `application/scim+json`）：
   - `GET /ServiceProviderConfig`
@@ -180,7 +180,7 @@ cyberspace-mapping-server --config ./config.toml sso disable --expected-revision
 cyberspace-mapping-server --config ./config.toml sso rollback 3 --expected-revision 5 --reason '恢复已试登的修订'
 cyberspace-mapping-server --config ./config.toml sso scim show
 cyberspace-mapping-server --config ./config.toml sso scim token generate --reason '初始化 SCIM 令牌'
-cyberspace-mapping-server --config ./config.toml sso scim set --enabled true --allow-profile-sync true --allow-ip 203.0.113.10/32 --reason '启用 SCIM v2'
+cyberspace-mapping-server --config ./config.toml sso scim set --enabled true --allow-profile-sync true --allow-ip 203.0.113.10/32 --allow-ip-group <ip-group-uuid> --reason '启用 SCIM v2'
 cyberspace-mapping-server --config ./config.toml sso scim token revoke --reason '吊销 SCIM 令牌'
 ```
 
@@ -206,7 +206,7 @@ cyberspace-mapping-server --config ./config.toml sso scim token revoke --reason 
 | `POST /api/config/sso/disable` | 暂停新登录 | `expected_revision`、`change_reason` |
 | `POST /api/config/sso/secret/{version}/retire` | 废弃未被草稿或生效配置使用的密钥版本 | `expected_revision`、`change_reason` |
 | `POST /api/config/sso/revoke-sessions` | 撤销指定签发者的 SSO 会话 | `issuer`、`change_reason` |
-| `GET`、`PUT /api/config/sso/scim` | 读取或更新 SCIM v2 开关、资料同步与 IP 白名单 | `enabled`、`allow_profile_sync`、`ip_allowlist`、`change_reason` |
+| `GET`、`PUT /api/config/sso/scim` | 读取或更新 SCIM v2 开关、资料同步与 IP 白名单 | `enabled`、`allow_profile_sync`、`ip_allowlist`、`ip_group_ids`、`change_reason` |
 | `POST`、`DELETE /api/config/sso/scim/token` | 生成（轮换）或吊销 SCIM v2 访问令牌 | `change_reason` |
 | `GET`、`POST`、`DELETE /api/admin/users/{user_id}/oidc-binding` | 查看、邀请或解除企业身份绑定 | 创建邀请时填写 `revision` |
 

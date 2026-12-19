@@ -106,6 +106,8 @@ pub enum ScimCommand {
         allow_profile_sync: bool,
         #[arg(long = "allow-ip")]
         ip_allowlist: Vec<String>,
+        #[arg(long = "allow-ip-group")]
+        ip_group_ids: Vec<uuid::Uuid>,
         #[arg(long, default_value = "")]
         reason: String,
     },
@@ -214,8 +216,35 @@ pub(crate) async fn execute(
             .query_one("SELECT to_regclass('sso_scim_settings') IS NOT NULL", &[])
             .await?
             .get(0);
-        if !scim_ready {
+        let scim_groups_ready: bool = if scim_ready {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM information_schema.columns
+                         WHERE table_schema = current_schema()
+                           AND table_name = 'sso_scim_settings'
+                           AND column_name = 'ip_group_ids'
+                     )",
+                    &[],
+                )
+                .await?
+                .get(0)
+        } else {
+            false
+        };
+        if !scim_ready || !scim_groups_ready {
             client.batch_execute(super::SCIM_SCHEMA).await?;
+        }
+        let groups_ready: bool = client
+            .query_one("SELECT to_regclass('user_config_group') IS NOT NULL", &[])
+            .await?
+            .get(0);
+        if !groups_ready {
+            client
+                .batch_execute(include_str!(
+                    "../../source/database/migrate_config_groups.sql"
+                ))
+                .await?;
         }
     }
     let provider = Provider::new(trust.clone());
@@ -335,6 +364,7 @@ pub(crate) async fn execute(
                 enabled,
                 allow_profile_sync,
                 ip_allowlist,
+                ip_group_ids,
                 reason,
             } => {
                 super::scim::config::update(
@@ -343,6 +373,7 @@ pub(crate) async fn execute(
                         enabled: *enabled,
                         allow_profile_sync: *allow_profile_sync,
                         ip_allowlist: ip_allowlist.clone(),
+                        ip_group_ids: ip_group_ids.clone(),
                         change_reason: reason.clone(),
                     },
                     Actor::Cli,

@@ -1,14 +1,17 @@
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
-use cidr::IpCidr;
 use deadpool_postgres::{GenericClient, Pool};
 use openssl::{memcmp, rand::rand_bytes, sha::sha256};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::super::{Actor, lifecycle, optional_text};
 use crate::audit::{self, AuditContext};
 use crate::login_allowlist::{
-    MAX_LOGIN_ALLOWLIST_ENTRIES, display_login_allowlist, normalize_login_allowlist,
+    IpGroup, LoginIpPolicy, MAX_EFFECTIVE_ENTRIES, MAX_LOGIN_ALLOWLIST_ENTRIES,
+    MAX_LOGIN_IP_GROUPS, display_login_allowlist, normalize_login_allowlist,
 };
 use crate::open_api::{ApiError, Result};
 
@@ -18,7 +21,7 @@ const CONFIGURATION_RESOURCE: &str = "sso_scim";
 pub(super) struct ScimSettings {
     pub enabled: bool,
     pub allow_profile_sync: bool,
-    pub ip_allowlist: Vec<IpCidr>,
+    pub ip_policy: LoginIpPolicy,
     pub token_hash: Option<String>,
 }
 
@@ -29,6 +32,8 @@ pub(in crate::sso) struct UpdateInput {
     pub allow_profile_sync: bool,
     #[serde(default)]
     pub ip_allowlist: Vec<String>,
+    #[serde(default)]
+    pub ip_group_ids: Vec<Uuid>,
     #[serde(default)]
     pub change_reason: String,
 }
@@ -43,15 +48,29 @@ pub(in crate::sso) struct ReasonInput {
 pub(super) async fn load(client: &impl GenericClient) -> Result<ScimSettings> {
     let row = client
         .query_one(
-            "SELECT enabled, allow_profile_sync, ip_allowlist, token_hash
-             FROM sso_scim_settings WHERE singleton",
+            "SELECT s.enabled, s.allow_profile_sync, s.ip_allowlist, s.ip_group_ids, s.token_hash,
+                    (SELECT COALESCE(
+                         jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'values', g.entries) ORDER BY g.id),
+                         '[]'::jsonb
+                     )
+                     FROM user_config_group g
+                     JOIN users owner ON owner.id = g.owner_id
+                     WHERE g.id = ANY(s.ip_group_ids) AND g.kind = 'ip' AND owner.role = 1
+                    ) AS ip_groups
+             FROM sso_scim_settings s WHERE s.singleton",
             &[],
         )
         .await?;
+    let groups: Vec<IpGroup> =
+        serde_json::from_value(row.get("ip_groups")).map_err(|_| ApiError::unavailable())?;
     Ok(ScimSettings {
         enabled: row.get("enabled"),
         allow_profile_sync: row.get("allow_profile_sync"),
-        ip_allowlist: row.get("ip_allowlist"),
+        ip_policy: LoginIpPolicy {
+            entries: row.get("ip_allowlist"),
+            group_ids: row.get("ip_group_ids"),
+            groups,
+        },
         token_hash: row.get("token_hash"),
     })
 }
@@ -100,7 +119,15 @@ pub(in crate::sso) async fn read(pool: &Pool) -> Result<Value> {
     let client = pool.get().await?;
     let row = client
         .query_one(
-            "SELECT s.enabled, s.allow_profile_sync, s.ip_allowlist,
+            "SELECT s.enabled, s.allow_profile_sync, s.ip_allowlist, s.ip_group_ids,
+                    (SELECT COALESCE(
+                         jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'values', g.entries) ORDER BY g.id),
+                         '[]'::jsonb
+                     )
+                     FROM user_config_group g
+                     JOIN users owner ON owner.id = g.owner_id
+                     WHERE g.id = ANY(s.ip_group_ids) AND g.kind = 'ip' AND owner.role = 1
+                    ) AS ip_groups,
                     s.token_hash IS NOT NULL AS has_token,
                     s.token_prefix, s.token_created_at, s.token_last_used_at,
                     a.active_revision IS NOT NULL AS sso_active
@@ -109,11 +136,33 @@ pub(in crate::sso) async fn read(pool: &Pool) -> Result<Value> {
             &[],
         )
         .await?;
-    let allowlist: Vec<IpCidr> = row.get("ip_allowlist");
+    let groups: Vec<IpGroup> =
+        serde_json::from_value(row.get("ip_groups")).map_err(|_| ApiError::unavailable())?;
+    let ip_policy = LoginIpPolicy {
+        entries: row.get("ip_allowlist"),
+        group_ids: row.get("ip_group_ids"),
+        groups,
+    };
+    let ip_groups = ip_policy
+        .group_ids
+        .iter()
+        .map(|id| {
+            let group = ip_policy.groups.iter().find(|group| group.id == *id);
+            json!({
+                "id": id,
+                "name": group.map(|group| group.name.as_str()).unwrap_or(""),
+                "available": group.is_some_and(|group| !group.values.is_empty()),
+                "item_count": group.map(|group| group.values.len()).unwrap_or(0),
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "enabled": row.get::<_, bool>("enabled"),
         "allow_profile_sync": row.get::<_, bool>("allow_profile_sync"),
-        "ip_allowlist": display_login_allowlist(&allowlist),
+        "ip_allowlist": display_login_allowlist(&ip_policy.entries),
+        "ip_group_ids": ip_policy.group_ids,
+        "ip_groups": ip_groups,
+        "ip_allowlist_valid": ip_policy.effective().is_ok(),
         "has_token": row.get::<_, bool>("has_token"),
         "token_prefix": row.get::<_, Option<String>>("token_prefix"),
         "token_created_at": row.get::<_, Option<DateTime<Utc>>>("token_created_at"),
@@ -121,6 +170,8 @@ pub(in crate::sso) async fn read(pool: &Pool) -> Result<Value> {
         "endpoint_path": super::BASE_PATH,
         "sso_active": row.get::<_, bool>("sso_active"),
         "max_ip_allowlist_entries": MAX_LOGIN_ALLOWLIST_ENTRIES,
+        "max_ip_groups": MAX_LOGIN_IP_GROUPS,
+        "max_effective_ip_allowlist_entries": MAX_EFFECTIVE_ENTRIES,
     }))
 }
 
@@ -135,28 +186,87 @@ pub(in crate::sso) async fn update(
     }
     let ip_allowlist =
         normalize_login_allowlist(&input.ip_allowlist).map_err(|e| ApiError::bad(e.to_string()))?;
+    let group_ids: Vec<Uuid> = input
+        .ip_group_ids
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if group_ids.len() > MAX_LOGIN_IP_GROUPS {
+        return Err(ApiError::bad("白名单最多允许 50 个 IP 组"));
+    }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
     let (user_id, mut event) = lifecycle::actor(&tx, caller, "config.sso.scim.update").await?;
     let current = tx
         .query_one(
-            "SELECT token_hash FROM sso_scim_settings WHERE singleton FOR UPDATE",
+            "SELECT token_hash, ip_group_ids FROM sso_scim_settings WHERE singleton FOR UPDATE",
             &[],
         )
         .await?;
     let token_hash: Option<String> = current.get("token_hash");
+    let old_group_ids: Vec<Uuid> = current.get("ip_group_ids");
     if input.enabled && token_hash.is_none() {
         return Err(ApiError::bad("启用 SCIM v2 前请先生成访问令牌"));
     }
+    let group_rows = if group_ids.is_empty() {
+        Vec::new()
+    } else {
+        match caller {
+            Actor::Admin(user, _) => {
+                tx.query(
+                    "SELECT g.id, g.name, g.entries
+                     FROM user_config_group g
+                     JOIN users owner ON owner.id = g.owner_id
+                     WHERE g.id = ANY($1) AND g.kind = 'ip'
+                       AND (g.owner_id = $2 OR (g.id = ANY($3) AND owner.role = 1))
+                     ORDER BY g.id FOR SHARE",
+                    &[&group_ids, &user.id, &old_group_ids],
+                )
+                .await?
+            }
+            Actor::Cli => {
+                tx.query(
+                    "SELECT g.id, g.name, g.entries
+                     FROM user_config_group g
+                     JOIN users owner ON owner.id = g.owner_id
+                     WHERE g.id = ANY($1) AND g.kind = 'ip' AND owner.role = 1
+                     ORDER BY g.id FOR SHARE",
+                    &[&group_ids],
+                )
+                .await?
+            }
+        }
+    };
+    let groups = group_rows
+        .into_iter()
+        .map(|row| {
+            Ok(IpGroup {
+                id: row.get("id"),
+                name: row.get("name"),
+                values: serde_json::from_value(row.get("entries"))
+                    .map_err(|_| ApiError::unavailable())?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ip_policy = LoginIpPolicy {
+        entries: ip_allowlist,
+        group_ids,
+        groups,
+    };
+    ip_policy
+        .effective()
+        .map_err(|e| ApiError::bad(e.to_string()))?;
     tx.execute(
         "UPDATE sso_scim_settings
-         SET enabled=$1, allow_profile_sync=$2, ip_allowlist=$3,
-             updated_at=NOW(), updated_by_user_id=$4
+         SET enabled=$1, allow_profile_sync=$2, ip_allowlist=$3, ip_group_ids=$4,
+             updated_at=NOW(), updated_by_user_id=$5
          WHERE singleton",
         &[
             &input.enabled,
             &input.allow_profile_sync,
-            &ip_allowlist,
+            &ip_policy.entries,
+            &ip_policy.group_ids,
             &user_id,
         ],
     )
@@ -165,7 +275,8 @@ pub(in crate::sso) async fn update(
     event.metadata = json!({
         "enabled": input.enabled,
         "allow_profile_sync": input.allow_profile_sync,
-        "ip_allowlist_count": ip_allowlist.len(),
+        "ip_allowlist_count": ip_policy.entries.len(),
+        "ip_group_count": ip_policy.group_ids.len(),
         "change_reason": input.change_reason,
     });
     audit::write(&tx, context, &event).await?;
