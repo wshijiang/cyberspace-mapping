@@ -81,6 +81,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/config/scan", "读取扫描默认配置"),
     ("GET /api/config/network-proxy", "读取全局网络代理"),
     ("GET /api/config/sso/pilot", "读取 SSO 试点绑定状态"),
+    ("GET /api/config/sso/scim", "读取 SCIM v2 配置"),
     ("GET /api/domain-discovery/settings", "读取域名发现代理"),
     ("GET /api/config/security/session", "读取会话有效期"),
     (
@@ -245,6 +246,9 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "POST /api/config/sso/registration-invitations",
         "生成企业单点登录注册邀请",
     ),
+    ("PUT /api/config/sso/scim", "保存 SCIM v2 配置"),
+    ("POST /api/config/sso/scim/token", "生成 SCIM v2 访问令牌"),
+    ("DELETE /api/config/sso/scim/token", "吊销 SCIM v2 访问令牌"),
     (
         "POST /api/domain-discovery/settings/clear",
         "清除域名发现代理",

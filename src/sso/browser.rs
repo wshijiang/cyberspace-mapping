@@ -572,6 +572,7 @@ async fn callback(
             let path = local_return.unwrap_or(match error.code {
                 "oidc_invitation_invalid" => "/login?oidc=invitation_invalid",
                 "oidc_profile_required" => "/login?oidc=profile_required",
+                "oidc_email_required" => "/login?oidc=email_required",
                 "oidc_account_conflict" => "/login?oidc=account_conflict",
                 _ => "/login?oidc=failed",
             });
@@ -623,6 +624,10 @@ pub(super) async fn complete_invitation(
         .ok_or_else(denied)?;
     let purpose: String = row.get(0);
     let action = if purpose == BIND {
+        let email = identity
+            .email
+            .as_deref()
+            .ok_or_else(super::provider::email_required)?;
         let row = tx.query_opt(
             "INSERT INTO oidc_identity(user_id,issuer,subject) VALUES($1,$2,$3)
              ON CONFLICT(issuer,subject) DO UPDATE SET revoked_at=NULL WHERE oidc_identity.user_id=EXCLUDED.user_id
@@ -636,7 +641,7 @@ pub(super) async fn complete_invitation(
         }
         tx.execute(
             "UPDATE users SET email=$2,update_at=NOW() WHERE id=$1 AND NULLIF(btrim(email),'') IS NULL",
-            &[&user_id,&identity.email],
+            &[&user_id,&email],
         ).await?;
         "auth.oidc_bind"
     } else {
@@ -694,8 +699,12 @@ async fn make_session(
         if account.is_some() {
             return Err(registration::invalid_invitation());
         }
-        registration::redeem(&tx, invitation, active.generation, &identity.email).await?;
-        registration::provision(&tx, issuer, &identity, context).await?
+        let email = identity
+            .email
+            .as_deref()
+            .ok_or_else(super::provider::email_required)?;
+        registration::redeem(&tx, invitation, active.generation, email).await?;
+        registration::provision(&tx, issuer, &identity, email, context).await?
     } else if let Some(account) = account {
         if tx
             .query_opt(
@@ -708,8 +717,16 @@ async fn make_session(
             return Err(denied());
         }
         account
+    } else if let Some(account) =
+        super::scim::claim_unlinked_account(&tx, issuer, &identity, context).await?
+    {
+        account
     } else if active.candidate.settings.registration_mode == super::RegistrationMode::Automatic {
-        registration::provision(&tx, issuer, &identity, context).await?
+        let email = identity
+            .email
+            .as_deref()
+            .ok_or_else(super::provider::email_required)?;
+        registration::provision(&tx, issuer, &identity, email, context).await?
     } else {
         return Err(denied());
     };

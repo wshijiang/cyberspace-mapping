@@ -67,6 +67,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     assert!(!cli::storage_initialized(&pool).await.unwrap());
     client.batch_execute(MIGRATION).await.unwrap();
     client.batch_execute(LOGIN_SCHEMA).await.unwrap();
+    client.batch_execute(SCIM_SCHEMA).await.unwrap();
     assert!(cli::storage_initialized(&pool).await.unwrap());
     let password_hash = crate::identity::generate_hash_password(
         PASSWORD,
@@ -344,7 +345,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     let identity = |subject: &str| provider::Identity {
         subject: subject.into(),
         username: "pilot".into(),
-        email: "pilot@example.invalid".into(),
+        email: None,
         sid: None,
         auth_time: None,
         issued_at: 0,
@@ -394,19 +395,67 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         )
         .await
         .unwrap();
+    // Trial succeeds without email, while binding must require a verified email.
+    let bind_invite = lifecycle::invitation(
+        &pool,
+        &provider,
+        2,
+        3,
+        lifecycle::BIND,
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+    let bind_id: uuid::Uuid = serde_json::from_value(bind_invite["id"].clone()).unwrap();
+    client
+        .execute(
+            "UPDATE oidc_invitation SET started_at=NOW() WHERE id=$1",
+            &[&bind_id],
+        )
+        .await
+        .unwrap();
+    client.execute(
+        "INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,nonce,encrypted_verifier,return_path,invitation_id,local_session_id)
+         VALUES($1,$2,3,'bind-nonce',$3,'/user/security',$4,(SELECT id FROM session WHERE token='member-session'))",
+        &[&openssl::sha::sha256(b"bind-state").to_vec(),&openssl::sha::sha256(proof.as_bytes()).to_vec(),&ciphertext,&bind_id],
+    ).await.unwrap();
+    let bind_pending = browser::consume(&pool, &key, "bind-state", proof)
+        .await
+        .unwrap();
+    assert_eq!(
+        browser::complete_invitation(
+            &pool,
+            &bind_pending,
+            bind_id,
+            identity("member-sub"),
+            &context
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "oidc_email_required"
+    );
+
     let identity = provider::Identity {
         subject: "99999".into(),
         username: "provisioned".into(),
-        email: "provisioned@example.invalid".into(),
+        email: Some("provisioned@example.invalid".into()),
         sid: None,
         auth_time: None,
         issued_at: 0,
     };
     let tx = client.transaction().await.unwrap();
     lifecycle::config_lock(&tx).await.unwrap();
-    let account = registration::provision(&tx, &issuer, &identity, &context)
-        .await
-        .unwrap();
+    let account = registration::provision(
+        &tx,
+        &issuer,
+        &identity,
+        identity.email.as_deref().unwrap(),
+        &context,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     let user = client
         .query_one(
@@ -417,7 +466,10 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         .unwrap();
     assert_ne!(account.id.to_string(), identity.subject);
     assert_eq!(user.get::<_, &str>("username"), identity.username);
-    assert_eq!(user.get::<_, &str>("email"), identity.email);
+    assert_eq!(
+        user.get::<_, &str>("email"),
+        identity.email.as_deref().unwrap()
+    );
     assert_eq!(user.get::<_, &str>("password"), "1");
     assert_eq!(user.get::<_, i32>("role"), crate::access::READ_ONLY);
     assert!(user.get::<_, bool>("sso_only"));
@@ -460,11 +512,17 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     identity.subject = "different".into();
     identity.username = "different".into();
     assert_eq!(
-        registration::provision(&tx, &issuer, &identity, &context)
-            .await
-            .err()
-            .unwrap()
-            .code,
+        registration::provision(
+            &tx,
+            &issuer,
+            &identity,
+            identity.email.as_deref().unwrap(),
+            &context
+        )
+        .await
+        .err()
+        .unwrap()
+        .code,
         "oidc_account_conflict"
     );
     tx.rollback().await.unwrap();
@@ -591,7 +649,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     let before = provider::Identity {
         subject: "trial-subject".into(),
         username: "pilot".into(),
-        email: "pilot@example.invalid".into(),
+        email: None,
         sid: Some("sid-b".into()),
         auth_time: None,
         issued_at,
@@ -609,6 +667,607 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         .await
         .unwrap();
     tx.rollback().await.unwrap();
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+#[actix_web::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+async fn scim_v2_provisioning_allowlist_and_admin_protection() {
+    const PASSWORD: &str = "fixture-password";
+    const SECRET: &str = "fixture-client-secret";
+    let key = openssl::base64::encode_block(&[17; 32]);
+    let mut config: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let schema = format!("scim_test_{}", uuid::Uuid::new_v4().simple());
+    config.options(format!("-c search_path={schema} -c timezone=UTC"));
+    let pool = Pool::builder(deadpool_postgres::Manager::new(
+        config,
+        tokio_postgres::NoTls,
+    ))
+    .max_size(8)
+    .build()
+    .unwrap();
+    let mut client = pool.get().await.unwrap();
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("../../source/database/init.sql"),
+        include_str!("../../source/database/migrate_open_api.sql"),
+        include_str!("../../source/database/migrate_account_security.sql"),
+        include_str!("../../source/database/migrate_sso.sql"),
+        LOGIN_SCHEMA,
+        SCIM_SCHEMA,
+    ] {
+        client.batch_execute(sql).await.unwrap();
+    }
+    let password_hash = crate::identity::generate_hash_password(
+        PASSWORD,
+        crate::config::PasswordHashConfig { m: 1, t: 1, p: 1 },
+    )
+    .unwrap();
+    client
+        .execute(
+            "INSERT INTO users(id,username,password,role,email,enable_2fa,totp_secret)
+         VALUES(1,'scim-admin',$1,1,'admin@example.invalid',TRUE,'fixture'),
+               (2,'scim-member',$1,2,'member@example.invalid',FALSE,NULL)",
+            &[&password_hash],
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "SELECT setval(pg_get_serial_sequence('users','id'),(SELECT max(id) FROM users));
+             INSERT INTO session(user_id,token,csrf_token,totp_verify_successful)
+             VALUES(1,'admin-session','admin-csrf',TRUE),(2,'member-session','member-csrf',TRUE);",
+        )
+        .await
+        .unwrap();
+
+    // Activate SSO revision 3
+    let settings: Settings = serde_json::from_str(SETTINGS).unwrap();
+    let issuer = settings.issuer.clone();
+    let context = AuditContext::cli("scim test");
+    save(
+        &pool,
+        Revision {
+            expected_revision: 1,
+            change_reason: "draft".into(),
+        },
+        Change::Settings(settings.clone()),
+        &key,
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+    save(
+        &pool,
+        Revision {
+            expected_revision: 2,
+            change_reason: "secret".into(),
+        },
+        Change::Secret(SECRET.into()),
+        &key,
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+    client
+        .execute(
+            "INSERT INTO oidc_identity(user_id,issuer,subject) VALUES(1,$1,'admin-sub')",
+            &[&issuer],
+        )
+        .await
+        .unwrap();
+    let trial_id: uuid::Uuid = client
+        .query_one(
+            "INSERT INTO oidc_invitation(id,purpose,user_id,revision,secret_version,started_at,completed_at,trial_identity_id)
+             VALUES($1,'trial',1,3,3,NOW(),NOW(),(SELECT id FROM oidc_identity WHERE user_id=1)) RETURNING id",
+            &[&uuid::Uuid::new_v4()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let _ = trial_id;
+    let provider = provider::Provider::new(provider::TrustConfig {
+        issuer: settings.issuer.clone(),
+        web_origin: settings.web_origin.clone(),
+        callback_origin: settings.web_origin.clone(),
+        ..provider::TrustConfig::default()
+    });
+    lifecycle::change_activation(
+        &pool,
+        &provider,
+        &key,
+        Revision {
+            expected_revision: 3,
+            change_reason: "enable".into(),
+        },
+        lifecycle::Activation::Enable(3),
+        Actor::Cli,
+        &context,
+    )
+    .await
+    .unwrap();
+
+    let app = http_test::init_service(
+        App::new()
+            .app_data(web::Data::new(pool.clone()))
+            .app_data(web::Data::new(crate::config::ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                encrypt_key: key.clone(),
+                max_body_size: 1024 * 1024,
+            }))
+            .configure(crate::http::configure)
+            .wrap(crate::middlewares::csrfmiddleware::CsrfMiddleware)
+            .wrap(crate::middlewares::smiddleware::AuthMiddleware)
+            .wrap(crate::api_response::ApiErrorMiddleware),
+    )
+    .await;
+
+    let admin = |req: http_test::TestRequest| {
+        req.cookie(Cookie::new("session", "admin-session"))
+            .insert_header(("X-CSRF-Token", "admin-csrf"))
+    };
+
+    // Non-admin cannot read SCIM config
+    let forbidden = http_test::call_service(
+        &app,
+        http_test::TestRequest::get()
+            .uri("/api/config/sso/scim")
+            .cookie(Cookie::new("session", "member-session"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Step-up required for SCIM writes
+    let no_step_up = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri("/api/config/sso/scim"))
+            .set_json(json!({"enabled": true, "allow_profile_sync": true, "ip_allowlist": []}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(no_step_up.status(), StatusCode::FORBIDDEN);
+
+    let verified = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::post().uri("/api/user/security/verify"))
+            .set_json(json!({"purpose":"sso_configuration", "password":PASSWORD}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(verified.status(), StatusCode::OK);
+
+    // Cannot enable SCIM without token
+    let no_token = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri("/api/config/sso/scim"))
+            .set_json(json!({"enabled": true, "allow_profile_sync": true, "ip_allowlist": []}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(no_token.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Disabled SCIM returns 403
+    let disabled_resp = http_test::call_service(
+        &app,
+        http_test::TestRequest::get()
+            .uri("/api/scim/v2/Users")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(disabled_resp.status(), StatusCode::FORBIDDEN);
+
+    // Generate token
+    let token_resp = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::post().uri("/api/config/sso/scim/token"))
+            .set_json(json!({"change_reason": "init"}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(token_resp.status(), StatusCode::OK);
+    let token_body: Value = http_test::read_body_json(token_resp).await;
+    let bearer = token_body["data"]["token"].as_str().unwrap().to_owned();
+    assert!(bearer.starts_with("nm_scim_"));
+
+    // Enable with allowlist 203.0.113.0/24
+    let enabled_resp = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri("/api/config/sso/scim"))
+            .set_json(json!({
+                "enabled": true,
+                "allow_profile_sync": true,
+                "ip_allowlist": ["203.0.113.10/24"],
+                "change_reason": "enable scim"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(enabled_resp.status(), StatusCode::OK);
+    let enabled_body: Value = http_test::read_body_json(enabled_resp).await;
+    assert_eq!(
+        enabled_body["data"]["ip_allowlist"],
+        json!(["203.0.113.0/24"])
+    );
+
+    // Non-allowlisted IP rejected with 403
+    let bad_ip_req = http_test::TestRequest::get()
+        .uri("/api/scim/v2/Users")
+        .peer_addr("198.51.100.5:12345".parse().unwrap())
+        .insert_header(("Authorization", format!("Bearer {bearer}")))
+        .to_request();
+    let bad_ip = http_test::call_service(&app, bad_ip_req).await;
+    assert_eq!(bad_ip.status(), StatusCode::FORBIDDEN);
+
+    let scim_req = |req: http_test::TestRequest| {
+        req.peer_addr("203.0.113.25:443".parse().unwrap())
+            .insert_header(("Authorization", format!("Bearer {bearer}")))
+    };
+
+    // Invalid token rejected with 401
+    let bad_tok = http_test::call_service(
+        &app,
+        http_test::TestRequest::get()
+            .uri("/api/scim/v2/Users")
+            .peer_addr("203.0.113.25:443".parse().unwrap())
+            .insert_header(("Authorization", "Bearer nm_scim_wrong"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // Discovery endpoints work and return application/scim+json
+    for uri in [
+        "/api/scim/v2/ServiceProviderConfig",
+        "/api/scim/v2/ResourceTypes",
+        "/api/scim/v2/Schemas",
+    ] {
+        let resp = http_test::call_service(
+            &app,
+            scim_req(http_test::TestRequest::get().uri(uri)).to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert!(
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("application/scim+json")
+        );
+    }
+
+    // Create SCIM user with application/scim+json (no externalId to test first-login claim)
+    let create_no_ext = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::post().uri("/api/scim/v2/Users"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+                    "userName": "alice.scim",
+                    "emails": [{ "value": "alice.scim@example.invalid", "primary": true }],
+                    "active": true
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_no_ext.status(), StatusCode::CREATED);
+    let alice: Value = http_test::read_body_json(create_no_ext).await;
+    let alice_id: i32 = alice["id"].as_str().unwrap().parse().unwrap();
+
+    // Verify classified as automatic registration (sso_only=true, READ_ONLY)
+    let alice_row = client
+        .query_one(
+            "SELECT role, sso_only, password FROM users WHERE id=$1",
+            &[&alice_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(alice_row.get::<_, i32>("role"), crate::access::READ_ONLY);
+    assert!(alice_row.get::<_, bool>("sso_only"));
+    assert_eq!(alice_row.get::<_, &str>("password"), "1");
+
+    // Duplicate username returns 409 uniqueness
+    let dup = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::post().uri("/api/scim/v2/Users"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "userName": "alice.scim",
+                    "emails": [{ "value": "other@example.invalid", "primary": true }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // Missing email on create returns 400
+    let missing_email = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::post().uri("/api/scim/v2/Users"))
+            .insert_header(("Content-Type", "application/json"))
+            .set_payload(json!({ "userName": "noemail" }).to_string())
+            .to_request(),
+    )
+    .await;
+    assert_eq!(missing_email.status(), StatusCode::BAD_REQUEST);
+
+    // Create with externalId auto-binds oidc_identity
+    let create_ext = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::post().uri("/api/scim/v2/Users"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "userName": "bob.scim",
+                    "externalId": "idp-bob-1",
+                    "emails": [{ "value": "bob.scim@example.invalid", "primary": true }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_ext.status(), StatusCode::CREATED);
+    let bob: Value = http_test::read_body_json(create_ext).await;
+    let bob_id: i32 = bob["id"].as_str().unwrap().parse().unwrap();
+    let bob_bound: bool = client
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM oidc_identity WHERE user_id=$1 AND issuer=$2 AND subject='idp-bob-1' AND revoked_at IS NULL)",
+            &[&bob_id, &issuer],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(bob_bound);
+
+    // Search via POST /Users/.search with filter
+    let search_resp = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::post().uri("/api/scim/v2/Users/.search"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(json!({ "filter": "externalId eq \"idp-bob-1\"" }).to_string())
+            .to_request(),
+    )
+    .await;
+    assert_eq!(search_resp.status(), StatusCode::OK);
+    let search_body: Value = http_test::read_body_json(search_resp).await;
+    assert_eq!(search_body["totalResults"], 1);
+    assert_eq!(search_body["Resources"][0]["userName"], "bob.scim");
+
+    // Claim unlinked SCIM user (alice) requires email when unlinked, binds with email
+    let tx = client.transaction().await.unwrap();
+    let no_email_id = provider::Identity {
+        subject: "alice-sub".into(),
+        username: "alice.scim".into(),
+        email: None,
+        sid: None,
+        auth_time: None,
+        issued_at: 0,
+    };
+    assert_eq!(
+        scim::claim_unlinked_account(&tx, &issuer, &no_email_id, &context)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "oidc_email_required"
+    );
+    let with_email_id = provider::Identity {
+        email: Some("alice.scim@example.invalid".into()),
+        ..no_email_id
+    };
+    let claimed = scim::claim_unlinked_account(&tx, &issuer, &with_email_id, &context)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, alice_id);
+    tx.commit().await.unwrap();
+
+    // PATCH non-admin updates username and email
+    let patch_resp = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::patch().uri(&format!("/api/scim/v2/Users/{bob_id}")))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                    "Operations": [
+                        { "op": "Replace", "path": "userName", "value": "bob.updated" },
+                        { "op": "replace", "path": "emails[primary eq true].value", "value": "bob.new@example.invalid" }
+                    ]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let updated: Value = http_test::read_body_json(patch_resp).await;
+    assert_eq!(updated["userName"], "bob.updated");
+    assert_eq!(updated["emails"][0]["value"], "bob.new@example.invalid");
+
+    // Admin user PUT, PATCH, DELETE are completely ignored
+    let admin_put = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::put().uri("/api/scim/v2/Users/1"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "userName": "hacked-admin",
+                    "emails": [{ "value": "hacked@example.invalid", "primary": true }],
+                    "active": false
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(admin_put.status(), StatusCode::OK);
+    let admin_patch = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::patch().uri("/api/scim/v2/Users/1"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "Operations": [{ "op": "replace", "path": "active", "value": false }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(admin_patch.status(), StatusCode::OK);
+    let admin_del = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::delete().uri("/api/scim/v2/Users/1")).to_request(),
+    )
+    .await;
+    assert_eq!(admin_del.status(), StatusCode::NO_CONTENT);
+    let admin_row = client
+        .query_one(
+            "SELECT username, email, disabled_at IS NULL AS active, deleted_at IS NULL AS kept FROM users WHERE id=1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_row.get::<_, &str>("username"), "scim-admin");
+    assert_eq!(admin_row.get::<_, &str>("email"), "admin@example.invalid");
+    assert!(admin_row.get::<_, bool>("active"));
+    assert!(admin_row.get::<_, bool>("kept"));
+    let ignored_count: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM audit_event WHERE action='scim.user_ignored'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ignored_count, 3);
+
+    // Disable allow_profile_sync -> PATCH username ignored
+    let disable_sync = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri("/api/config/sso/scim"))
+            .set_json(json!({
+                "enabled": true,
+                "allow_profile_sync": false,
+                "ip_allowlist": ["203.0.113.0/24"],
+                "change_reason": "no sync"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(disable_sync.status(), StatusCode::OK);
+    let no_sync_patch = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::patch().uri(&format!("/api/scim/v2/Users/{bob_id}")))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "Operations": [{ "op": "replace", "path": "userName", "value": "bob.ignored" }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(no_sync_patch.status(), StatusCode::OK);
+    let no_sync_body: Value = http_test::read_body_json(no_sync_patch).await;
+    assert_eq!(no_sync_body["userName"], "bob.updated");
+
+    // Deactivate bob invalidates session
+    client
+        .execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,'bob-session','bob-csrf',TRUE)",
+            &[&bob_id],
+        )
+        .await
+        .unwrap();
+    let deactivate = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::patch().uri(&format!("/api/scim/v2/Users/{bob_id}")))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "Operations": [{ "op": "replace", "path": "active", "value": false }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(deactivate.status(), StatusCode::OK);
+    let bob_session_active: bool = client
+        .query_one(
+            "SELECT is_enable FROM session WHERE token='bob-session'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!bob_session_active);
+
+    // Delete bob soft-deletes and revokes oidc_identity
+    let del_bob = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::delete().uri(&format!("/api/scim/v2/Users/{bob_id}")))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_bob.status(), StatusCode::NO_CONTENT);
+    let bob_deleted: bool = client
+        .query_one(
+            "SELECT deleted_at IS NOT NULL FROM users WHERE id=$1",
+            &[&bob_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(bob_deleted);
+    let bob_oidc_revoked: bool = client
+        .query_one(
+            "SELECT revoked_at IS NOT NULL FROM oidc_identity WHERE user_id=$1",
+            &[&bob_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(bob_oidc_revoked);
+
+    // Revoke token disables SCIM
+    let revoke = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::delete().uri("/api/config/sso/scim/token")).to_request(),
+    )
+    .await;
+    assert_eq!(revoke.status(), StatusCode::OK);
+    let after_revoke = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::get().uri("/api/scim/v2/Users")).to_request(),
+    )
+    .await;
+    assert_eq!(after_revoke.status(), StatusCode::FORBIDDEN);
+
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await

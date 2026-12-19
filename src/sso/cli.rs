@@ -81,6 +81,42 @@ pub enum UserCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ScimTokenCommand {
+    /// 生成新的 SCIM v2 Bearer 访问令牌（旧令牌立即失效）
+    Generate {
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// 吊销当前 SCIM v2 访问令牌并关闭 SCIM
+    Revoke {
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScimCommand {
+    /// 查看当前 SCIM v2 配置
+    Show,
+    /// 更新 SCIM v2 开关、资料同步与服务器白名单
+    Set {
+        #[arg(long)]
+        enabled: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        allow_profile_sync: bool,
+        #[arg(long = "allow-ip")]
+        ip_allowlist: Vec<String>,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// 管理 SCIM v2 访问令牌
+    Token {
+        #[command(subcommand)]
+        command: ScimTokenCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum Command {
     /// 查看当前草稿与生效状态
     Show {
@@ -143,6 +179,11 @@ pub enum Command {
         #[command(subcommand)]
         command: UserCommand,
     },
+    /// 管理可选的 SCIM v2 自动开通配置与访问令牌
+    Scim {
+        #[command(subcommand)]
+        command: ScimCommand,
+    },
 }
 
 pub(crate) async fn storage_initialized(pool: &Pool) -> io::Result<bool> {
@@ -168,6 +209,13 @@ pub(crate) async fn execute(
             .get(0);
         if !ready {
             client.batch_execute(super::LOGIN_SCHEMA).await?;
+        }
+        let scim_ready: bool = client
+            .query_one("SELECT to_regclass('sso_scim_settings') IS NOT NULL", &[])
+            .await?
+            .get(0);
+        if !scim_ready {
+            client.batch_execute(super::SCIM_SCHEMA).await?;
         }
     }
     let provider = Provider::new(trust.clone());
@@ -280,6 +328,48 @@ pub(crate) async fn execute(
                 )
                 .await
             }
+        },
+        Command::Scim { command } => match command {
+            ScimCommand::Show => super::scim::config::read(pool).await,
+            ScimCommand::Set {
+                enabled,
+                allow_profile_sync,
+                ip_allowlist,
+                reason,
+            } => {
+                super::scim::config::update(
+                    pool,
+                    super::scim::config::UpdateInput {
+                        enabled: *enabled,
+                        allow_profile_sync: *allow_profile_sync,
+                        ip_allowlist: ip_allowlist.clone(),
+                        change_reason: reason.clone(),
+                    },
+                    Actor::Cli,
+                    &AuditContext::cli("sso scim set"),
+                )
+                .await
+            }
+            ScimCommand::Token { command } => match command {
+                ScimTokenCommand::Generate { reason } => {
+                    super::scim::config::rotate_token(
+                        pool,
+                        reason,
+                        Actor::Cli,
+                        &AuditContext::cli("sso scim token generate"),
+                    )
+                    .await
+                }
+                ScimTokenCommand::Revoke { reason } => {
+                    super::scim::config::revoke_token(
+                        pool,
+                        reason,
+                        Actor::Cli,
+                        &AuditContext::cli("sso scim token revoke"),
+                    )
+                    .await
+                }
+            },
         },
         Command::Set { file, edit } => {
             const MAX_SETTINGS_BYTES: u64 = 16 * 1024;

@@ -117,6 +117,7 @@ where
             || frontend_config_request
             || scanner_api_request
             || crate::sso::browser::public_request(req.method(), &path)
+            || crate::sso::scim::is_request(&path)
             || crate::human_verification::is_public_request(req.method(), &path);
         let legacy_dashboard = path.starts_with("/dashboard")
             && req

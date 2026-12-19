@@ -215,18 +215,14 @@ pub(super) async fn provision(
     tx: &Transaction<'_>,
     issuer: &str,
     identity: &Identity,
+    email: &str,
     context: &AuditContext,
 ) -> Result<Account> {
     if tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM oidc_identity WHERE issuer=$1 AND subject=$2)
             OR EXISTS(SELECT 1 FROM users WHERE username=$3 OR lower(email)=lower($4))",
-            &[
-                &issuer,
-                &identity.subject,
-                &identity.username,
-                &identity.email,
-            ],
+            &[&issuer, &identity.subject, &identity.username, &email],
         )
         .await?
         .get::<_, bool>(0)
@@ -238,7 +234,7 @@ pub(super) async fn provision(
     let id: i32 = tx.query_opt(
         "INSERT INTO users(username,email,password,role,sso_only,access_policy,login_error_count)
          VALUES($1,$2,'1',$3,TRUE,$4,0) ON CONFLICT(username) DO NOTHING RETURNING id",
-        &[&identity.username,&identity.email,&READ_ONLY,&policy],
+        &[&identity.username,&email,&READ_ONLY,&policy],
     ).await?.ok_or_else(conflict)?.get(0);
     let identity_id = tx
         .query_one(

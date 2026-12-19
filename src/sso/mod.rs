@@ -16,8 +16,10 @@ mod lifecycle;
 pub(crate) mod logout;
 pub(crate) mod provider;
 mod registration;
+pub(crate) mod scim;
 
 pub(crate) const LOGIN_SCHEMA: &str = include_str!("../../source/database/migrate_sso_login.sql");
+pub(crate) const SCIM_SCHEMA: &str = include_str!("../../source/database/migrate_sso_scim.sql");
 
 const NAMESPACE: &str = "sso";
 const CALLBACK_PATH: &str = "/api/auth/oidc/callback";

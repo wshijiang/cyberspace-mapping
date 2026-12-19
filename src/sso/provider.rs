@@ -67,7 +67,7 @@ pub(super) struct Metadata {
 pub(super) struct Identity {
     pub subject: String,
     pub username: String,
-    pub email: String,
+    pub email: Option<String>,
     pub sid: Option<String>,
     pub auth_time: Option<i64>,
     pub issued_at: i64,
@@ -575,11 +575,11 @@ fn verify(
                 .as_str()
                 .is_none_or(|standard| standard.eq_ignore_ascii_case(email))
         })
-        .ok_or_else(profile_required)?;
+        .map(str::to_owned);
     Ok(Identity {
         subject: claims.subject().as_str().to_owned(),
         username: username.to_owned(),
-        email: email.to_owned(),
+        email,
         sid: payload
             .get("sid")
             .and_then(serde_json::Value::as_str)
@@ -594,7 +594,15 @@ fn profile_required() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
         "oidc_profile_required",
-        "企业身份必须提供用户名和已验证邮箱",
+        "企业身份必须提供用户名",
+    )
+}
+
+pub(super) fn email_required() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "oidc_email_required",
+        "注册或绑定企业身份时必须提供已验证邮箱",
     )
 }
 
@@ -678,8 +686,6 @@ mod tests {
             ("exp", json!(now - 300)),
             ("nbf", json!(now + 120)),
             ("preferred_username", json!("")),
-            ("email", json!("invalid")),
-            ("email_verified", json!(false)),
         ] {
             let mut invalid = base.clone();
             invalid[claim] = value;
@@ -688,6 +694,35 @@ mod tests {
                 "{claim}"
             );
         }
+        assert_eq!(
+            verify(&metadata, &settings, &sign(&base), "expected")
+                .unwrap()
+                .email
+                .as_deref(),
+            Some("oidc-user@example.invalid")
+        );
+        for (claim, value) in [
+            ("email", json!("invalid")),
+            ("email_verified", json!(false)),
+        ] {
+            let mut no_verified_email = base.clone();
+            no_verified_email[claim] = value;
+            let identity = verify(&metadata, &settings, &sign(&no_verified_email), "expected")
+                .expect("email should be optional for standard verification");
+            assert!(identity.email.is_none(), "{claim}");
+        }
+        // Non-boolean email_verified violates CoreIdToken claim typing.
+        let mut typed_invalid = base.clone();
+        typed_invalid["email_verified"] = json!("true");
+        assert!(verify(&metadata, &settings, &sign(&typed_invalid), "expected").is_err());
+        let mut missing_email = base.clone();
+        missing_email.as_object_mut().unwrap().remove("email");
+        assert!(
+            verify(&metadata, &settings, &sign(&missing_email), "expected")
+                .unwrap()
+                .email
+                .is_none()
+        );
 
         let mapped = Settings {
             username_claim: "directory.login".into(),
@@ -706,13 +741,27 @@ mod tests {
         let identity = verify(&metadata, &mapped, &sign(&custom), "expected").unwrap();
         assert_eq!(identity.subject, "opaque-subject");
         assert_eq!(identity.username, "directory-user");
-        assert_eq!(identity.email, "directory-user@example.invalid");
+        assert_eq!(
+            identity.email.as_deref(),
+            Some("directory-user@example.invalid")
+        );
         assert!(verify(&metadata, &mapped, &sign(&base), "expected").is_err());
 
         custom["email"] = json!("another-user@example.invalid");
-        assert!(verify(&metadata, &mapped, &sign(&custom), "expected").is_err());
+        assert!(
+            verify(&metadata, &mapped, &sign(&custom), "expected")
+                .unwrap()
+                .email
+                .is_none()
+        );
         custom["email"] = json!("directory-user@example.invalid");
-        assert!(verify(&metadata, &mapped, &sign(&custom), "expected").is_ok());
+        assert_eq!(
+            verify(&metadata, &mapped, &sign(&custom), "expected")
+                .unwrap()
+                .email
+                .as_deref(),
+            Some("directory-user@example.invalid")
+        );
         custom["email_verified"] = json!("true");
         assert!(verify(&metadata, &mapped, &sign(&custom), "expected").is_err());
     }

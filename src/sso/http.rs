@@ -55,11 +55,16 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
                 "/registration-invitations",
                 web::post().to(registration_invite),
             )
+            .route("/scim", web::get().to(scim_show))
+            .route("/scim", web::put().to(scim_update))
+            .route("/scim/token", web::post().to(scim_rotate_token))
+            .route("/scim/token", web::delete().to(scim_revoke_token))
             .route(
                 "/{operation:activate|rollback|disable}",
                 web::post().to(change_activation),
             ),
     );
+    cfg.configure(super::scim::configure);
     cfg.service(
         web::resource("/api/admin/users/{user_id}/oidc-binding")
             .route(web::get().to(binding_status))
@@ -449,6 +454,77 @@ async fn revoke_sessions(
             &pool,
             &input.issuer,
             &input.change_reason,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+async fn scim_show(req: HttpRequest, pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
+    response(
+        &req,
+        if user.role == 1 {
+            super::scim::config::read(&pool).await
+        } else {
+            Err(ApiError::forbidden())
+        },
+    )
+}
+
+async fn scim_update(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Json<super::scim::config::UpdateInput>,
+) -> HttpResponse {
+    response(
+        &req,
+        super::scim::config::update(
+            &pool,
+            input.into_inner(),
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+async fn scim_rotate_token(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Json<super::scim::config::ReasonInput>,
+) -> HttpResponse {
+    response(
+        &req,
+        super::scim::config::rotate_token(
+            &pool,
+            &input.change_reason,
+            Actor::Admin(&user, &session),
+            &AuditContext::from_request(&req),
+        )
+        .await,
+    )
+}
+
+async fn scim_revoke_token(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    input: Option<web::Json<super::scim::config::ReasonInput>>,
+) -> HttpResponse {
+    let reason = input
+        .map(|body| body.into_inner().change_reason)
+        .unwrap_or_default();
+    response(
+        &req,
+        super::scim::config::revoke_token(
+            &pool,
+            &reason,
             Actor::Admin(&user, &session),
             &AuditContext::from_request(&req),
         )

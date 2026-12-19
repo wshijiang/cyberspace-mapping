@@ -1,6 +1,6 @@
 # 企业单点登录（SSO）
 
-控制台支持企业 OIDC 与本地账号并行登录。部署初始状态为关闭。管理员可以选择自动注册或邀请注册。在 IdP 客户端开放 `openid`、`profile` 和 `email`，并确认 ID Token 包含 `sub`、配置的用户名和邮箱声明，以及值为布尔 `true` 的 `email_verified`。用户名和邮箱声明默认使用 `preferred_username` 和 `email`。系统以签发者和 `sub` 关联企业身份，为新账户分配本地用户 ID。
+控制台支持企业 OIDC 与本地账号并行登录。部署初始状态为关闭。管理员可以选择自动注册或邀请注册。在 IdP 客户端开放 `openid`、`profile` 和 `email`，并确认 ID Token 包含 `sub` 和配置的用户名声明。邮箱声明和值为布尔 `true` 的 `email_verified` 仅在注册（自动或邀请）和绑定账户时强制要求，常规登录与试登时可选。用户名和邮箱声明默认使用 `preferred_username` 和 `email`。系统以签发者和 `sub` 关联企业身份，为新账户分配本地用户 ID。
 
 ## 批准部署地址
 
@@ -42,7 +42,7 @@ ca_certificate_file = ""
 
 `issuer` 和 `redirect_uri` 禁止携带用户名、密码、查询串和片段。`web_origin` 示例为 `https://console.example.com`。修改 issuer 或客户端 ID 后，需要为新草稿重新设置密钥。
 
-如果 IdP 使用自定义声明，例如 `login_name` 和 `mail`，在 SSO 草稿中填写对应的字段名，保存后完成试登再启用。字段名区分大小写，每项最多 256 字节，包含点号的名称按原样匹配顶层声明。IdP 必须为配置的邮箱提供布尔值 `email_verified: true`。当 ID Token 同时提供标准 `email` 声明时，两处邮箱须一致，大小写可不同。 [OpenID Connect Core 的标准声明](https://openid.net/specs/openid-connect-core-1_0.html#StandardClaims)
+如果 IdP 使用自定义声明，例如 `login_name` 和 `mail`，在 SSO 草稿中填写对应的字段名，保存后完成试登再启用。字段名区分大小写，每项最多 256 字节，包含点号的名称按原样匹配顶层声明。注册或绑定企业身份时，IdP 必须为配置的邮箱提供布尔值 `email_verified: true`；其他登录与试登场景仅强制要求用户名。当 ID Token 同时提供标准 `email` 声明时，两处邮箱须一致，大小写可不同。 [OpenID Connect Core 的标准声明](https://openid.net/specs/openid-connect-core-1_0.html#StandardClaims)
 
 ## 使用本地 Rauthy 验证
 
@@ -117,6 +117,23 @@ ca_certificate_file = ""
 
 IdP 发送签名退出令牌后，带 `sid` 的通知撤销对应客户端会话。仅包含 `sub` 时，撤销该签发者、客户端和用户对应的 SSO 会话。本地密码会话继续有效。重复发送同一通知会得到成功响应，系统仅应用一次。
 
+## SCIM v2 自动开通与资料同步
+
+系统可选支持 RFC 7643/7644 SCIM v2 协议，用于由身份提供方主动开通和同步用户。SCIM v2 默认关闭，启用前必须先启用 SSO 并生成 SCIM 访问令牌。
+
+- **账号归类**：通过 SCIM v2 `POST /api/scim/v2/Users` 创建的账号与自动注册归类一致（`sso_only = TRUE`、默认只读角色 `READ_ONLY`、无可用本地密码、记录 `auth.oidc_provision` 审计事件）。创建时要求 `userName` 与有效邮箱；提供 `externalId` 时自动绑定 `oidc_identity`。未提供 `externalId` 的账号在首次使用已验证邮箱完成 OIDC 登录时自动关联。
+- **自动更新资料与管理员保护**：开启「自动更新用户资料」后，`PUT` / `PATCH /api/scim/v2/Users/{id}` 会同步非管理员用户的用户名和邮箱，并支持通过 `active` 启停账号（停用会立即失效其活动会话）以及通过 `DELETE` 软删除非管理员账号。**如果目标用户是管理员（`role = 1`），系统会直接忽略更新或删除请求**，不做任何数据库修改，并记录 `scim.user_ignored` 审计事件。
+- **服务器白名单**：管理员可在控制台或 CLI 配置 SCIM 服务器 IP/CIDR 白名单（最多 64 条，留空表示不限制来源，生产环境建议配置为 IdP 出口地址）。非白名单来源会被拒绝并返回 `403` 与 `scim.source_rejected` 审计事件。
+- **Bearer 令牌**：令牌以 `nm_scim_` 开头，数据库仅保存 SHA-256 摘要，生成或轮换后仅展示一次。吊销令牌会自动关闭 SCIM v2。
+- **支持的协议端点**（基础路径 `/api/scim/v2`，响应 `application/scim+json`）：
+  - `GET /ServiceProviderConfig`
+  - `GET /ResourceTypes`、`GET /ResourceTypes/{id}`
+  - `GET /Schemas`、`GET /Schemas/{id}`
+  - `GET /Users`、`POST /Users/.search`（支持 `filter`、`startIndex`、`count`；过滤属性支持 `userName`、`externalId`、`id`、`active`、`emails`）
+  - `GET /Users/{id}`、`POST /Users`、`PUT /Users/{id}`、`PATCH /Users/{id}`、`DELETE /Users/{id}`
+
+反向代理部署时需转发 `/api/scim/v2/`，并避免在访问日志中记录 `Authorization` 头。
+
 ## 使用服务端 CLI
 
 通过 `--config` 或 `--config-source env` 连接与 Web 相同的 PostgreSQL。CLI 在 HTTP 服务停止时也能使用。命令结果以 JSON 写到标准输出，诊断信息写到标准错误。
@@ -161,6 +178,10 @@ cyberspace-mapping-server --config ./config.toml sso activate --revision 3 --exp
 cyberspace-mapping-server --config ./config.toml sso user invite example-user --revision 3
 cyberspace-mapping-server --config ./config.toml sso disable --expected-revision 4 --reason '暂停新登录'
 cyberspace-mapping-server --config ./config.toml sso rollback 3 --expected-revision 5 --reason '恢复已试登的修订'
+cyberspace-mapping-server --config ./config.toml sso scim show
+cyberspace-mapping-server --config ./config.toml sso scim token generate --reason '初始化 SCIM 令牌'
+cyberspace-mapping-server --config ./config.toml sso scim set --enabled true --allow-profile-sync true --allow-ip 203.0.113.10/32 --reason '启用 SCIM v2'
+cyberspace-mapping-server --config ./config.toml sso scim token revoke --reason '吊销 SCIM 令牌'
 ```
 
 `sso test start` 返回一次性浏览器链接。指定用户完成试登后可用 `sso test status <id>` 查看结果。`sso user revoke` 解除指定用户的企业身份绑定，并撤销该绑定的控制台会话。`sso revoke-sessions --issuer <issuer> --reason <原因>` 撤销该签发者的企业会话。暂停入口保留已建立的会话。回滚需选择曾通过试登且密钥可用的修订。正常换密钥时先试登再激活，旧密钥脱离草稿和生效修订后可用 `sso secret retire` 废弃。
@@ -185,6 +206,8 @@ cyberspace-mapping-server --config ./config.toml sso rollback 3 --expected-revis
 | `POST /api/config/sso/disable` | 暂停新登录 | `expected_revision`、`change_reason` |
 | `POST /api/config/sso/secret/{version}/retire` | 废弃未被草稿或生效配置使用的密钥版本 | `expected_revision`、`change_reason` |
 | `POST /api/config/sso/revoke-sessions` | 撤销指定签发者的 SSO 会话 | `issuer`、`change_reason` |
+| `GET`、`PUT /api/config/sso/scim` | 读取或更新 SCIM v2 开关、资料同步与 IP 白名单 | `enabled`、`allow_profile_sync`、`ip_allowlist`、`change_reason` |
+| `POST`、`DELETE /api/config/sso/scim/token` | 生成（轮换）或吊销 SCIM v2 访问令牌 | `change_reason` |
 | `GET`、`POST`、`DELETE /api/admin/users/{user_id}/oidc-binding` | 查看、邀请或解除企业身份绑定 | 创建邀请时填写 `revision` |
 
 自助绑定使用 `GET /api/user/security/oidc` 查看状态，完成绑定用途的近期身份验证后，用 `POST /api/user/security/oidc` 开始绑定。有管理员或 CLI 生成的绑定或试登邀请时提交对应的 `id`。控制台通过 `POST /api/auth/logout` 结束当前会话。
