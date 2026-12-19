@@ -22,6 +22,24 @@ pub(crate) struct DatasetSummary {
     pub activated_by: Option<i32>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct UnifiedRuleView {
+    pub id: String,
+    pub custom_id: Option<i64>,
+    pub provider_id: String,
+    pub kind: String,
+    pub signal: String,
+    pub strength: String,
+    pub dedicated: bool,
+    pub values: Vec<String>,
+    pub value_count: usize,
+    pub source: String,
+    pub override_rule_id: Option<String>,
+    pub enabled: bool,
+    pub disabled_by_override: bool,
+    pub note: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CustomRuleRecord {
     pub id: i64,
@@ -460,6 +478,157 @@ pub(crate) async fn list_rules(pool: &Pool) -> Result<Vec<CustomRuleRecord>, Str
         .await
         .map_err(|e| e.to_string())?;
     Ok(rows.into_iter().map(row_to_rule).collect())
+}
+
+pub(crate) async fn list_all_rules(pool: &Pool) -> Result<Vec<UnifiedRuleView>, String> {
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let custom_rules = list_rules(pool).await?;
+    let disabled_ids: std::collections::HashSet<String> = custom_rules
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| r.override_rule_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let providers_list = list_providers(pool)
+        .await
+        .unwrap_or_else(|_| builtin_providers());
+    let provider_map: std::collections::HashMap<String, ProviderDef> = providers_list
+        .into_iter()
+        .map(|p| (p.id.clone(), p))
+        .collect();
+
+    let mut out = Vec::new();
+
+    // 1. Custom rules first (most recently added/edited at top).
+    for r in custom_rules {
+        let kind = provider_map
+            .get(&r.provider_id)
+            .map_or("cdn", |p| p.kind.as_str())
+            .to_owned();
+        let values = if r.value.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![r.value.clone()]
+        };
+        out.push(UnifiedRuleView {
+            id: format!("custom-{}", r.id),
+            custom_id: Some(r.id),
+            provider_id: r.provider_id,
+            kind,
+            signal: r.signal,
+            strength: r.strength,
+            dedicated: r.dedicated,
+            value_count: values.len(),
+            values,
+            source: "custom".to_owned(),
+            override_rule_id: r.override_rule_id,
+            enabled: r.enabled,
+            disabled_by_override: false,
+            note: r.note.unwrap_or_default(),
+        });
+    }
+
+    // 2. Active official / uploaded dataset rules.
+    let dataset_rows = client
+        .query(
+            "SELECT source, content FROM cdn_dataset WHERE status = 'active' ORDER BY id DESC",
+            &[],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    for row in dataset_rows {
+        let ds_source: String = row.get("source");
+        let content: Vec<u8> = row.get("content");
+        if let Ok(dataset_rules) = serde_json::from_slice::<Vec<RuleDef>>(&content) {
+            for r in dataset_rules {
+                let disabled_by_override = disabled_ids.contains(&r.id);
+                let kind = provider_map
+                    .get(&r.provider)
+                    .map_or(r.kind.as_str(), |p| p.kind.as_str())
+                    .to_owned();
+                let value_count = r.values.len();
+                out.push(UnifiedRuleView {
+                    id: r.id,
+                    custom_id: None,
+                    provider_id: r.provider,
+                    kind,
+                    signal: r.signal.as_str().to_owned(),
+                    strength: r.strength.as_str().to_owned(),
+                    dedicated: r.dedicated,
+                    values: r.values,
+                    value_count,
+                    source: "official_feed".to_owned(),
+                    override_rule_id: r.override_rule_id,
+                    enabled: r.enabled && !disabled_by_override,
+                    disabled_by_override,
+                    note: if r.note.is_empty() {
+                        format!("dataset:{ds_source}")
+                    } else {
+                        r.note
+                    },
+                });
+            }
+        }
+    }
+
+    // 3. Built-in CDN rules (IP ranges, ASN, CNAME, TLS, headers).
+    for r in builtin_rules() {
+        let disabled_by_override = disabled_ids.contains(&r.id);
+        let kind = provider_map
+            .get(&r.provider)
+            .map_or(r.kind.as_str(), |p| p.kind.as_str())
+            .to_owned();
+        let value_count = r.values.len();
+        out.push(UnifiedRuleView {
+            id: r.id,
+            custom_id: None,
+            provider_id: r.provider,
+            kind,
+            signal: r.signal.as_str().to_owned(),
+            strength: r.strength.as_str().to_owned(),
+            dedicated: r.dedicated,
+            values: r.values,
+            value_count,
+            source: "builtin".to_owned(),
+            override_rule_id: r.override_rule_id,
+            enabled: r.enabled && !disabled_by_override,
+            disabled_by_override,
+            note: r.note,
+        });
+    }
+
+    // 4. Built-in web_detection CDN/WAF HTTP marker rules.
+    for wr in crate::web_detection::cdn_marker_rules() {
+        let kind = provider_map
+            .get(&wr.provider)
+            .map_or(if wr.category == "waf" { "waf" } else { "cdn" }, |p| {
+                p.kind.as_str()
+            })
+            .to_owned();
+        let enabled = provider_map.get(&wr.provider).is_none_or(|p| p.enabled);
+        let value_count = wr.conditions.len();
+        out.push(UnifiedRuleView {
+            id: wr.id,
+            custom_id: None,
+            provider_id: wr.provider,
+            kind,
+            signal: "header".to_owned(),
+            strength: wr.strength,
+            dedicated: false,
+            values: wr.conditions,
+            value_count,
+            source: "web_detection".to_owned(),
+            override_rule_id: None,
+            enabled,
+            disabled_by_override: false,
+            note: format!("Web 检测内置规则：{}", wr.name),
+        });
+    }
+
+    Ok(out)
 }
 
 fn row_to_rule(row: tokio_postgres::Row) -> CustomRuleRecord {

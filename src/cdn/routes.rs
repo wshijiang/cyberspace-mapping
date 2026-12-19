@@ -64,6 +64,7 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/providers/{id}", web::delete().to(delete_provider))
             .route("/lookup", web::get().to(lookup))
             .route("/rules", web::get().to(list_rules))
+            .route("/rules/all", web::get().to(list_all_rules))
             .route("/rules", web::post().to(create_rule))
             .route("/rules/{id}", web::put().to(update_rule))
             .route("/rules/{id}", web::delete().to(delete_rule))
@@ -291,6 +292,16 @@ async fn list_rules(pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
         return resp;
     }
     match store::list_rules(&pool).await {
+        Ok(items) => HttpResponse::Ok().json(json!({"success": true, "data": items})),
+        Err(e) => internal_error(e),
+    }
+}
+
+async fn list_all_rules(pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
+    if let Err(resp) = admin(&user) {
+        return resp;
+    }
+    match store::list_all_rules(&pool).await {
         Ok(items) => HttpResponse::Ok().json(json!({"success": true, "data": items})),
         Err(e) => internal_error(e),
     }

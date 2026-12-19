@@ -340,6 +340,60 @@ pub(crate) fn cdn_rule_metadata(
     CDN_RULE_META.get(rule_id).copied()
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CdnMarkerRuleView {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub category: String,
+    pub strength: String,
+    pub conditions: Vec<String>,
+}
+
+fn format_web_condition(c: &Condition) -> String {
+    if c.field.is_empty() {
+        format!("{}: {}", c.source, c.pattern)
+    } else if c.source == "header_name" {
+        format!("header_name: {}", c.field)
+    } else {
+        format!("{}[{}]: {}", c.source, c.field, c.pattern)
+    }
+}
+
+/// List all built-in web detection rules tagged with `cdn_provider` for rule inspection UI.
+pub(crate) fn cdn_marker_rules() -> Vec<CdnMarkerRuleView> {
+    RULES
+        .iter()
+        .filter_map(|compiled| {
+            let provider = compiled.rule.cdn_provider.as_deref()?;
+            let strength = compiled
+                .rule
+                .cdn_strength
+                .as_deref()
+                .unwrap_or("medium")
+                .to_owned();
+            let mut conditions = Vec::new();
+            if let Some(primary) = &compiled.primary {
+                conditions.push(format_web_condition(&primary.condition));
+            }
+            for c in &compiled.all {
+                conditions.push(format!("ALL {}", format_web_condition(&c.condition)));
+            }
+            for c in &compiled.any {
+                conditions.push(format_web_condition(&c.condition));
+            }
+            Some(CdnMarkerRuleView {
+                id: compiled.rule.id.clone(),
+                name: compiled.rule.name.clone(),
+                provider: provider.to_owned(),
+                category: compiled.rule.category.clone(),
+                strength,
+                conditions,
+            })
+        })
+        .collect()
+}
+
 struct Hit {
     path: String,
     excerpt: String,
