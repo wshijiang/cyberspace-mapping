@@ -30,10 +30,12 @@ pub(crate) const LOGOUT: &str = "/api/auth/logout";
 const COOKIE_PREFIX: &str = "oidc_tx_";
 
 pub(crate) fn public_request(method: &Method, path: &str) -> bool {
-    *method == Method::GET && matches!(path, STATUS | START | CALLBACK_PATH)
+    (*method == Method::GET && matches!(path, STATUS | START | CALLBACK_PATH))
+        || super::logout::is_request(method, path)
 }
 
 pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
+    cfg.configure(super::logout::configure);
     cfg.route(STATUS, web::get().to(status))
         .route(START, web::get().to(start))
         .route(CALLBACK_PATH, web::get().to(callback))
@@ -679,15 +681,8 @@ async fn make_session(
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
     let issuer = &pending.candidate.settings.issuer;
-    if pending.candidate.settings.registration_mode == super::RegistrationMode::Automatic
-        || pending.registration_invitation.is_some()
-    {
-        tx.query_one(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1371952461))",
-            &[&format!("{issuer}\n{}", identity.subject)],
-        )
-        .await?;
-    }
+    let client_id = &pending.candidate.settings.client_id;
+    super::logout::check_login(&tx, issuer, client_id, &identity).await?;
     let account = registration::linked_account(&tx, issuer, &identity.subject).await?;
     lifecycle::config_lock(&tx).await?;
     let active = lifecycle::active(&tx).await?.ok_or_else(denied)?;
@@ -748,6 +743,7 @@ async fn make_session(
         user_id,
         identity_id,
         &identity,
+        client_id,
         totp,
         &pending.return_path,
     )
@@ -789,13 +785,14 @@ async fn insert_session(
     user_id: i32,
     identity_id: i64,
     identity: &Identity,
+    client_id: &str,
     totp: bool,
     return_path: &str,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO session(user_id,token,csrf_token,ttl,totp_verify_successful,create_time,oidc_identity_id,oidc_sid,oidc_auth_time,oidc_return_path)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-        &[&user_id,&session.session,&csrf,&session.ttl,&!totp,&session.create_time,&identity_id,&identity.sid,&identity.auth_time,&return_path],
+        "INSERT INTO session(user_id,token,csrf_token,ttl,totp_verify_successful,create_time,oidc_identity_id,oidc_sid,oidc_auth_time,oidc_return_path,oidc_client_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        &[&user_id,&session.session,&csrf,&session.ttl,&!totp,&session.create_time,&identity_id,&identity.sid,&identity.auth_time,&return_path,&client_id],
     ).await?;
     Ok(())
 }
@@ -826,6 +823,8 @@ pub(crate) async fn prune(pool: &Pool) -> Result<()> {
              (SELECT ip,bucket FROM oidc_request_limit WHERE bucket<NOW()-INTERVAL '5 minutes' ORDER BY bucket LIMIT 1000);
          DELETE FROM oidc_registration_invitation WHERE id IN
              (SELECT id FROM oidc_registration_invitation WHERE expires_at<NOW()-INTERVAL '30 days' ORDER BY expires_at LIMIT 1000);
+         DELETE FROM oidc_logout_event WHERE (issuer,jwt_id) IN
+             (SELECT issuer,jwt_id FROM oidc_logout_event WHERE expires_at<=NOW() ORDER BY expires_at LIMIT 1000);
          DELETE FROM oidc_invitation WHERE id IN (SELECT i.id FROM oidc_invitation i
              WHERE i.expires_at<NOW()-INTERVAL '1 day' AND i.completed_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM oidc_login_transaction t WHERE t.invitation_id=i.id)

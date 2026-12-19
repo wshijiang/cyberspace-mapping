@@ -15,6 +15,8 @@ use tokio::sync::Mutex;
 use super::{ClientAuthentication, Settings, https_url};
 use crate::open_api::{ApiError, Result};
 
+pub(super) mod logout;
+
 const METADATA_TTL: Duration = Duration::from_secs(300);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(20);
 const MAX_DOCUMENT: usize = 128 * 1024;
@@ -68,6 +70,7 @@ pub(super) struct Identity {
     pub email: String,
     pub sid: Option<String>,
     pub auth_time: Option<i64>,
+    pub issued_at: i64,
 }
 
 impl Provider {
@@ -577,6 +580,7 @@ fn verify(
             .filter(|sid| !sid.is_empty() && sid.len() <= 255)
             .map(str::to_owned),
         auth_time,
+        issued_at: issued,
     })
 }
 

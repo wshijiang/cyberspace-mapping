@@ -227,6 +227,10 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "提交退出系统维护",
     ),
     ("POST /api/access/verify", "验证敏感操作身份"),
+    (
+        "POST /api/auth/oidc/backchannel-logout",
+        "接收身份提供方退出通知",
+    ),
     ("POST /api/admin/users", "提交用户"),
     ("POST /api/audit/export", "导出审计事件"),
     ("POST /api/admin/users/{user_id}/kick", "提交用户会话"),

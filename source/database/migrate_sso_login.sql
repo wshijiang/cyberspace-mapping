@@ -20,11 +20,41 @@ CREATE INDEX IF NOT EXISTS users_oidc_email_lookup ON users(lower(email)) WHERE 
 
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_identity_id BIGINT REFERENCES oidc_identity(id);
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_sid TEXT;
+ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_client_id TEXT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_auth_time BIGINT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_return_path TEXT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_link_verified_until TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS oidc_active_session_identity ON session(oidc_identity_id, oidc_sid)
     WHERE is_enable AND oidc_identity_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS oidc_active_session_client_sid ON session(oidc_client_id, oidc_sid)
+    WHERE is_enable AND oidc_identity_id IS NOT NULL;
+
+-- Attribute older sessions only when the revision history identifies one client for their issuer.
+WITH known_client AS (
+    SELECT document->'document'->>'issuer' AS issuer,
+           min(document->'document'->>'client_id') AS client_id
+    FROM runtime_configuration_revision WHERE namespace='sso'
+    GROUP BY document->'document'->>'issuer'
+    HAVING count(DISTINCT document->'document'->>'client_id')=1
+)
+UPDATE session s SET oidc_client_id=c.client_id
+FROM oidc_identity i JOIN known_client c ON c.issuer=i.issuer
+WHERE s.oidc_identity_id=i.id AND s.oidc_client_id IS NULL AND s.is_enable AND s.deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS oidc_logout_event (
+    issuer TEXT NOT NULL,
+    jwt_id TEXT NOT NULL,
+    audiences TEXT[] NOT NULL,
+    issued_at BIGINT NOT NULL,
+    sid TEXT,
+    subject TEXT,
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '10 minutes'),
+    PRIMARY KEY (issuer,jwt_id),
+    CHECK (sid IS NOT NULL OR subject IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS oidc_logout_event_expiry ON oidc_logout_event(expires_at);
+CREATE INDEX IF NOT EXISTS oidc_logout_event_sid ON oidc_logout_event(issuer,sid,issued_at) WHERE sid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS oidc_logout_event_subject ON oidc_logout_event(issuer,subject,issued_at) WHERE sid IS NULL;
 
 CREATE TABLE IF NOT EXISTS oidc_invitation (
     id UUID PRIMARY KEY,

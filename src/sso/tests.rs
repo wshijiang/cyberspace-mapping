@@ -339,6 +339,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         email: "pilot@example.invalid".into(),
         sid: None,
         auth_time: None,
+        issued_at: 0,
     };
     assert_eq!(
         browser::complete_invitation(&pool, &pending, invite, identity("unbound"), &context)
@@ -391,6 +392,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         email: "provisioned@example.invalid".into(),
         sid: None,
         auth_time: None,
+        issued_at: 0,
     };
     let tx = client.transaction().await.unwrap();
     lifecycle::config_lock(&tx).await.unwrap();
@@ -526,6 +528,76 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     .unwrap();
     assert_eq!(disabled["revision"], 6);
     assert!(disabled["active_revision"].is_null());
+    let oidc: i64 = client
+        .query_one(
+            "SELECT id FROM oidc_identity WHERE issuer=$1 AND subject='trial-subject'",
+            &[&issuer],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    client.execute(
+        "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id,oidc_client_id,oidc_sid)
+         VALUES(1,'logout-a','csrf-a',TRUE,$1,'console','sid-a'),
+               (1,'logout-b','csrf-b',FALSE,$1,'console','sid-b'),
+               (1,'logout-other-client','csrf-c',TRUE,$1,'other-client','sid-a'),
+               (1,'local-password','csrf-local',TRUE,NULL,NULL,NULL)",
+        &[&oidc],
+    ).await.unwrap();
+    let issued_at = chrono::Utc::now().timestamp();
+    let mut claims = provider::logout::LogoutClaims {
+        issuer: issuer.clone(),
+        audiences: vec!["other-client".into()],
+        issued_at,
+        jwt_id: "logout-1".into(),
+        sid: Some("sid-a".into()),
+        subject: None,
+    };
+    assert_eq!(
+        logout::apply(&pool, &claims, &context)
+            .await
+            .unwrap_err()
+            .code,
+        "oidc_logout_invalid"
+    );
+    claims.audiences = vec!["console".into()];
+    claims.subject = Some("wrong-subject".into());
+    assert_eq!(logout::apply(&pool, &claims, &context).await.unwrap(), 0);
+    claims.subject = None;
+    claims.jwt_id = "logout-2".into();
+    assert_eq!(logout::apply(&pool, &claims, &context).await.unwrap(), 1);
+    assert_eq!(logout::apply(&pool, &claims, &context).await.unwrap(), 0);
+    claims.jwt_id = "logout-3".into();
+    claims.sid = None;
+    claims.subject = Some("trial-subject".into());
+    assert_eq!(logout::apply(&pool, &claims, &context).await.unwrap(), 1);
+    let kept = client.query(
+        "SELECT token FROM session WHERE token IN ('logout-a','logout-b','logout-other-client','local-password') AND is_enable ORDER BY token",
+        &[],
+    ).await.unwrap().iter().map(|row|row.get::<_,String>(0)).collect::<Vec<_>>();
+    assert_eq!(kept, ["local-password", "logout-other-client"]);
+    let tx = client.transaction().await.unwrap();
+    let before = provider::Identity {
+        subject: "trial-subject".into(),
+        username: "pilot".into(),
+        email: "pilot@example.invalid".into(),
+        sid: Some("sid-b".into()),
+        auth_time: None,
+        issued_at,
+    };
+    assert!(
+        logout::check_login(&tx, &issuer, "console", &before)
+            .await
+            .is_err()
+    );
+    let after = provider::Identity {
+        issued_at: issued_at + 1,
+        ..before
+    };
+    logout::check_login(&tx, &issuer, "console", &after)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await

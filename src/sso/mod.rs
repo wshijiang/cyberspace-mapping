@@ -13,6 +13,7 @@ pub(crate) mod browser;
 pub(crate) mod cli;
 pub(crate) mod http;
 mod lifecycle;
+pub(crate) mod logout;
 pub(crate) mod provider;
 mod registration;
 

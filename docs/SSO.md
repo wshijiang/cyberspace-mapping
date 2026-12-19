@@ -55,6 +55,12 @@ ca_certificate_file = ""
 | 已有本地账户通过 SSO 登录 | 默认使用本地密码，也可选择邮件验证码或已绑定的 TOTP。 |
 | SSO 注册的账户 | 邮件验证码或已绑定的 TOTP。已绑定时优先显示 TOTP，配置 TOTP 时仅使用邮件。 |
 
+## 身份提供方退出通知
+
+在 IdP 的客户端设置中，将 **Back-Channel Logout URI** 指向后端可达的 HTTPS 地址 `/api/auth/oidc/backchannel-logout`。如果 IdP 支持会话标识，请启用 `sid`。例如，Rauthy 在客户端的 **Integrations → Backchannel Logout URI** 提供此设置。反向代理应将该路径转发到后端，并省略请求体日志。
+
+IdP 发送签名退出令牌后，带 `sid` 的通知撤销对应客户端会话。仅包含 `sub` 时，撤销该签发者、客户端和用户对应的 SSO 会话。本地密码会话继续有效。重复发送同一通知会得到成功响应，系统仅应用一次。
+
 ## 使用服务端 CLI
 
 通过 `--config` 或 `--config-source env` 连接与 Web 相同的 PostgreSQL。CLI 在 HTTP 服务停止时也能使用。命令结果以 JSON 写到标准输出，诊断信息写到标准错误。
@@ -130,3 +136,4 @@ Web 和 CLI 共用 PostgreSQL 中的草稿及历史。每次写入在同一事�
 | 邮件验证码发送失败 | 在系统邮件设置检查 SMTP 发件配置并测试连通性。 |
 | 校验提示需先配置客户端密钥 | 先保存当前草稿，再单独写入密钥。Issuer 或客户端 ID 变更后也需要这一步。 |
 | 草稿存在但校验提示服务暂不可用 | 检查数据库连通性，以及 CLI 和 Web 的 `server.encrypt_key` 是否与写入密钥时使用的值一致。 |
+| 从 IdP 退出后平台仍保留会话 | 检查 IdP 能否访问已登记的 Back-Channel Logout URI。对于已有客户端历史的升级环境，重新以 SSO 登录可补齐会话的客户端标识。 |
