@@ -246,6 +246,50 @@ pub(crate) static CATALOG: &[FieldDef] = &[
         },
     },
     FieldDef {
+        key: "cdn",
+        label: "是否 CDN",
+        group: "CDN",
+        extract: |item, _| {
+            item.cdn
+                .as_ref()
+                .map(|cdn| yes_no(cdn.is_cdn))
+                .unwrap_or_default()
+        },
+    },
+    FieldDef {
+        key: "cdn_provider",
+        label: "CDN 厂商",
+        group: "CDN",
+        extract: |item, _| {
+            item.cdn
+                .as_ref()
+                .and_then(|cdn| cdn.provider.clone())
+                .unwrap_or_default()
+        },
+    },
+    FieldDef {
+        key: "cdn_kind",
+        label: "CDN 类型",
+        group: "CDN",
+        extract: |item, _| {
+            item.cdn
+                .as_ref()
+                .and_then(|cdn| cdn.kind.map(|k| k.as_str().to_owned()))
+                .unwrap_or_default()
+        },
+    },
+    FieldDef {
+        key: "cdn_status",
+        label: "CDN 判定状态",
+        group: "CDN",
+        extract: |item, _| {
+            item.cdn
+                .as_ref()
+                .map(|cdn| cdn.status.as_str().to_owned())
+                .unwrap_or_default()
+        },
+    },
+    FieldDef {
         key: "web_observed_at",
         label: "Web 证据时间",
         group: "技术栈",

@@ -49,6 +49,7 @@ const UPDATE_WEB: &str = r#"
             web.technologies = technologies;
         }
         ctx._source.web = web;
+        if (params.cdn != null) { ctx._source.cdn = params.cdn; }
         ctx._source.service_observation_ref = params.reference;
     } else { ctx.op = 'noop'; }
 "#;
@@ -311,8 +312,31 @@ impl ElasticsearchService {
                 Some(&reference),
                 excerpt_bytes,
             );
+            let tls_names: Vec<String> = source
+                .get("tls_names")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cdn = crate::cdn::infer_endpoint(
+                &crate::cdn::EndpointInput {
+                    ip: ip.parse().ok(),
+                    asn: source.get("asn").and_then(Value::as_str),
+                    tls_names: &tls_names,
+                    tls_issuer: source.get("tls_issuer").and_then(Value::as_str),
+                    tls_default_cert: crate::cdn::extract_tls_default_cert(source.get("data")),
+                    web: Some(&web),
+                    ip_reverse_hint: None,
+                    evaluated_at: at,
+                },
+                &crate::cdn::active_matcher(),
+            );
             let reference = service_evidence_reference(&job.context, id, at, Some(index));
-            let params = json!({"reference":reference,"max_technologies":MAX_TECHNOLOGIES,"allow_legacy":allow_legacy,"execution_id":job.context.execution_id,"user_id":job.context.user_id,"observed_at":at,"service":service,"banner":banner,"revision":RULESET_REVISION,"web":web});
+            let params = json!({"reference":reference,"max_technologies":MAX_TECHNOLOGIES,"allow_legacy":allow_legacy,"execution_id":job.context.execution_id,"user_id":job.context.user_id,"observed_at":at,"service":service,"banner":banner,"revision":RULESET_REVISION,"web":web,"cdn":cdn});
             let mut targets = vec![(
                 self.inner.config.execution_endpoint_index.as_str(),
                 sha256_hex(

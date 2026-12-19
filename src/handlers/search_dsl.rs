@@ -54,6 +54,10 @@ pub(crate) enum Field {
     Product,
     Jarm,
     WebStatus,
+    Cdn,
+    CdnProvider,
+    CdnKind,
+    CdnStatus,
     Title,
     HttpBody,
     IconMd5,
@@ -420,7 +424,7 @@ impl ElasticsearchCompiler {
             Field::FirstSeen | Field::LastSeen | Field::TlsNotBefore | Field::TlsNotAfter => {
                 self.compile_time(predicate.field, operator, &predicate.values)
             }
-            Field::TlsSelfSigned => {
+            Field::TlsSelfSigned | Field::Cdn => {
                 self.compile_boolean(predicate.field, operator, &predicate.values)
             }
             field => self.compile_text(field, operator, &predicate.values),
@@ -616,6 +620,9 @@ impl ElasticsearchCompiler {
                 | Field::OsConfidence
                 | Field::OsStatus
                 | Field::WebStatus
+                | Field::CdnProvider
+                | Field::CdnKind
+                | Field::CdnStatus
                 | Field::Country
                 | Field::Source
                 | Field::Tag
@@ -755,6 +762,10 @@ pub(crate) fn es_field(field: Field) -> &'static str {
         Field::Product => "products.id",
         Field::Jarm => "jarm",
         Field::WebStatus => "web.status",
+        Field::Cdn => "cdn.is_cdn",
+        Field::CdnProvider => "cdn.provider",
+        Field::CdnKind => "cdn.kind",
+        Field::CdnStatus => "cdn.status",
 
         Field::Title => "title",
         Field::HttpBody => "http_body",
@@ -835,6 +846,10 @@ impl Field {
             "product" => Some(Self::Product),
             "jarm" => Some(Self::Jarm),
             "web.status" => Some(Self::WebStatus),
+            "cdn" | "cdn.is_cdn" => Some(Self::Cdn),
+            "cdn.provider" => Some(Self::CdnProvider),
+            "cdn.kind" => Some(Self::CdnKind),
+            "cdn.status" => Some(Self::CdnStatus),
 
             "title" | "http.title" => Some(Self::Title),
             "http_body" | "http.body" => Some(Self::HttpBody),
@@ -888,6 +903,10 @@ impl Field {
             Self::Product => "product",
             Self::Jarm => "jarm",
             Self::WebStatus => "web.status",
+            Self::Cdn => "cdn",
+            Self::CdnProvider => "cdn.provider",
+            Self::CdnKind => "cdn.kind",
+            Self::CdnStatus => "cdn.status",
 
             Self::Title => "title",
             Self::HttpBody => "http_body",
@@ -929,6 +948,10 @@ impl Field {
                 | Self::Product
                 | Self::Jarm
                 | Self::WebStatus
+                | Self::Cdn
+                | Self::CdnProvider
+                | Self::CdnKind
+                | Self::CdnStatus
                 | Self::Title
                 | Self::HttpBody
                 | Self::IconMd5
@@ -974,6 +997,10 @@ impl Field {
             | Self::Product
             | Self::Jarm
             | Self::WebStatus
+            | Self::Cdn
+            | Self::CdnProvider
+            | Self::CdnKind
+            | Self::CdnStatus
             | Self::Ip
             | Self::DomainSuffix
             | Self::Asn
@@ -1951,5 +1978,21 @@ mod web_tests {
         assert!(q.pointer("/bool/must_not/0/nested").is_some());
         assert!(parse_and_compile_elasticsearch("tech ~ jquery").is_err());
         assert!(parse_and_compile_elasticsearch("web.status = partial").is_ok());
+    }
+
+    #[test]
+    fn compiles_cdn_fields() {
+        let ElasticsearchCompilation::Supported(q) =
+            parse_and_compile_elasticsearch("cdn = true AND cdn.provider = cloudflare AND cdn.kind = cdn AND cdn.status IN (confirmed, likely)").unwrap()
+        else {
+            panic!("unsupported")
+        };
+        let text = q.to_string();
+        assert!(text.contains("cdn.is_cdn"));
+        assert!(text.contains("cdn.provider"));
+        assert!(text.contains("cloudflare"));
+        assert!(text.contains("cdn.kind"));
+        assert!(text.contains("cdn.status"));
+        assert!(parse_and_compile_elasticsearch("cdn = maybe").is_err());
     }
 }

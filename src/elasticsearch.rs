@@ -320,8 +320,12 @@ struct SearchSource {
     js_name: Vec<String>,
     #[serde(default)]
     js_md5: Vec<String>,
+    #[serde(default)]
     os: Option<crate::os_detection::OsInference>,
+    #[serde(default)]
     web: Option<crate::web_detection::WebInference>,
+    #[serde(default)]
+    cdn: Option<crate::cdn::CdnInference>,
     #[serde(default)]
     products: Option<Vec<crate::service_products::Product>>,
     product_identification: Option<crate::service_products::Identification>,
@@ -364,6 +368,7 @@ pub(crate) struct ElasticsearchSearchItem {
     pub(crate) js_md5s: Vec<String>,
     pub(crate) os: Option<crate::os_detection::OsInference>,
     pub(crate) web: Option<crate::web_detection::WebInference>,
+    pub(crate) cdn: Option<crate::cdn::CdnInference>,
     pub(crate) products: Vec<crate::service_products::Product>,
     pub(crate) product_identification: Option<crate::service_products::Identification>,
     pub(crate) scanner_name: Option<String>,
@@ -416,6 +421,7 @@ impl ElasticsearchSearchItem {
             js_md5s: Vec::new(),
             os: None,
             web: None,
+            cdn: None,
             products: Vec::new(),
             product_identification: None,
             scanner_name: None,
@@ -3469,6 +3475,7 @@ fn parse_search_hits(hits: &[Value]) -> Result<Vec<ElasticsearchSearchItem>, Str
                 source.last_seen.timestamp_millis(),
                 Utc::now().timestamp_millis(),
             ),
+            cdn: source.cdn,
             products,
             product_identification: product_identification.map(|mut value| {
                 value.stale =
@@ -4344,6 +4351,7 @@ fn scan_observation_template(prefix: &str, replicas: u32) -> Value {
                     "tags": {"type": "object", "properties": scan_observation_tag_mapping_properties()},
                     "os": crate::os_detection::mapping(),
                     "web": crate::web_detection::mapping(),
+                    "cdn": crate::cdn::mapping(),
                     "c2_fingerprint": {"type": "object", "enabled": false},
                     "import_policy": {"type": "keyword"}
                 }
@@ -4370,6 +4378,7 @@ fn scan_observation_compatibility_mapping() -> Value {
         "tags": {"properties": scan_observation_tag_mapping_properties()},
         "os": crate::os_detection::mapping(),
         "web": crate::web_detection::mapping(),
+        "cdn": crate::cdn::mapping(),
         "c2_fingerprint": {"type": "object", "enabled": false},
         "import_policy": {"type": "keyword"}
     }})
@@ -4683,6 +4692,7 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "service_observation_ref": {"type": "object", "enabled": false},
                 "os": crate::os_detection::mapping(),
             "web": crate::web_detection::mapping(),
+                "cdn": crate::cdn::mapping(),
                 "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},
@@ -4841,6 +4851,42 @@ fn endpoint_projection_document(
     } else {
         (None, Value::Null)
     };
+    let web_value = observation
+        .get("web")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| {
+            if is_service {
+                json!(crate::web_detection::WebInference::pending(observed_at_ms))
+            } else {
+                Value::Null
+            }
+        });
+    let web_parsed: Option<crate::web_detection::WebInference> =
+        serde_json::from_value(web_value.clone()).ok();
+    let tls_names: Vec<String> = observation
+        .get("tls_names")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let cdn_inference = crate::cdn::infer_endpoint(
+        &crate::cdn::EndpointInput {
+            ip: ip.as_str().and_then(|s| s.parse().ok()),
+            asn: asn.as_str(),
+            tls_names: &tls_names,
+            tls_issuer: observation.get("tls_issuer").and_then(Value::as_str),
+            tls_default_cert: crate::cdn::extract_tls_default_cert(observation.get("data")),
+            web: web_parsed.as_ref(),
+            ip_reverse_hint: None,
+            evaluated_at: observed_at_ms,
+        },
+        &crate::cdn::active_matcher(),
+    );
     json!({
         "scope_type": "execution",
         "scope_id": 0,
@@ -4885,7 +4931,8 @@ fn endpoint_projection_document(
         "service_observed_at_ms": if is_service { json!(observed_at_ms) } else { Value::Null },
         "service_observation_ref": if is_service { service_observation_reference(context, observation, observed_at_ms) } else { Value::Null },
         "os": observation.get("os").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| if is_service { json!(crate::os_detection::OsInference::pending(observed_at_ms)) } else { Value::Null }),
-        "web": observation.get("web").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| if is_service { json!(crate::web_detection::WebInference::pending(observed_at_ms)) } else { Value::Null }),
+        "web": web_value,
+        "cdn": cdn_inference,
         "products": product_detection.as_ref().map(|value| &value.products).cloned().unwrap_or_default(),
         "product_identification": product_detection.as_ref().map(|value| &value.product_identification),
         "product_rules_stamp":product_detection.as_ref().and_then(|p|p.product_identification.ruleset_sha256.as_ref().map(|sha|format!("{}:{}:{}",p.product_identification.evaluator_revision,p.product_identification.ruleset_revision,sha))),
@@ -5062,6 +5109,7 @@ fn append_projection_update(
             def serviceObserved = ctx._source.service_observed_at_ms;
             def os = ctx._source.os;
             def web = ctx._source.web;
+            def cdn = ctx._source.cdn;
             def products = ctx._source.products;
             def productIdentification = ctx._source.product_identification;
             def incomingProductIdentification = params.doc.product_identification;
@@ -5106,6 +5154,7 @@ fn append_projection_update(
                     ctx._source.service_observation_ref = serviceReference;
                     ctx._source.os = os;
                     ctx._source.web = web;
+                    ctx._source.cdn = cdn;
                 }
             }
             if (replaceService) {
@@ -5130,6 +5179,7 @@ fn append_projection_update(
                 boolean sameEvidence = serviceReference != null && params.doc.service_observation_ref != null && serviceReference.id == params.doc.service_observation_ref.id;
                 ctx._source.os = sameEvidence && os != null && os.status != 'pending' && (params.doc.os == null || params.doc.os.status == 'pending' || os.ruleset_revision >= params.doc.os.ruleset_revision) ? os : params.doc.os;
                 ctx._source.web = sameEvidence && web != null && web.status != 'pending' && (params.doc.web == null || params.doc.web.status == 'pending' || web.ruleset_revision >= params.doc.web.ruleset_revision) ? web : params.doc.web;
+                ctx._source.cdn = sameEvidence && cdn != null && params.doc.cdn != null && cdn.range_revision != null && params.doc.cdn.range_revision != null && cdn.rule_revision != null && params.doc.cdn.rule_revision != null && cdn.web_ruleset_revision != null && params.doc.cdn.web_ruleset_revision != null && cdn.range_revision >= params.doc.cdn.range_revision && cdn.rule_revision >= params.doc.cdn.rule_revision && cdn.web_ruleset_revision >= params.doc.cdn.web_ruleset_revision ? cdn : params.doc.cdn;
                 if (preferLocalService) { mergeFederationWeb(ctx._source, web, params.max_technologies); }
             }
             // Replaying the same evidence with a newer evaluator/ruleset is

@@ -45,6 +45,9 @@
           "banner": {
             "description": "仅在批准的字段白名单内且有观察值时返回"
           },
+          "cdn": {
+            "description": "仅在批准的字段白名单内且有观察值时返回"
+          },
           "city_name": {
             "description": "仅在批准的字段白名单内且有观察值时返回"
           },
@@ -227,6 +230,7 @@
             "banner",
             "os",
             "web",
+            "cdn",
             "tls_mode",
             "tls_version",
             "tls_cipher_suite",
@@ -252,7 +256,7 @@
           ],
           "type": "string"
         },
-        "maxItems": 30,
+        "maxItems": 31,
         "minItems": 1,
         "type": "array"
       },

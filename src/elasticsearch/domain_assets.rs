@@ -48,10 +48,14 @@ const RESOLVE_SCRIPT: &str = r#"
             s.unresolved_streak = 0; s.last_resolved_at = params.now;
             s.addresses = params.addresses; s.cname = params.cname;
             s.in_authorized_network = params.authorized;
+            if (params.cdn != null) { s.cdn = params.cdn; }
+            s.cdn_fronting = params.cdn_fronting != null ? params.cdn_fronting : 'none';
             if (params.authorized && s.next_scan_at == null) { s.next_scan_at = params.now; }
         } else {
             s.unresolved_streak = s.unresolved_streak == null ? 1 : s.unresolved_streak + 1;
             s.addresses = new ArrayList(); s.cname = null; s.in_authorized_network = false;
+            if (params.cdn != null) { s.cdn = params.cdn; }
+            s.cdn_fronting = 'none';
             if (s.unresolved_streak >= 3 && s.status != 'excluded') { s.status = 'unresolved'; }
         }
     }
@@ -85,6 +89,8 @@ fn mapping() -> Value {
             "last_scanned_at": {"type": "date"}, "unresolved_streak": {"type": "short"},
             "addresses": {"type": "ip"}, "cname": {"type": "keyword"},
             "in_authorized_network": {"type": "boolean"},
+            "cdn": crate::cdn::mapping(),
+            "cdn_fronting": {"type": "keyword"},
             "dns_task_id": {"type": "keyword"}, "port_task_id": {"type": "keyword"},
             "next_resolve_at": {"type": "date"}, "dns_pending_until": {"type": "date"},
             "next_scan_at": {"type": "date"}, "port_pending_until": {"type": "date"},
@@ -239,6 +245,7 @@ impl ElasticsearchService {
                         "now": now, "next_resolve_at": next_resolve_at, "completed": completed,
                         "resolved": item.resolved(), "addresses": item.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "cname": item.cname, "authorized": item.authorized, "weights": weights,
+                        "cdn": item.cdn, "cdn_fronting": item.cdn_fronting,
                     }}}),
                 );
             }
@@ -1031,6 +1038,8 @@ mod tests {
             "next_scan_ipv6_at",
             "port_pending_until",
             "domain_reversed",
+            "cdn",
+            "cdn_fronting",
         ] {
             assert!(mapping["properties"].get(field).is_some(), "{field}");
         }
@@ -1872,6 +1881,8 @@ mod tests {
                 },
                 cname: None,
                 authorized: false,
+                cdn: None,
+                cdn_fronting: "none".to_owned(),
             };
             // a and b resolve once; c never does.
             service
@@ -1988,6 +1999,8 @@ mod tests {
                 addresses: vec!["203.0.113.5".parse().unwrap()],
                 cname: None,
                 authorized: false,
+                cdn: None,
+                cdn_fronting: "none".to_owned(),
             };
             let next = Utc::now() + chrono::Duration::hours(1);
             service
@@ -2008,6 +2021,8 @@ mod tests {
                 addresses: vec!["203.0.113.5".parse().unwrap()],
                 cname: None,
                 authorized: false,
+                cdn: None,
+                cdn_fronting: "none".to_owned(),
             };
             service
                 .reconcile_domain_resolutions(scope, &[again], true, next)

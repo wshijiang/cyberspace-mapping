@@ -317,6 +317,7 @@ pub(crate) async fn dispatch_at(
                                 "banner",
                                 "os",
                                 "web",
+                                "cdn",
                                 "service_observed_at_ms",
                             ]
                         } else {

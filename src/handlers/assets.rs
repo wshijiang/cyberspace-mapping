@@ -62,6 +62,7 @@ struct AssetPortCurrent {
     service_stale: bool,
     os: Option<crate::os_detection::OsInference>,
     web: Option<crate::web_detection::WebInference>,
+    cdn: Option<crate::cdn::CdnInference>,
     #[serde(flatten)]
     products: crate::service_products::Products,
     c2_fingerprint: Value,
@@ -79,6 +80,7 @@ struct AssetPortCurrent {
 #[derive(Serialize)]
 struct AssetSummary {
     os: crate::os_detection::OsInference,
+    cdn: Option<crate::cdn::CdnInference>,
     ip: String,
     domains: Vec<String>,
     asn: Option<String>,
@@ -575,9 +577,26 @@ async fn get_asset_summary_from_elasticsearch(
             Vec::new()
         }
     };
+    let ip_cdn = ip.parse::<IpAddr>().ok().map(|parsed| {
+        let matcher = crate::cdn::active_matcher();
+        crate::cdn::infer_endpoint(
+            &crate::cdn::EndpointInput {
+                ip: Some(parsed),
+                asn: asn.as_deref(),
+                tls_names: &[],
+                tls_issuer: None,
+                tls_default_cert: None,
+                web: None,
+                ip_reverse_hint: None,
+                evaluated_at: chrono::Utc::now().timestamp_millis(),
+            },
+            &matcher,
+        )
+    });
     let summary = AssetSummary {
         intel: intelligence.remove(0),
         os: host_os,
+        cdn: ip_cdn,
         ip: ip.to_owned(),
         domains,
         asn,
@@ -729,6 +748,10 @@ async fn get_asset_ports_from_elasticsearch(
                     last_seen_at,
                     chrono::Utc::now().timestamp_millis(),
                 ),
+                cdn: source
+                    .get("cdn")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()),
                 os: crate::os_detection::endpoint_view(
                     source
                         .get("os")

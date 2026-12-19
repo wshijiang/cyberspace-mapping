@@ -645,6 +645,28 @@ async fn save_scanner_results_inner(
                 "observed_at must be a Unix epoch millisecond value no more than 24 hours in the future".into(),
             ));
         }
+        let asn_value = observation
+            .enrichment
+            .as_ref()
+            .and_then(|e| e.asn.clone())
+            .or(intel.asn);
+        let web_value = observation.enrichment.as_ref().and_then(|e| e.web.clone());
+        let web_parsed: Option<crate::web_detection::WebInference> = web_value
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        let cdn_inference = crate::cdn::infer_endpoint(
+            &crate::cdn::EndpointInput {
+                ip: Some(parsed_ip),
+                asn: asn_value.as_deref(),
+                tls_names: &search_content.tls_names,
+                tls_issuer: search_content.tls_issuer.as_deref(),
+                tls_default_cert: crate::cdn::extract_tls_default_cert(observation.data.as_ref()),
+                web: web_parsed.as_ref(),
+                ip_reverse_hint: None,
+                evaluated_at: observed_at,
+            },
+            &crate::cdn::active_matcher(),
+        );
         observation_rows.push(serde_json::json!({
             "observation_key": observation_key,
             "endpoint_id": endpoint_id,
@@ -676,7 +698,7 @@ async fn save_scanner_results_inner(
             "data": observation.data,
             "observed_at": observed_at,
             // CSV 导入携带的富化字段优先；扫描器上传 enrichment=None，回退 MaxMind，行为不变。
-            "asn": observation.enrichment.as_ref().and_then(|e| e.asn.clone()).or(intel.asn),
+            "asn": asn_value,
             "isp": observation.enrichment.as_ref().and_then(|e| e.isp.clone().or_else(|| e.as_org.clone())).or(intel.isp),
             "as_org": observation.enrichment.as_ref().and_then(|e| e.as_org.clone()).or(intel.as_org),
             "country_code": observation.enrichment.as_ref().and_then(|e| e.country_code.clone()).or(intel.country_code),
@@ -686,7 +708,8 @@ async fn save_scanner_results_inner(
             "latitude": observation.enrichment.as_ref().and_then(|e| e.latitude).or(intel.latitude),
             "longitude": observation.enrichment.as_ref().and_then(|e| e.longitude).or(intel.longitude),
             "os": observation.enrichment.as_ref().and_then(|e| e.os.clone()),
-            "web": observation.enrichment.as_ref().and_then(|e| e.web.clone()),
+            "web": web_value,
+            "cdn": cdn_inference,
             "import_policy": observation.enrichment.as_ref().and_then(|e| e.import_policy.clone()),
         }));
     }

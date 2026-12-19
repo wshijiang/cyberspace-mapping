@@ -584,6 +584,8 @@ async fn skip_resolutions(
             addresses: Vec::new(),
             cname: None,
             authorized: false,
+            cdn: None,
+            cdn_fronting: "none".to_owned(),
         })
         .collect();
     let next =
@@ -827,13 +829,29 @@ pub(crate) fn resolutions(
             _ => {}
         }
     }
+    let matcher = crate::cdn::active_matcher();
+    let now_ms = Utc::now().timestamp_millis();
     by_domain
         .into_iter()
-        .map(|(domain, (addresses, cname))| DnsResolution {
-            domain: domain.to_owned(),
-            authorized: addresses.iter().any(|ip| config.ip_authorized(*ip)),
-            addresses: addresses.into_iter().collect(),
-            cname,
+        .map(|(domain, (addresses, cname))| {
+            let addrs: Vec<std::net::IpAddr> = addresses.into_iter().collect();
+            let cname_chain: Vec<String> = cname.iter().cloned().collect();
+            let (cdn, fronting) = crate::cdn::infer_domain(
+                domain,
+                &cname_chain,
+                &addrs,
+                &std::collections::BTreeMap::new(),
+                &matcher,
+                now_ms,
+            );
+            DnsResolution {
+                domain: domain.to_owned(),
+                authorized: addrs.iter().any(|ip| config.ip_authorized(*ip)),
+                addresses: addrs,
+                cname,
+                cdn: Some(cdn),
+                cdn_fronting: fronting.as_str().to_owned(),
+            }
         })
         .collect()
 }

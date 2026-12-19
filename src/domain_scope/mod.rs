@@ -101,6 +101,8 @@ pub struct DnsResolution {
     pub addresses: Vec<IpAddr>,
     pub cname: Option<String>,
     pub authorized: bool,
+    pub(crate) cdn: Option<crate::cdn::CdnInference>,
+    pub cdn_fronting: String,
 }
 
 impl DnsResolution {

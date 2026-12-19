@@ -150,6 +150,8 @@ fn validate_fields(value: &Value, p: &Principal) -> Result<()> {
                             "web"
                         } else if field.starts_with("os.") {
                             "os"
+                        } else if field.starts_with("cdn.") {
+                            "cdn"
                         } else {
                             field
                         }

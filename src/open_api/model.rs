@@ -39,6 +39,7 @@ pub const FIELDS: &[&str] = &[
     "banner",
     "os",
     "web",
+    "cdn",
     "tls_mode",
     "tls_version",
     "tls_cipher_suite",
@@ -338,6 +339,12 @@ impl Principal {
                                 obj.remove("evidence");
                             }
                         }
+                    }
+                    value
+                } else if field == "cdn" {
+                    let mut value = v.clone();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.remove("evidence");
                     }
                     value
                 } else if field == "os" {

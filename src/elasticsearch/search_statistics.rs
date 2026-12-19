@@ -16,6 +16,7 @@ pub(crate) enum SearchStatisticsGroup {
     Protocol,
     Country,
     Tech,
+    CdnProvider,
 }
 
 impl SearchStatisticsGroup {
@@ -26,6 +27,7 @@ impl SearchStatisticsGroup {
             Self::Protocol => Field::Protocol,
             Self::Country => Field::Country,
             Self::Tech => Field::Technology,
+            Self::CdnProvider => Field::CdnProvider,
         }
     }
 }

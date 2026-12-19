@@ -27,6 +27,11 @@ enum Field {
     Ip,
     Cname,
     Authorized,
+    Cdn,
+    CdnProvider,
+    CdnKind,
+    CdnStatus,
+    CdnFronting,
     Scope,
 }
 
@@ -49,6 +54,11 @@ impl Field {
             "ip" | "address" => Self::Ip,
             "cname" => Self::Cname,
             "authorized" => Self::Authorized,
+            "cdn" | "cdn.is_cdn" => Self::Cdn,
+            "cdn.provider" => Self::CdnProvider,
+            "cdn.kind" => Self::CdnKind,
+            "cdn.status" => Self::CdnStatus,
+            "cdn_fronting" | "cdn.fronting" => Self::CdnFronting,
             "scope" | "scope_id" => Self::Scope,
             _ => return None,
         })
@@ -70,6 +80,11 @@ impl Field {
             Self::Ip => "addresses",
             Self::Cname => "cname",
             Self::Authorized => "in_authorized_network",
+            Self::Cdn => "cdn.is_cdn",
+            Self::CdnProvider => "cdn.provider",
+            Self::CdnKind => "cdn.kind",
+            Self::CdnStatus => "cdn.status",
+            Self::CdnFronting => "cdn_fronting",
             Self::Scope => "scope_id",
         }
     }
@@ -456,6 +471,11 @@ fn term(field: Field, raw: &str) -> Result<Value, QueryError> {
             "false" | "no" | "0" => json!({"term": {"in_authorized_network": false}}),
             _ => return err("authorized 只能是 true 或 false"),
         },
+        Field::Cdn => match value.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => json!({"term": {"cdn.is_cdn": true}}),
+            "false" | "no" | "0" => json!({"term": {"cdn.is_cdn": false}}),
+            _ => return err("cdn 只能是 true 或 false"),
+        },
         Field::Confidence
         | Field::Depth
         | Field::FirstSeen
@@ -553,6 +573,18 @@ mod tests {
         assert!(compile("first_seen >= yesterday").is_err());
         assert!(compile("status > 1").is_err());
         assert!(compile("ip = not-an-ip").is_err());
+        assert_eq!(
+            compile("cdn = true").unwrap(),
+            json!({"term": {"cdn.is_cdn": true}})
+        );
+        assert_eq!(
+            compile("domain_asset.cdn.provider = cloudflare").unwrap(),
+            json!({"term": {"cdn.provider": "cloudflare"}})
+        );
+        assert_eq!(
+            compile("cdn_fronting = partial").unwrap(),
+            json!({"term": {"cdn_fronting": "partial"}})
+        );
         assert!(compile("EXISTS(cname)").is_ok());
     }
 

@@ -48,6 +48,10 @@ impl TryFrom<String> for SearchValueField {
                 | Field::OsStatus
                 | Field::OsScore
                 | Field::WebStatus
+                | Field::Cdn
+                | Field::CdnProvider
+                | Field::CdnKind
+                | Field::CdnStatus
                 | Field::Technology
                 | Field::Product),
             ) => Ok(Self(field)),
