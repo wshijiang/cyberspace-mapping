@@ -635,6 +635,14 @@ async fn verify_totp_h(
         };
     }
 
+    let auth_method =
+        match account_security::session_is_oidc(database_conn, user_base_i.id, &session.session)
+            .await
+        {
+            Ok(true) => "oidc_totp",
+            Ok(false) => "password_totp",
+            Err(error) => return crate::open_api::response(&req, Err(error)),
+        };
     let source_ip = request_ip(&req);
     match load_login_allowlist(database_conn, user_base_i.id).await {
         Ok(allowlist) if !login_ip_is_allowed(&allowlist, source_ip) => {
@@ -643,7 +651,7 @@ async fn verify_totp_h(
                 Some(&user_base_i),
                 &user_base_i.username,
                 "ip_not_allowlisted",
-                "password_totp",
+                auth_method,
             );
             event.response_status = Some(403);
             write_standalone(database_conn, &AuditContext::from_request(&req), &event).await;
@@ -720,7 +728,7 @@ async fn verify_totp_h(
                 &AuditContext::from_request(&req),
                 user_base_i.id,
                 &user_base_i.username,
-                "password_totp",
+                auth_method,
             )
             .await
             {
@@ -783,7 +791,7 @@ async fn verify_totp_h(
                 Some(&user_base_i),
                 &user_base_i.username,
                 "totp_login_code_mismatch",
-                "password_totp",
+                auth_method,
             );
             write_standalone(
                 database_conn,

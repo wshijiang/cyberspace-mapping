@@ -160,6 +160,21 @@ impl VerificationMethods {
     }
 }
 
+pub(crate) async fn session_is_oidc(pool: &Pool, user_id: i32, token: &str) -> Result<bool> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT oidc_identity_id IS NOT NULL AS sso_session FROM session
+             WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
+               AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000",
+            &[&token, &user_id],
+        )
+        .await?
+        .ok_or_else(session_ineligible)?;
+    Ok(row.get("sso_session"))
+}
+
 pub(crate) async fn verification_methods(
     pool: &Pool,
     user_id: i32,
