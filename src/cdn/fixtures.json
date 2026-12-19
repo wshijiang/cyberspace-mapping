@@ -1,0 +1,158 @@
+[
+  {
+    "name": "cloudflare_dedicated_ipv4",
+    "kind": "endpoint",
+    "ip": "104.16.132.229",
+    "asn": "AS13335",
+    "expected_is_cdn": true,
+    "expected_status": "confirmed",
+    "expected_provider": "cloudflare",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "cloudflare_dedicated_ipv6",
+    "kind": "endpoint",
+    "ip": "2606:4700::1111",
+    "expected_is_cdn": true,
+    "expected_status": "confirmed",
+    "expected_provider": "cloudflare",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "cloudfront_dedicated_ipv4",
+    "kind": "endpoint",
+    "ip": "13.32.10.1",
+    "asn": "AS16509",
+    "expected_is_cdn": true,
+    "expected_status": "confirmed",
+    "expected_provider": "cloudfront",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "fastly_dedicated_ipv4",
+    "kind": "endpoint",
+    "ip": "151.101.1.69",
+    "asn": "AS54113",
+    "expected_is_cdn": true,
+    "expected_status": "confirmed",
+    "expected_provider": "fastly",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "akamai_asn_and_tls",
+    "kind": "endpoint",
+    "ip": "23.1.2.3",
+    "asn": "AS20940",
+    "tls_names": ["*.a248.e.akamai.net"],
+    "expected_is_cdn": true,
+    "expected_status": "likely",
+    "expected_provider": "akamai",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "imperva_dedicated_ipv4",
+    "kind": "endpoint",
+    "ip": "199.83.128.10",
+    "asn": "AS19551",
+    "expected_is_cdn": true,
+    "expected_status": "confirmed",
+    "expected_provider": "imperva",
+    "expected_kind": "waf"
+  },
+  {
+    "name": "sucuri_dedicated_ipv4",
+    "kind": "endpoint",
+    "ip": "192.88.134.10",
+    "asn": "AS30148",
+    "expected_is_cdn": true,
+    "expected_status": "confirmed",
+    "expected_provider": "sucuri",
+    "expected_kind": "waf"
+  },
+  {
+    "name": "bunny_cname_domain",
+    "kind": "domain",
+    "domain": "static.example.com",
+    "cname_chain": ["myzone.b-cdn.net"],
+    "addresses": ["198.51.100.10"],
+    "expected_is_cdn": true,
+    "expected_status": "likely",
+    "expected_provider": "bunny",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "google_edge_cname_domain",
+    "kind": "domain",
+    "domain": "app.example.com",
+    "cname_chain": ["ghs.googlehosted.com"],
+    "addresses": ["142.250.1.1"],
+    "expected_is_cdn": true,
+    "expected_status": "likely",
+    "expected_provider": "google_edge",
+    "expected_kind": "edge_proxy"
+  },
+  {
+    "name": "azure_frontdoor_cname_domain",
+    "kind": "domain",
+    "domain": "portal.example.com",
+    "cname_chain": ["portal-prod.azurefd.net"],
+    "addresses": ["198.51.100.20"],
+    "expected_is_cdn": true,
+    "expected_status": "likely",
+    "expected_provider": "azure_frontdoor",
+    "expected_kind": "edge_proxy"
+  },
+  {
+    "name": "aliyun_cdn_cname_wildcard",
+    "kind": "domain",
+    "domain": "img.example.cn",
+    "cname_chain": ["img.example.cn.w.kunlunpi.com"],
+    "addresses": ["198.51.100.30"],
+    "expected_is_cdn": true,
+    "expected_status": "likely",
+    "expected_provider": "aliyun_cdn",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "tencent_cdn_cname",
+    "kind": "domain",
+    "domain": "cdn.example.cn",
+    "cname_chain": ["cdn.example.cn.cdn.dnsv1.com"],
+    "addresses": ["198.51.100.40"],
+    "expected_is_cdn": true,
+    "expected_status": "likely",
+    "expected_provider": "tencent_cdn",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "wangsu_cdn_cname",
+    "kind": "domain",
+    "domain": "dl.example.cn",
+    "cname_chain": ["dl.example.cn.wscdns.com"],
+    "addresses": ["198.51.100.50"],
+    "expected_is_cdn": true,
+    "expected_status": "likely",
+    "expected_provider": "wangsu",
+    "expected_kind": "cdn"
+  },
+  {
+    "name": "cloud_hosting_only_not_cdn",
+    "kind": "endpoint",
+    "ip": "52.1.2.3",
+    "asn": "AS16509",
+    "expected_is_cdn": false,
+    "expected_status": "none",
+    "expected_provider": "aws_cloud",
+    "expected_kind": "cloud_hosting"
+  },
+  {
+    "name": "aliyun_hosting_only_not_cdn",
+    "kind": "endpoint",
+    "ip": "47.95.1.2",
+    "asn": "AS37963",
+    "expected_is_cdn": false,
+    "expected_status": "none",
+    "expected_provider": "aliyun_cloud",
+    "expected_kind": "cloud_hosting"
+  }
+]

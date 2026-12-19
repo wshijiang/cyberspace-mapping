@@ -948,5 +948,113 @@
     "expected": {
       "spring-boot-actuator": null
     }
+  },
+  {
+    "id": "cdn-fastly",
+    "headers": {
+      "x-fastly-request-id": "abcdef123456",
+      "x-served-by": "cache-hkg17922-HKG"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "fastly": null
+    }
+  },
+  {
+    "id": "cdn-akamai",
+    "headers": {
+      "akamai-grn": "0.12345678.1700000000.abcdef",
+      "server": "AkamaiGHost"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "akamai": null
+    }
+  },
+  {
+    "id": "waf-imperva",
+    "headers": {
+      "x-iinfo": "10-12345678-12345678 NNNN CT(0 0 0) RT(1700000000 10)",
+      "x-cdn": "Imperva"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "imperva": null
+    }
+  },
+  {
+    "id": "waf-sucuri",
+    "headers": {
+      "x-sucuri-id": "12345",
+      "server": "Sucuri/Cloudproxy"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "sucuri": null
+    }
+  },
+  {
+    "id": "cdn-bunny",
+    "headers": {
+      "cdn-pullzone": "123456",
+      "server": "BunnyCDN-SG1-123"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "bunny-cdn": null
+    }
+  },
+  {
+    "id": "cdn-azure-frontdoor",
+    "headers": {
+      "x-azure-ref": "0ABCDEF==",
+      "x-msedge-ref": "Ref A: 123456"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "azure-frontdoor": null
+    }
+  },
+  {
+    "id": "cdn-aliyun",
+    "headers": {
+      "eagleid": "a3b5c7d917000000001234567e",
+      "ali-swift-global-savetime": "1700000000"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "aliyun-cdn": null
+    }
+  },
+  {
+    "id": "cdn-tencent",
+    "headers": {
+      "x-nws-log-uuid": "1234567890",
+      "server": "NWS_TENCENT"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "tencent-cdn": null
+    }
+  },
+  {
+    "id": "cdn-wangsu",
+    "headers": {
+      "x-ws-request-id": "abcdef123456"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "wangsu-cdn": null
+    }
+  },
+  {
+    "id": "cdn-cdn77",
+    "headers": {
+      "server": "CDN77-Turbo"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "cdn77": null
+    }
   }
 ]

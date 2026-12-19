@@ -1332,6 +1332,8 @@
     "technology": "cloudflare",
     "name": "Cloudflare",
     "category": "cdn",
+    "cdn_provider": "cloudflare",
+    "cdn_strength": "strong",
     "source": "composite",
     "confidence": "medium",
     "usage": "response_marker",
@@ -1345,6 +1347,11 @@
         "source": "header_name",
         "field": "cf-ray",
         "pattern": "^cf-ray$"
+      },
+      {
+        "source": "header_name",
+        "field": "cf-cache-status",
+        "pattern": "^cf-cache-status$"
       }
     ]
   },
@@ -1353,6 +1360,8 @@
     "technology": "cloudfront",
     "name": "Amazon CloudFront",
     "category": "cdn",
+    "cdn_provider": "cloudfront",
+    "cdn_strength": "strong",
     "source": "composite",
     "confidence": "medium",
     "usage": "response_marker",
@@ -1366,6 +1375,11 @@
         "source": "header_name",
         "field": "x-amz-cf-id",
         "pattern": "^x-amz-cf-id$"
+      },
+      {
+        "source": "header_name",
+        "field": "x-amz-cf-pop",
+        "pattern": "^x-amz-cf-pop$"
       }
     ]
   },
@@ -2039,6 +2053,226 @@
     "source": "actuator_links",
     "pattern": "^Spring Boot Actuator discovery$",
     "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "fastly-markers",
+    "technology": "fastly",
+    "name": "Fastly",
+    "category": "cdn",
+    "cdn_provider": "fastly",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "x-fastly-request-id",
+        "pattern": "^x-fastly-request-id$"
+      },
+      {
+        "source": "header",
+        "field": "x-served-by",
+        "pattern": "(?i)\\bcache-[a-z0-9-]+\\b"
+      }
+    ]
+  },
+  {
+    "id": "akamai-markers",
+    "technology": "akamai",
+    "name": "Akamai",
+    "category": "cdn",
+    "cdn_provider": "akamai",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "akamai-grn",
+        "pattern": "^akamai-grn$"
+      },
+      {
+        "source": "header",
+        "field": "server",
+        "pattern": "(?i)^akamaighost$"
+      }
+    ]
+  },
+  {
+    "id": "imperva-markers",
+    "technology": "imperva",
+    "name": "Imperva",
+    "category": "waf",
+    "cdn_provider": "imperva",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "x-iinfo",
+        "pattern": "^x-iinfo$"
+      },
+      {
+        "source": "header",
+        "field": "x-cdn",
+        "pattern": "(?i)(?:imperva|incapsula)"
+      }
+    ]
+  },
+  {
+    "id": "sucuri-markers",
+    "technology": "sucuri",
+    "name": "Sucuri",
+    "category": "waf",
+    "cdn_provider": "sucuri",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "x-sucuri-id",
+        "pattern": "^x-sucuri-id$"
+      },
+      {
+        "source": "header",
+        "field": "server",
+        "pattern": "(?i)^sucuri/cloudproxy"
+      }
+    ]
+  },
+  {
+    "id": "bunny-markers",
+    "technology": "bunny-cdn",
+    "name": "Bunny.net",
+    "category": "cdn",
+    "cdn_provider": "bunny",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "cdn-pullzone",
+        "pattern": "^cdn-pullzone$"
+      },
+      {
+        "source": "header",
+        "field": "server",
+        "pattern": "(?i)^bunnycdn-"
+      }
+    ]
+  },
+  {
+    "id": "azure-frontdoor-markers",
+    "technology": "azure-frontdoor",
+    "name": "Azure Front Door",
+    "category": "cdn",
+    "cdn_provider": "azure_frontdoor",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "x-azure-ref",
+        "pattern": "^x-azure-ref$"
+      },
+      {
+        "source": "header_name",
+        "field": "x-msedge-ref",
+        "pattern": "^x-msedge-ref$"
+      }
+    ]
+  },
+  {
+    "id": "aliyun-cdn-markers",
+    "technology": "aliyun-cdn",
+    "name": "Alibaba Cloud CDN",
+    "category": "cdn",
+    "cdn_provider": "aliyun_cdn",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "ali-swift-global-savetime",
+        "pattern": "^ali-swift-global-savetime$"
+      },
+      {
+        "source": "header_name",
+        "field": "x-swift-savetime",
+        "pattern": "^x-swift-savetime$"
+      },
+      {
+        "source": "header_name",
+        "field": "eagleid",
+        "pattern": "^eagleid$"
+      }
+    ]
+  },
+  {
+    "id": "tencent-cdn-markers",
+    "technology": "tencent-cdn",
+    "name": "Tencent Cloud CDN",
+    "category": "cdn",
+    "cdn_provider": "tencent_cdn",
+    "cdn_strength": "strong",
+    "source": "composite",
+    "confidence": "medium",
+    "usage": "response_marker",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "x-nws-log-uuid",
+        "pattern": "^x-nws-log-uuid$"
+      },
+      {
+        "source": "header_name",
+        "field": "eo-log-uuid",
+        "pattern": "^eo-log-uuid$"
+      },
+      {
+        "source": "header",
+        "field": "server",
+        "pattern": "(?i)^nws_"
+      }
+    ]
+  },
+  {
+    "id": "wangsu-cdn-markers",
+    "technology": "wangsu-cdn",
+    "name": "Wangsu CDN",
+    "category": "cdn",
+    "cdn_provider": "wangsu",
+    "cdn_strength": "medium",
+    "source": "header_name",
+    "field": "x-ws-request-id",
+    "pattern": "^x-ws-request-id$",
+    "confidence": "medium",
+    "usage": "response_marker"
+  },
+  {
+    "id": "cdn77-markers",
+    "technology": "cdn77",
+    "name": "CDN77",
+    "category": "cdn",
+    "cdn_provider": "cdn77",
+    "cdn_strength": "strong",
+    "source": "header",
+    "field": "server",
+    "pattern": "(?i)^cdn77-turbo$",
+    "confidence": "medium",
     "usage": "response_marker"
   }
 ]

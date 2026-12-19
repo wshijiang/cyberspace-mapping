@@ -8,6 +8,7 @@ pub mod analytics_snapshot;
 pub mod api_response;
 pub mod audit;
 pub mod backup;
+pub mod cdn;
 pub mod cli_progress;
 pub mod cli_user;
 pub mod client_ip;

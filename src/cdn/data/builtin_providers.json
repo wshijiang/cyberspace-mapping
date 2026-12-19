@@ -1,0 +1,202 @@
+[
+  {
+    "id": "cloudflare",
+    "name": "Cloudflare",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "cloudfront",
+    "name": "Amazon CloudFront",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "fastly",
+    "name": "Fastly",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "akamai",
+    "name": "Akamai",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "google_edge",
+    "name": "Google Front End",
+    "kind": "edge_proxy",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "azure_frontdoor",
+    "name": "Azure Front Door",
+    "kind": "edge_proxy",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "imperva",
+    "name": "Imperva",
+    "kind": "waf",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "sucuri",
+    "name": "Sucuri",
+    "kind": "waf",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "bunny",
+    "name": "Bunny.net",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "cdn77",
+    "name": "CDN77",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "gcore",
+    "name": "Gcore",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "aliyun_cdn",
+    "name": "阿里云 CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "tencent_cdn",
+    "name": "腾讯云 CDN / EdgeOne",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "wangsu",
+    "name": "网宿科技 CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "huawei_cdn",
+    "name": "华为云 CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "baidu_cdn",
+    "name": "百度云加速 / CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "volcengine_cdn",
+    "name": "火山引擎 CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "qiniu",
+    "name": "七牛云 CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "upyun",
+    "name": "又拍云 CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "ksyun",
+    "name": "金山云 CDN",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "chinacache",
+    "name": "蓝汛 ChinaCache",
+    "kind": "cdn",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "aws_cloud",
+    "name": "AWS (Cloud Hosting)",
+    "kind": "cloud_hosting",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "aliyun_cloud",
+    "name": "阿里云 (Cloud Hosting)",
+    "kind": "cloud_hosting",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "tencent_cloud",
+    "name": "腾讯云 (Cloud Hosting)",
+    "kind": "cloud_hosting",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
+    "id": "google_cloud",
+    "name": "Google Cloud (Hosting)",
+    "kind": "cloud_hosting",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  }
+]
