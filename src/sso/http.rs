@@ -425,6 +425,7 @@ async fn retire_secret(
 #[derive(Deserialize)]
 struct SessionRevocation {
     issuer: String,
+    #[serde(default)]
     change_reason: String,
 }
 

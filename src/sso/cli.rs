@@ -16,7 +16,7 @@ use crate::audit::AuditContext;
 pub struct Edit {
     #[arg(long)]
     expected_revision: i64,
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     reason: String,
 }
 
@@ -135,7 +135,7 @@ pub enum Command {
     RevokeSessions {
         #[arg(long)]
         issuer: String,
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         reason: String,
     },
     /// 管理现有本地账号的企业身份绑定

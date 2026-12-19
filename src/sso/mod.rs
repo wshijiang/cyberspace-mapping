@@ -112,6 +112,10 @@ fn valid_text(value: &str, max_bytes: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+fn optional_text(value: &str, max_bytes: usize) -> bool {
+    value.is_empty() || valid_text(value, max_bytes)
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Draft {
     document: Option<Settings>,
@@ -122,6 +126,7 @@ struct Draft {
 #[serde(deny_unknown_fields)]
 struct Revision {
     expected_revision: i64,
+    #[serde(default)]
     change_reason: String,
 }
 
@@ -262,8 +267,8 @@ async fn save(
     actor: Actor<'_>,
     context: &AuditContext,
 ) -> Result<Value> {
-    if revision.expected_revision < 1 || !valid_text(&revision.change_reason, 500) {
-        return Err(ApiError::bad("请提供有效的草稿修订号和变更原因"));
+    if revision.expected_revision < 1 || !optional_text(&revision.change_reason, 500) {
+        return Err(ApiError::bad("请提供有效的草稿修订号，变更原因最多 500 字节"));
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;

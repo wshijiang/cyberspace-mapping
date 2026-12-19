@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::provider::Provider;
 use super::{
-    Actor, Draft, NAMESPACE, Revision, Settings, audit, decode, encryption_key, valid_text,
+    Actor, Draft, NAMESPACE, Revision, Settings, audit, decode, encryption_key, optional_text,
 };
 use crate::audit::{AuditContext, AuditEvent};
 use crate::open_api::{ApiError, Result};
@@ -129,8 +129,8 @@ pub(super) async fn change_activation(
     caller: Actor<'_>,
     context: &AuditContext,
 ) -> Result<Value> {
-    if revision.expected_revision < 1 || !valid_text(&revision.change_reason, 500) {
-        return Err(ApiError::bad("请提供有效的草稿修订号和变更原因"));
+    if revision.expected_revision < 1 || !optional_text(&revision.change_reason, 500) {
+        return Err(ApiError::bad("请提供有效的草稿修订号，变更原因最多 500 字节"));
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
@@ -415,8 +415,8 @@ pub(super) async fn retire_secret(
     caller: Actor<'_>,
     context: &AuditContext,
 ) -> Result<Value> {
-    if !valid_text(&edit.change_reason, 500) {
-        return Err(ApiError::bad("请填写变更原因"));
+    if !optional_text(&edit.change_reason, 500) {
+        return Err(ApiError::bad("变更原因最多 500 字节"));
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
@@ -461,8 +461,8 @@ pub(super) async fn revoke_issuer(
     caller: Actor<'_>,
     context: &AuditContext,
 ) -> Result<Value> {
-    if super::https_url(issuer).is_none() || !valid_text(reason, 500) {
-        return Err(ApiError::bad("请填写有效的签发者地址和撤销原因"));
+    if super::https_url(issuer).is_none() || !optional_text(reason, 500) {
+        return Err(ApiError::bad("请填写有效的签发者地址，变更原因最多 500 字节"));
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
