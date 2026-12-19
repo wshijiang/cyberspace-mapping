@@ -40,6 +40,58 @@ ca_certificate_file = ""
 
 `issuer` 和 `redirect_uri` 禁止携带用户名、密码、查询串和片段。`web_origin` 示例为 `https://console.example.com`。修改 issuer 或客户端 ID 后，需要为新草稿重新设置密钥。
 
+## 使用本地 Rauthy 验证
+
+以下示例使用已经启动的 Rauthy、前端和后端。先打开 `https://localhost:5173/login` 和 `https://localhost:8443/auth/v1/admin`，确认前端的 `/api/` 请求已转发到后端，例如 `https://localhost:9999`。浏览器需要信任前端及 Rauthy 的 HTTPS 证书。使用私有 CA 时，后端也需要信任 Rauthy 的 CA。
+
+### 配置 Rauthy 客户端
+
+用 Rauthy 管理员登录管理页，在「客户端」创建或打开应用。两边参数应一一对应。
+
+| 位置 | 参数 | 本地示例 |
+| --- | --- | --- |
+| Rauthy 客户端 | Client ID | `nm-console-local` |
+| Rauthy 客户端 | 已启用、机密客户端 | 两项都启用，复制生成的客户端密钥到控制台的「客户端密钥」表单。 |
+| Rauthy 客户端的「登录」页 | Authentication Flows、PKCE | `authorization_code`、`S256`。 |
+| Rauthy 客户端的「令牌」页 | Allowed Scopes | `openid`、`profile`、`email`。 |
+| Rauthy 客户端的「登录」页 | Redirect URIs | `https://localhost:5173/api/auth/oidc/callback`，填写完整路径。 |
+| Rauthy 客户端的「集成」页 | Backchannel Logout URI | 选填。填写从 Rauthy 所在主机或容器可达的应用 HTTPS 地址，路径为 `/api/auth/oidc/backchannel-logout`。 |
+| 后端 `[sso_trust]` 与控制台草稿 | `issuer` | `https://localhost:8443/auth/v1/`。复制本地 Discovery JSON 的 `issuer` 字段，保留末尾斜杠。 |
+| 后端 `[sso_trust]` 与控制台草稿 | `web_origin` | `https://localhost:5173`。 |
+| 后端 `[sso_trust]` | `callback_origin` | 此代理部署与前端同源，填 `https://localhost:5173`。 |
+| 后端 `[sso_trust]` | `ca_certificate_file` | 私有 CA 的 PEM 文件路径，例如 `./rauthy-ca.pem`。信任系统 CA 时留空。 |
+| 后端与 CLI | PostgreSQL、`server.encrypt_key` | Web 和 CLI 使用同一个数据库、同一个主密钥。主密钥用于加密保存客户端密钥。 |
+| 控制台草稿 | `display_name`、`client_id` | 按钮名称可填 `Rauthy 本地开发`，客户端 ID 填 `nm-console-local`。 |
+| 控制台草稿 | `client_authentication`、`redirect_uri` | `client_secret_basic`，回调与 Rauthy 的已登记 URI 完全一致。 |
+| 控制台草稿 | `session_ttl_seconds`、`registration_mode` | 示例为 `28800` 秒与 `automatic`。控制台全局会话上限更短时，以较短者为准。 |
+| 控制台配置 | 变更原因、本地管理员二次验证 | 保存草稿、密钥和切换生效配置时，按页面提示填写原因或验证身份。 |
+| 控制台通知设置 | SMTP 和账户邮箱 | 使用邮件验证码验证敏感操作或为 SSO 专用账号绑定 TOTP 时配置。 |
+
+本地 Discovery 地址为 `https://localhost:8443/auth/v1/.well-known/openid-configuration`。后端启动时加载信任配置，替换私有 CA 后需要重新启动后端。Rauthy 在容器中时，Backchannel Logout URI 中的 `localhost` 指容器自身。应使用容器可以解析且证书有效的应用地址。通过控制台退出会清除当前控制台会话。若要验证退出通知，从 Rauthy 账户页退出或结束该测试会话，再刷新控制台确认已回到登录页。 [Rauthy 客户端配置示例](https://sebadob.github.io/rauthy/integrations/netbird.html) · [Rauthy 退出说明](https://sebadob.github.io/rauthy/work/logout.html)
+
+### 验证登录和注册
+
+1. 使用已经启用本地 TOTP 的控制台管理员打开「设置 → 单点登录」。保存草稿和客户端密钥，完成两项校验。绑定一个 Rauthy 试点身份，然后用同一个 Rauthy 用户发起试登。页面提示成功后启用草稿，核对「生效修订」与已试登的修订号。
+2. 在 Rauthy「用户」中新增普通测试用户，在「信息」设置首选用户名。使用无空格且控制台内未使用的 `preferred_username` 和已验证邮箱。无 SMTP 的本地环境可在「密码 → 手动初始化」设置测试密码，并为专用测试账号设置已验证邮箱状态。确认 `preferred_username`、`email` 和 `email_verified=true` 出现在客户端的 ID Token 中。Rauthy 用户可由管理员事先建好，控制台的 `automatic` 模式会在首次 SSO 登录时创建对应的控制台账户。 [Rauthy 初次启动及用户设置](https://sebadob.github.io/rauthy/getting_started/first_start.html)
+3. 用无痕窗口打开控制台登录页，点击 Rauthy 入口并用新测试用户登录。到账户页确认首次登录建立只读账户。退出后再使用相同 Rauthy 账户登录，确认仍是同一个账户。若只保存了自动注册草稿而生效修订仍为 `invitation`，直接登录的新用户会被拒绝。
+4. 验证邀请注册时，先以管理员身份为另一名测试用户的已验证邮箱生成邀请，在无痕窗口打开链接并登录。打开同一链接再次尝试，预期提示邀请无效。验证已有账户绑定时，从测试本地账户的「用户 → 安全设置」发起绑定，退出后通过 Rauthy 登录，确认返回原账户。
+5. 分别验证控制台退出和 Rauthy 退出。前者应使控制台会话失效，后者在已配置退出通知时应撤销相应的控制台 SSO 会话。验证暂停、回滚、解绑和撤销会话时，使用测试配置与测试账户，并保留可用的本地恢复管理员。
+
+如果试登的审计原因是 `oidc_pilot_binding_required`，请核对试登所用 Rauthy 用户的 `sub` 和当前控制台账户的绑定。重建 Rauthy 数据库并重新创建用户后，即使邮箱相同，新用户的 `sub` 也可能不同。解除旧绑定并用目标身份重新绑定后，再对当前草稿发起试登。解除绑定会撤销该绑定的控制台 SSO 会话。
+
+### 本地验证记录
+
+2026-12-19 使用 Rauthy 0.38.4 和本地控制台验证。完成了客户端配置、连接校验、试点绑定和试登，重新激活后分别验证两种注册模式。
+
+| 操作 | 验证结果 |
+| --- | --- |
+| 自动注册 | 新用户被创建为只读账户。再次通过 SSO 登录复用原账户。使用同一 Rauthy 密码尝试控制台本地登录时被拒绝。 |
+| 邀请注册 | 已验证邮箱可使用邀请建号。已使用的链接再次打开时被拒绝。开启邀请模式后，未受邀的新用户从普通入口登录被拒绝。 |
+| 身份资料和本地 TOTP | 没有已验证邮箱的测试身份被拒绝。已绑定且启用本地 TOTP 的管理员使用 SSO 登录时仍需提交 TOTP。 |
+| 会话和解除绑定 | 控制台退出、Rauthy 退出通知和管理员解除测试账户绑定均使对应会话失效。解绑后的测试用户无法再用旧绑定登录。 |
+| 暂停和回滚 | 暂停后入口关闭，已有会话继续有效。回滚到已试登修订后恢复邀请注册入口。 |
+| 密钥及撤销范围 | 使用独立测试数据库验证了密钥版本更换、在用密钥不可废弃，以及按 issuer 撤销时保留本地密码会话和其他 issuer 的会话。 |
+
 ## 注册、绑定和账户安全
 
 - **自动注册**。新用户从登录页进入企业单点登录。IdP 验证通过后，系统使用企业用户名和已验证的邮箱创建只读账户。用户名或邮箱与现有账户冲突时，用户可以先登录现有账户并绑定企业身份。
@@ -97,16 +149,19 @@ cyberspace-mapping-server --config ./config.toml sso validate --probe
 cyberspace-mapping-server --config ./config.toml sso user invite local-admin --revision 3
 # 试点管理员先打开绑定链接并完成企业身份绑定，再执行试登。
 cyberspace-mapping-server --config ./config.toml sso test start --revision 3 --user local-admin
+# 试点管理员登录控制台，在一次性链接指向的安全设置中完成验证和试登。
+cyberspace-mapping-server --config ./config.toml sso test status '<试登 ID>'
 cyberspace-mapping-server --config ./config.toml sso activate --revision 3 --expected-revision 3 --reason '试登通过'
 cyberspace-mapping-server --config ./config.toml sso user invite example-user --revision 3
 cyberspace-mapping-server --config ./config.toml sso disable --expected-revision 4 --reason '暂停新登录'
+cyberspace-mapping-server --config ./config.toml sso rollback 3 --expected-revision 5 --reason '恢复已试登的修订'
 ```
 
 `sso test start` 返回一次性浏览器链接。指定用户完成试登后可用 `sso test status <id>` 查看结果。`sso user revoke` 解除指定用户的企业身份绑定，并撤销该绑定的控制台会话。`sso revoke-sessions --issuer <issuer> --reason <原因>` 撤销该签发者的企业会话。暂停入口保留已建立的会话。回滚需选择曾通过试登且密钥可用的修订。正常换密钥时先试登再激活，旧密钥脱离草稿和生效修订后可用 `sso secret retire` 废弃。
 
 ## 管理接口
 
-这些接口要求管理员会话。`PUT` 和 `POST` 沿用 CSRF 保护，两个 `PUT` 还要求完成用于 SSO 配置的近期身份验证。
+管理接口要求管理员会话。写操作沿用 CSRF 保护。保存草稿、更换密钥、邀请、试点操作、切换状态、解绑及撤销会话使用面向 SSO 配置的近期身份验证，按接口返回的要求完成验证后重试。
 
 | 方法与路径 | 用途 | 请求字段 |
 | --- | --- | --- |
@@ -122,7 +177,11 @@ cyberspace-mapping-server --config ./config.toml sso disable --expected-revision
 | `POST /api/config/sso/registration-invitations` | 为新用户生成注册邀请 | `email`、`active_revision` |
 | `POST /api/config/sso/activate` 或 `/api/config/sso/rollback` | 激活或回滚 | `revision`、`expected_revision`、`change_reason` |
 | `POST /api/config/sso/disable` | 暂停新登录 | `expected_revision`、`change_reason` |
+| `POST /api/config/sso/secret/{version}/retire` | 废弃未被草稿或生效配置使用的密钥版本 | `expected_revision`、`change_reason` |
+| `POST /api/config/sso/revoke-sessions` | 撤销指定签发者的 SSO 会话 | `issuer`、`change_reason` |
 | `GET`、`POST`、`DELETE /api/admin/users/{user_id}/oidc-binding` | 查看、邀请或解除企业身份绑定 | 创建邀请时填写 `revision` |
+
+自助绑定使用 `GET /api/user/security/oidc` 查看状态，完成绑定用途的近期身份验证后，用 `POST /api/user/security/oidc` 开始绑定。有管理员或 CLI 生成的绑定或试登邀请时提交对应的 `id`。控制台通过 `POST /api/auth/logout` 结束当前会话。
 
 Web 和 CLI 共用 PostgreSQL 中的草稿及历史。每次写入在同一事务内保存当前状态、历史修订和审计。客户端密钥使用 `server.encrypt_key` 加密保存，配置与历史中的密钥信息仅包含版本号。访问同一数据库的实例和 CLI 需要使用相同的加密主密钥。 [服务端运行时配置](RUNTIME_CONFIGURATION.md#单点登录草稿) · [审计日志](AUDIT_LOG.md)
 
