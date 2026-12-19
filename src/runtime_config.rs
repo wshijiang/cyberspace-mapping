@@ -413,6 +413,31 @@ where
         .transaction()
         .await
         .map_err(|error| PersistError::Other(error.to_string()))?;
+    let revision = persist_in_transaction(
+        &transaction,
+        namespace,
+        expected_revision,
+        &document,
+        change_reason,
+        user_id,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| PersistError::Other(error.to_string()))?;
+    info!(namespace, revision, "运行时配置已发布");
+    Ok(revision)
+}
+
+pub(crate) async fn persist_in_transaction(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    namespace: &'static str,
+    expected_revision: i64,
+    document: &Value,
+    change_reason: &str,
+    user_id: Option<i32>,
+) -> Result<i64, PersistError> {
     let previous = if namespace == GENERAL_NAMESPACE {
         transaction
             .query_opt(
@@ -447,11 +472,6 @@ where
         // New calendar rules start from this publication; do not re-send old periods.
         transaction.execute("UPDATE report_schedule SET enabled_at = CASE WHEN enabled THEN NOW() ELSE enabled_at END, last_period_end = NULL, revision = revision + 1, updated_at = NOW();", &[]).await.map_err(|e| PersistError::Other(e.to_string()))?;
     }
-    transaction
-        .commit()
-        .await
-        .map_err(|error| PersistError::Other(error.to_string()))?;
-    info!(namespace, revision, "运行时配置已发布");
     Ok(revision)
 }
 

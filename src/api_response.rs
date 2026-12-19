@@ -143,11 +143,17 @@ fn account_action_error<'a>(
     let error = body.get("error")?;
     let code = error.get("code")?.as_str()?;
     let message = match (status, code) {
-        (StatusCode::FORBIDDEN, "step_up_required") => "请重新验证密码及已启用的双因素认证",
+        (StatusCode::FORBIDDEN, "step_up_required") => "请重新验证身份",
         (StatusCode::FORBIDDEN, "verification_failed") => "密码或验证码无效",
         (StatusCode::FORBIDDEN, "session_ineligible") => "当前会话不可用于此操作",
         (StatusCode::TOO_MANY_REQUESTS, "verification_rate_limited") => {
             "验证次数过多，请一分钟后重试"
+        }
+        (StatusCode::TOO_MANY_REQUESTS, "email_verification_rate_limited")
+        | (StatusCode::BAD_GATEWAY, "email_delivery_failed")
+            if path == "/api/user/security/verification-email" =>
+        {
+            error.get("message")?.as_str()?
         }
         (StatusCode::CONFLICT, "username_taken") if path == "/api/userinfo/update" => {
             "该登录名已被使用"
@@ -155,7 +161,10 @@ fn account_action_error<'a>(
         (StatusCode::UNPROCESSABLE_ENTITY, "invalid_parameter")
             if matches!(
                 path,
-                "/api/userinfo/update" | "/api/user/security/verify" | "/api/access/verify"
+                "/api/userinfo/update"
+                    | "/api/user/security/verify"
+                    | "/api/access/verify"
+                    | "/api/user/security/verification-email"
             ) =>
         {
             error.get("message")?.as_str()?

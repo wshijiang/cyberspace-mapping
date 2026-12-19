@@ -81,6 +81,7 @@ fn principal() -> Principal {
         ..Policy::default()
     };
     Principal {
+        oauth: false,
         client_pk: 1,
         client_id: Uuid::new_v4(),
         credential_id: Uuid::new_v4(),
@@ -276,14 +277,17 @@ async fn credentials_fail_closed_and_quotas_are_atomic_across_connections() {
         .insert_header(("Authorization", format!("Bearer {token}")))
         .to_http_request();
     assert_eq!(
-        auth::authenticate(&request, &pool).await.unwrap().owner_id,
+        auth::authenticate(&request, &pool, false)
+            .await
+            .unwrap()
+            .owner_id,
         2
     );
     let cookie_only = http_test::TestRequest::get()
         .cookie(actix_web::cookie::Cookie::new("session", token.clone()))
         .to_http_request();
     assert_eq!(
-        auth::authenticate(&cookie_only, &pool)
+        auth::authenticate(&cookie_only, &pool, false)
             .await
             .unwrap_err()
             .status,
@@ -322,7 +326,7 @@ async fn credentials_fail_closed_and_quotas_are_atomic_across_connections() {
     ] {
         pool.get().await.unwrap().batch_execute(sql).await.unwrap();
         assert_eq!(
-            auth::authenticate(&request, &pool)
+            auth::authenticate(&request, &pool, false)
                 .await
                 .unwrap_err()
                 .status,
@@ -466,8 +470,27 @@ async fn task_creation_replay_isolation_and_revocation_gate() {
 #[ignore = "requires disposable OPEN_API_TEST_DATABASE_URL"]
 async fn console_approval_key_and_metadata_version_lifecycle() {
     let (pool, schema) = database().await;
-    // Session extensions are supplied by the production authentication middleware.
-    // This fixture exercises console authorization without creating real sessions.
+    let client = pool.get().await.unwrap();
+    client
+        .batch_execute(crate::sso::LOGIN_SCHEMA)
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../source/database/migrate_open_api_oauth.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO oidc_identity(user_id,issuer,subject)
+         SELECT id,'https://fixture.example.test',username FROM users;
+         INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id)
+         SELECT user_id,'test-session-'||user_id,'fixture-csrf-'||user_id,TRUE,id FROM oidc_identity;",
+        )
+        .await
+        .unwrap();
+    drop(client);
     let es = crate::elasticsearch::ElasticsearchService::new(
         crate::config::ElasticsearchConfig::default(),
     )
@@ -1156,4 +1179,137 @@ fn web_fields_require_approval_and_external_projection_hides_component_evidence(
     assert_eq!(result["web"]["technologies"][0]["id"], "nginx");
     assert!(result["web"]["technologies"][0].get("evidence").is_none());
     assert!(!result.to_string().contains("private-index"));
+}
+
+#[actix_web::test]
+#[ignore = "requires disposable OPEN_API_TEST_DATABASE_URL"]
+async fn sandbox_oauth_uses_signed_scoped_tokens_stable_binding_and_shared_quota() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (pool, schema) = database().await;
+    let (app, api_key) = seed_client(&pool, 2).await;
+    let mut policy = app.policy.clone();
+    policy.requests_per_minute = 3;
+    let sql = pool.get().await.unwrap();
+    sql.batch_execute(include_str!(
+        "../../source/database/migrate_open_api_oauth.sql"
+    ))
+    .await
+    .unwrap();
+    sql.execute(
+        "UPDATE api_client SET environment='sandbox',policy=$2 WHERE id=$1",
+        &[&app.client_pk, &json!(policy)],
+    )
+    .await
+    .unwrap();
+    let credential = Uuid::new_v4();
+    let scopes = vec!["assets:read".to_owned(), "metadata:read".to_owned()];
+    sql.execute(
+        "INSERT INTO api_credential(id,client_id,name,auth_kind,scopes,expires_at)
+                 VALUES($1,$2,'machine','oauth',$3,NOW()+INTERVAL '1 day')",
+        &[&credential, &app.client_pk, &scopes],
+    )
+    .await
+    .unwrap();
+    sql.execute("INSERT INTO api_oauth_binding(id,client_id,credential_id,issuer,audience,external_client_id,machine_subject,
+                 scopes,expires_at,requested_by,approved_by,requested_policy_revision,status)
+                 VALUES($1,$2,$3,'https://issuer.example.com/realm','https://resource.example.com/open-api/v1',
+                 'partner-machine','opaque-machine-subject',$4,NOW()+INTERVAL '1 day',2,1,1,'active')",
+                &[&Uuid::new_v4(),&app.client_pk,&credential,&scopes]).await.unwrap();
+    let key = openssl::pkey::PKey::generate_ed25519().unwrap();
+    let provider = web::Data::new(crate::sso::provider::Provider::machine_fixture(
+        json!({"keys":[{
+            "kid":"machine-key","alg":"EdDSA","kty":"OKP","crv":"Ed25519","use":"sig",
+            "x":URL_SAFE_NO_PAD.encode(key.raw_public_key().unwrap())
+        }]}),
+    ));
+    let jwt = |typ: &str, scope: &str, client_id: Option<&str>| {
+        let now = Utc::now().timestamp();
+        let mut claims = json!({"iss":"https://issuer.example.com/realm","aud":"https://resource.example.com/open-api/v1",
+            "sub":"opaque-machine-subject","exp":now+120,"iat":now,"jti":Uuid::new_v4(),"scope":scope});
+        if let Some(client_id) = client_id {
+            claims["client_id"] = json!(client_id);
+        }
+        let signing = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD
+                .encode(json!({"typ":typ,"alg":"EdDSA","kid":"machine-key"}).to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let mut signer = openssl::sign::Signer::new_without_digest(&key).unwrap();
+        format!(
+            "{signing}.{}",
+            URL_SAFE_NO_PAD.encode(signer.sign_oneshot_to_vec(signing.as_bytes()).unwrap())
+        )
+    };
+    let request = |token: String| {
+        http_test::TestRequest::get()
+            .app_data(provider.clone())
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_http_request()
+    };
+    let original = request(jwt(
+        "at+jwt",
+        "assets:read metadata:read",
+        Some("partner-machine"),
+    ));
+    let narrower = request(jwt("at+jwt", "assets:read", Some("partner-machine")));
+    assert!(auth::authenticate(&original, &pool, false).await.is_err());
+    assert!(
+        auth::authenticate(
+            &request(jwt("JWT", "metadata:read", Some("partner-machine"))),
+            &pool,
+            true
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        auth::authenticate(&request(jwt("at+jwt", "metadata:read", None)), &pool, true)
+            .await
+            .is_err()
+    );
+    let full = auth::authenticate(&original, &pool, true).await.unwrap();
+    assert_eq!(full.credential_id, credential);
+    let cursor = query::db_next(&pool, &full, 42, "fixture").await.unwrap();
+    let narrow = auth::authenticate(&narrower, &pool, true).await.unwrap();
+    assert!(narrow.has("assets:read"));
+    assert!(!narrow.has("metadata:read"));
+    assert!(
+        query::db_after(&pool, &narrow, Some(cursor), "fixture")
+            .await
+            .is_err()
+    );
+    auth::authenticate(&request(api_key.clone()), &pool, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth::authenticate(&request(api_key), &pool, true)
+            .await
+            .unwrap_err()
+            .status
+            .as_u16(),
+        429
+    );
+    let document = catalog::deployed_openapi(&original);
+    assert!(
+        document["paths"]["/assets/search"]["post"]["security"][1]["OAuth2ClientCredentials"]
+            .is_array()
+    );
+    assert!(document["paths"]["/tasks"]["post"]["security"][1].is_null());
+    sql.execute(
+        "UPDATE api_oauth_binding SET status='revoked' WHERE credential_id=$1",
+        &[&credential],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        auth::authenticate(&original, &pool, true)
+            .await
+            .unwrap_err()
+            .status
+            .as_u16(),
+        401
+    );
+    drop(sql);
+    cleanup(pool, schema).await;
 }

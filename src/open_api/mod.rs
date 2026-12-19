@@ -1,11 +1,12 @@
 //! Independently authenticated external API and session-protected management plane.
 mod analytics;
-mod auth;
+pub(crate) mod auth;
 mod business;
 mod catalog;
 pub(crate) mod console;
 mod contract;
 mod model;
+mod oauth;
 mod query;
 mod resources;
 mod tasks;
@@ -94,6 +95,8 @@ pub(crate) fn response(req: &HttpRequest, value: Result<Value>) -> HttpResponse 
             }
             if e.status == StatusCode::UNAUTHORIZED {
                 r.insert_header(("WWW-Authenticate", "Bearer"));
+            } else if e.code == "insufficient_scope" {
+                r.insert_header(("WWW-Authenticate", "Bearer error=\"insufficient_scope\""));
             }
             r.json(
                 json!({"error":{"code":e.code,"message":e.message},"request_id":request_id(req)}),
@@ -102,10 +105,7 @@ pub(crate) fn response(req: &HttpRequest, value: Result<Value>) -> HttpResponse 
     }
 }
 pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "/open-api/openapi.json",
-        web::get().to(|| async { HttpResponse::Ok().json(openapi_document()) }),
-    );
+    cfg.route("/open-api/openapi.json", web::get().to(public_openapi));
     cfg.service(
         web::scope("/open-api/v1")
             .app_data(web::PayloadConfig::new(128 * 1024))
@@ -122,6 +122,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 pub fn openapi_document() -> Value {
     catalog::openapi()
 }
+async fn public_openapi(req: HttpRequest) -> HttpResponse {
+    HttpResponse::Ok().json(catalog::deployed_openapi(&req))
+}
 async fn external(
     req: HttpRequest,
     body: web::Bytes,
@@ -133,7 +136,7 @@ async fn external(
         req.method().as_str(),
         req.match_info().get("tail").unwrap_or(""),
     );
-    let authenticated = auth::authenticate(&req, &pool).await;
+    let authenticated = auth::authenticate(&req, &pool, route.is_some_and(oauth::operation)).await;
     let mut principal = None;
     let result = match authenticated {
         Ok(p) => {
@@ -142,7 +145,11 @@ async fn external(
             match route {
                 Some(endpoint) => {
                     if !p.has(endpoint.scope) {
-                        Err(ApiError::forbidden())
+                        Err(if p.oauth {
+                            oauth::insufficient_scope()
+                        } else {
+                            ApiError::forbidden()
+                        })
                     } else {
                         business::dispatch(&req, &body, &pool, &es, &p, &endpoint).await
                     }

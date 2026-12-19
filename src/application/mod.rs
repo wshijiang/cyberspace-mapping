@@ -2,7 +2,7 @@
 pub mod background;
 use actix_web::{App, HttpMessage, HttpServer, dev::Service, http::header, web};
 use core::panic;
-use std::io;
+use std::io::{self, IsTerminal};
 use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
 use tracing::{Instrument, error, info};
 
@@ -106,13 +106,25 @@ pub async fn run(args: Clis) -> io::Result<()> {
         _ => LogRollingMode::Never,
     };
     let log_debug_mode = args.debug_model;
-    let _guard = logs::init::init(
-        &config.log.directory,
-        &config.log.file_name,
-        &log_file_rolling,
-        &log_debug_mode,
-        args.terminal_verbose,
-    );
+    let _guard = if matches!(args.command, Some(config::ServerCommand::Sso { .. })) {
+        logs::init::init_with_console(
+            &config.log.directory,
+            &config.log.file_name,
+            &log_file_rolling,
+            &log_debug_mode,
+            args.terminal_verbose,
+            io::stderr,
+            io::stderr().is_terminal(),
+        )
+    } else {
+        logs::init::init(
+            &config.log.directory,
+            &config.log.file_name,
+            &log_file_rolling,
+            &log_debug_mode,
+            args.terminal_verbose,
+        )
+    };
     info!(target: "server::startup", config_source = ?args.config_source, "启动配置已加载");
     info!(
         target: "server::startup",
@@ -201,28 +213,33 @@ pub async fn run(args: Clis) -> io::Result<()> {
     .await
     .map_err(io::Error::other)?;
 
-    match db::init_database_table(&db_pool, &db_config.init_database_file).await {
-        Ok(_) => info!(target: "server::startup", "数据库结构初始化完成"),
-        Err(error_value) => {
-            let diagnostics = error_diagnostics(error_value.as_ref());
-            error!(
-                target: "server::startup",
-                event = "DatabaseStartupFailed",
-                operation = "initialize_database_schema",
-                error_kind = "database",
-                error_code = "database_schema_initialization_failed",
-                error_message = %diagnostics.error_message,
-                error_chain = %diagnostics.error_chain,
-                root_cause = %diagnostics.root_cause,
-                error_truncated = diagnostics.error_truncated,
-                retryable = false,
-                outcome = "process_stopping",
-                startup_stage = "schema_initialization",
-                "数据库结构初始化失败，服务即将终止"
-            );
-            panic!("初始化数据库错误：{}", diagnostics.error_chain);
+    // Running the full startup DDL on each management command can block live workers.
+    let sso_storage_ready = matches!(args.command, Some(config::ServerCommand::Sso { .. }))
+        && crate::sso::cli::storage_initialized(&db_pool).await?;
+    if !sso_storage_ready {
+        match db::init_database_table(&db_pool, &db_config.init_database_file).await {
+            Ok(_) => info!(target: "server::startup", "数据库结构初始化完成"),
+            Err(error_value) => {
+                let diagnostics = error_diagnostics(error_value.as_ref());
+                error!(
+                    target: "server::startup",
+                    event = "DatabaseStartupFailed",
+                    operation = "initialize_database_schema",
+                    error_kind = "database",
+                    error_code = "database_schema_initialization_failed",
+                    error_message = %diagnostics.error_message,
+                    error_chain = %diagnostics.error_chain,
+                    root_cause = %diagnostics.root_cause,
+                    error_truncated = diagnostics.error_truncated,
+                    retryable = false,
+                    outcome = "process_stopping",
+                    startup_stage = "schema_initialization",
+                    "数据库结构初始化失败，服务即将终止"
+                );
+                panic!("初始化数据库错误：{}", diagnostics.error_chain);
+            }
         }
-    };
+    }
     if args.command.is_none() {
         crate::service_products::management::initialize(
             &db_pool,
@@ -239,6 +256,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             &data_import_config,
             &config.data_export,
             (&config.frontend.deployment, config_source),
+            &config.sso_trust,
         )
         .await
         .map_err(|error| io::Error::other(format!("管理命令失败：{error}")))?;
@@ -253,6 +271,9 @@ pub async fn run(args: Clis) -> io::Result<()> {
         .await
         .map_err(io::Error::other)?,
     );
+    let oidc_provider = web::Data::new(crate::sso::provider::Provider::new(
+        config.sso_trust.clone(),
+    ));
     let (rebuild_concurrency, rebuild_page_size) = args.transport_rebuild_tuning();
     let elasticsearch_config = if args.rebuild_transport_endpoints {
         ElasticsearchService::transport_rebuild_config(
@@ -565,6 +586,17 @@ pub async fn run(args: Clis) -> io::Result<()> {
     );
     let elasticsearch_data = web::Data::new(elasticsearch_service.clone());
     let health_state = web::Data::new(crate::readiness::HealthState::default());
+    if !config.sso_trust.issuer.is_empty() {
+        let prune_pool = db_pool.clone();
+        background.spawn("oidc-expiry", async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if let Err(error) = crate::sso::browser::prune(&prune_pool).await {
+                    tracing::warn!(event = "OidcExpiryCleanupFailed", reason = error.code);
+                }
+            }
+        });
+    }
     background.spawn(
         "readiness",
         crate::readiness::run(
@@ -1031,6 +1063,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .app_data(web::Data::new(scanner_latency_history.clone()))
             .app_data(frontend_assets.clone())
             .app_data(frontend_deployment.clone())
+            .app_data(oidc_provider.clone())
             .app_data(scanner_diagnostics_data.clone())
             .app_data(web::Data::new(data_import_config.clone()))
             .app_data(web::Data::new(config.data_export.clone()))

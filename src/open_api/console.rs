@@ -116,7 +116,7 @@ pub(crate) async fn handle(
     };
     let tail = req.match_info().get("tail").unwrap_or("").trim_matches('/');
     if tail == "openapi.json" && req.method().as_str() == "GET" {
-        return HttpResponse::Ok().json(catalog::openapi());
+        return HttpResponse::Ok().json(catalog::deployed_openapi(&req));
     }
     if req.method().as_str() == "GET" && tail.starts_with("documentation/") {
         let markdown = match tail {
@@ -136,6 +136,7 @@ pub(crate) async fn handle(
     }
     let sensitive = req.method().as_str() != "GET"
         && (tail.contains("/credentials")
+            || tail.contains("/oauth-bindings")
             || tail.ends_with("/review")
             || tail.ends_with("/state")
             || tail == "settings"
@@ -184,7 +185,7 @@ pub(crate) async fn require_step_up(
     pool: &Pool,
     user: &UserBaseI,
 ) -> Result<()> {
-    if pool.get().await?.query_opt("SELECT user_id FROM api_console_verification WHERE session_hash=$1 AND user_id=$2 AND expires_at>NOW()",&[&session_hash(req)?,&user.id]).await?.is_none(){return Err(ApiError::new(StatusCode::FORBIDDEN,"step_up_required","请重新验证密码及已启用的 2FA，验证有效期为 5 分钟"));}
+    if pool.get().await?.query_opt("SELECT user_id FROM api_console_verification WHERE session_hash=$1 AND user_id=$2 AND expires_at>NOW()",&[&session_hash(req)?,&user.id]).await?.is_none(){return Err(ApiError::new(StatusCode::FORBIDDEN,"step_up_required","请重新验证身份，验证有效期为 5 分钟"));}
     Ok(())
 }
 pub(crate) async fn step_up(
@@ -193,8 +194,13 @@ pub(crate) async fn step_up(
     user: &UserBaseI,
     v: &Value,
 ) -> Result<Value> {
-    allowed_keys(v, &["password", "totp"])?;
-    let password = v["password"].as_str().unwrap_or_default();
+    allowed_keys(v, &["password", "totp", "email"])?;
+    use crate::account_security::{Credential, Verification};
+    let credential = Credential::from_fields(
+        v["password"].as_str().unwrap_or_default(),
+        v["totp"].as_str().unwrap_or_default(),
+        v["email"].as_str().unwrap_or_default(),
+    )?;
     let session = {
         use actix_web::HttpMessage;
         req.extensions().get::<crate::admin::UserSession>().cloned()
@@ -205,13 +211,12 @@ pub(crate) async fn step_up(
         .map_or("", |config| config.encrypt_key.as_str());
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
-    use crate::account_security::Verification;
     if let Verification::Denied(error) = crate::account_security::verify_credentials(
         &tx,
         user.id,
         &session.session,
-        password,
-        v["totp"].as_str().unwrap_or_default(),
+        None,
+        credential,
         encryption_key,
     )
     .await?
@@ -260,7 +265,7 @@ async fn invoke(
             .ok_or_else(|| ApiError::bad("请选择有效凭据"))?,
     )?;
     let (p, _, ranges) = auth::load(pool, credential).await?;
-    if p.client_pk != row.get::<_, i32>("id") {
+    if p.oauth || p.client_pk != row.get::<_, i32>("id") {
         return Err(ApiError::missing());
     }
     let ip = crate::client_ip::request_ip(req);
@@ -486,9 +491,28 @@ async fn dispatch(
         ("GET", ["apps", id]) => {
             let row = app(&c, model::parse_uuid(id)?, user, role, false).await?;
             let pk: i32 = row.get("id");
-            let keys=c.query("SELECT id,name,scopes,ip_allowlist,expires_at,revoked_at,last_used_at,created_at FROM api_credential WHERE client_id=$1 ORDER BY created_at DESC LIMIT 100",&[&pk]).await?;
+            let oauth = req
+                .app_data::<web::Data<crate::sso::provider::Provider>>()
+                .and_then(|provider| provider.oauth_config())
+                .filter(|_| row.get::<_, String>("environment") == "sandbox");
+            let oauth_bindings = if let Some(configuration) = oauth {
+                let scopes: std::collections::BTreeSet<_> = catalog::ENDPOINTS
+                    .iter()
+                    .filter(|endpoint| super::oauth::operation(**endpoint))
+                    .map(|endpoint| endpoint.scope)
+                    .collect();
+                let mut info = super::oauth::list(&c, pk).await?;
+                info["issuer"] = json!(configuration.issuer);
+                info["audience"] = json!(configuration.audience);
+                info["token_url"] = json!(configuration.token_url);
+                info["scopes"] = json!(scopes);
+                info
+            } else {
+                Value::Null
+            };
+            let keys=c.query("SELECT id,name,scopes,ip_allowlist,expires_at,revoked_at,last_used_at,created_at FROM api_credential WHERE client_id=$1 AND auth_kind='api_key' ORDER BY created_at DESC LIMIT 100",&[&pk]).await?;
             Ok(
-                json!({"application":application(&row),"credentials":keys.iter().map(|r|json!({"id":r.get::<_,Uuid>("id"),"name":r.get::<_,String>("name"),"scopes":r.get::<_,Vec<String>>("scopes"),"ip_allowlist":r.get::<_,Vec<String>>("ip_allowlist"),"expires_at":r.get::<_,DateTime<Utc>>("expires_at"),"revoked_at":r.get::<_,Option<DateTime<Utc>>>("revoked_at"),"last_used_at":r.get::<_,Option<DateTime<Utc>>>("last_used_at"),"created_at":r.get::<_,DateTime<Utc>>("created_at")})).collect::<Vec<_>>()}),
+                json!({"application":application(&row),"oauth_bindings":oauth_bindings,"credentials":keys.iter().map(|r|json!({"id":r.get::<_,Uuid>("id"),"name":r.get::<_,String>("name"),"scopes":r.get::<_,Vec<String>>("scopes"),"ip_allowlist":r.get::<_,Vec<String>>("ip_allowlist"),"expires_at":r.get::<_,DateTime<Utc>>("expires_at"),"revoked_at":r.get::<_,Option<DateTime<Utc>>>("revoked_at"),"last_used_at":r.get::<_,Option<DateTime<Utc>>>("last_used_at"),"created_at":r.get::<_,DateTime<Utc>>("created_at")})).collect::<Vec<_>>()}),
             )
         }
         ("PATCH", ["apps", id]) => {
@@ -690,6 +714,45 @@ async fn dispatch(
             tx.commit().await?;
             Ok(json!({"id":id,"status":status}))
         }
+        ("GET", ["apps", id, "oauth-bindings"]) => {
+            let row = app(&c, model::parse_uuid(id)?, user, role, false).await?;
+            super::oauth::list(&c, row.get("id")).await
+        }
+        ("POST", ["apps", id, "oauth-bindings"]) => {
+            let tx = c.transaction().await?;
+            let row = app(&tx, model::parse_uuid(id)?, user, role, true).await?;
+            can_operate(&row, user, role)?;
+            let result = super::oauth::submit(req, &tx, &row, user, v).await?;
+            tx.commit().await?;
+            Ok(result)
+        }
+        (
+            "POST",
+            [
+                "apps",
+                id,
+                "oauth-bindings",
+                binding,
+                action @ ("approve" | "revoke"),
+            ],
+        ) => {
+            require_admin(role)?;
+            let tx = c.transaction().await?;
+            tx.query_opt("SELECT id FROM users WHERE id=$1 AND role=1 AND NOT limit_login AND deleted_at IS NULL AND disabled_at IS NULL FOR UPDATE", &[&user.id]).await?.ok_or_else(ApiError::forbidden)?;
+            let row = app(&tx, model::parse_uuid(id)?, user, role, true).await?;
+            let result = super::oauth::change(
+                req,
+                &tx,
+                &row,
+                user,
+                model::parse_uuid(binding)?,
+                *action == "approve",
+                v,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(result)
+        }
         ("POST", ["apps", id, "credentials"]) => {
             issue(req, &mut c, user, role, model::parse_uuid(id)?, v, None).await
         }
@@ -711,7 +774,7 @@ async fn dispatch(
             can_operate(&row, user, role)?;
             let pk: i32 = row.get("id");
             let key = model::parse_uuid(key)?;
-            if tx.execute("UPDATE api_credential SET revoked_at=COALESCE(revoked_at,NOW()) WHERE id=$1 AND client_id=$2",&[&key,&pk]).await?==0{return Err(ApiError::missing());}
+            if tx.execute("UPDATE api_credential SET revoked_at=COALESCE(revoked_at,NOW()) WHERE id=$1 AND client_id=$2 AND auth_kind='api_key'",&[&key,&pk]).await?==0{return Err(ApiError::missing());}
             auth::audit(
                 &tx,
                 Some(pk),
@@ -883,9 +946,9 @@ async fn issue(
             return Err(ApiError::bad("轮换重叠期最多 24 小时"));
         }
         let changed = if overlap == 0 {
-            tx.execute("UPDATE api_credential SET revoked_at=NOW() WHERE id=$1 AND client_id=$2 AND revoked_at IS NULL",&[&old,&pk]).await?
+            tx.execute("UPDATE api_credential SET revoked_at=NOW() WHERE id=$1 AND client_id=$2 AND auth_kind='api_key' AND revoked_at IS NULL",&[&old,&pk]).await?
         } else {
-            tx.execute("UPDATE api_credential SET expires_at=LEAST(expires_at,NOW()+$3*INTERVAL '1 hour') WHERE id=$1 AND client_id=$2 AND revoked_at IS NULL",&[&old,&pk,&(overlap as f64)]).await?
+            tx.execute("UPDATE api_credential SET expires_at=LEAST(expires_at,NOW()+$3*INTERVAL '1 hour') WHERE id=$1 AND client_id=$2 AND auth_kind='api_key' AND revoked_at IS NULL",&[&old,&pk,&(overlap as f64)]).await?
         };
         if changed == 0 {
             return Err(ApiError::missing());

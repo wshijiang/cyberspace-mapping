@@ -1,6 +1,6 @@
 use actix_web::http::StatusCode;
 use deadpool_postgres::{Pool, Transaction};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_postgres::{Row, error::SqlState};
 use totp_rs::{Algorithm, Builder, Totp};
@@ -9,11 +9,15 @@ use crate::admin::{UserBaseI, UserBaseInfo};
 use crate::audit::{self, AuditContext, AuditEvent};
 use crate::open_api::{ApiError, Result};
 
-#[derive(Clone, Copy, Deserialize)]
+pub(crate) mod email;
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
     TotpBinding,
     ProfileUpdate,
+    SsoConfiguration,
+    OidcLink,
 }
 
 impl Purpose {
@@ -21,6 +25,8 @@ impl Purpose {
         match self {
             Self::TotpBinding => "account_binding_verified_until",
             Self::ProfileUpdate => "account_profile_verified_until",
+            Self::SsoConfiguration => "sso_configuration_verified_until",
+            Self::OidcLink => "oidc_link_verified_until",
         }
     }
 
@@ -28,6 +34,8 @@ impl Purpose {
         match self {
             Self::TotpBinding => "totp_binding",
             Self::ProfileUpdate => "profile_update",
+            Self::SsoConfiguration => "sso_configuration",
+            Self::OidcLink => "oidc_link",
         }
     }
 }
@@ -36,9 +44,29 @@ impl Purpose {
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerificationInput {
     pub purpose: Purpose,
+    #[serde(default)]
     pub password: String,
     #[serde(default)]
     pub totp: String,
+    #[serde(default)]
+    pub email: String,
+}
+
+pub(crate) enum Credential<'a> {
+    Password(&'a str),
+    Totp(&'a str),
+    Email(&'a str),
+}
+
+impl<'a> Credential<'a> {
+    pub(crate) fn from_fields(password: &'a str, totp: &'a str, email: &'a str) -> Result<Self> {
+        match (password.is_empty(), totp.is_empty(), email.is_empty()) {
+            (false, true, true) if password.chars().count() <= 256 => Ok(Self::Password(password)),
+            (true, false, true) if totp.len() <= 6 => Ok(Self::Totp(totp)),
+            (true, true, false) if email.len() <= 6 => Ok(Self::Email(email)),
+            _ => Err(ApiError::bad("请选择一种方式验证身份")),
+        }
+    }
 }
 
 fn invalid_verification() -> ApiError {
@@ -66,16 +94,12 @@ fn rate_limited() -> ApiError {
 }
 
 fn step_up_required() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "step_up_required",
-        "请重新验证密码及已启用的双因素认证",
-    )
+    ApiError::new(StatusCode::FORBIDDEN, "step_up_required", "请重新验证身份")
 }
 
 async fn lock_account(tx: &Transaction<'_>, user_id: i32) -> Result<Row> {
     tx.query_opt(
-        "SELECT username, password, email, enable_2fa, totp_secret, totp_last_step
+        "SELECT username, password, email, enable_2fa, totp_secret, totp_last_step, role, sso_only
          FROM users WHERE id=$1 AND disabled_at IS NULL AND deleted_at IS NULL
            AND NOT limit_login AND role BETWEEN 1 AND 4 FOR UPDATE",
         &[&user_id],
@@ -91,7 +115,8 @@ async fn lock_session(
     verified: bool,
 ) -> Result<Row> {
     tx.query_opt(
-        "SELECT id, account_binding_verified_until>clock_timestamp() AS binding_verified,
+        "SELECT id, oidc_identity_id IS NOT NULL AS sso_session,
+             account_binding_verified_until>clock_timestamp() AS binding_verified,
              account_profile_verified_until>clock_timestamp() AS profile_verified
          FROM session WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
            AND totp_verify_successful=$3
@@ -101,6 +126,79 @@ async fn lock_session(
     )
     .await?
     .ok_or_else(session_ineligible)
+}
+
+#[derive(Serialize)]
+pub(crate) struct VerificationMethods {
+    password: bool,
+    totp: bool,
+    email: bool,
+    default_method: Option<&'static str>,
+    password_change_allowed: bool,
+}
+
+impl VerificationMethods {
+    fn for_session(account: &Row, sso_session: bool, purpose: Option<Purpose>) -> Self {
+        let sso_only = account.get::<_, bool>("sso_only");
+        let password = sso_session && !sso_only;
+        let totp = !(sso_only && purpose == Some(Purpose::TotpBinding))
+            && account.get::<_, Option<bool>>("enable_2fa") == Some(true)
+            && account
+                .get::<_, Option<&str>>("totp_secret")
+                .is_some_and(|secret| !secret.is_empty());
+        let email = email::address(account).is_some();
+        let default_method = [(password, "password"), (totp, "totp"), (email, "email")]
+            .into_iter()
+            .find_map(|(allowed, method)| allowed.then_some(method));
+        Self {
+            password,
+            totp,
+            email,
+            default_method,
+            password_change_allowed: !sso_only,
+        }
+    }
+}
+
+pub(crate) async fn session_is_oidc(pool: &Pool, user_id: i32, token: &str) -> Result<bool> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT oidc_identity_id IS NOT NULL AS sso_session FROM session
+             WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
+               AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000",
+            &[&token, &user_id],
+        )
+        .await?
+        .ok_or_else(session_ineligible)?;
+    Ok(row.get("sso_session"))
+}
+
+pub(crate) async fn verification_methods(
+    pool: &Pool,
+    user_id: i32,
+    token: &str,
+    purpose: Option<Purpose>,
+) -> Result<VerificationMethods> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT u.enable_2fa,u.totp_secret,u.email,u.sso_only,s.oidc_identity_id IS NOT NULL AS sso_session
+             FROM session s JOIN users u ON u.id=s.user_id
+             WHERE s.user_id=$1 AND s.token=$2 AND s.is_enable AND s.deleted_at IS NULL AND s.totp_verify_successful
+               AND s.create_time+s.ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000
+               AND u.disabled_at IS NULL AND u.deleted_at IS NULL AND NOT u.limit_login",
+            &[&user_id, &token],
+        )
+        .await?
+        .ok_or_else(session_ineligible)?;
+    Ok(VerificationMethods::for_session(
+        &row,
+        row.get("sso_session"),
+        purpose,
+    ))
 }
 
 pub(crate) async fn require_recent(
@@ -123,6 +221,34 @@ pub(crate) async fn require_recent(
     Ok(())
 }
 
+pub(crate) async fn require_sso_admin(
+    tx: &Transaction<'_>,
+    user_id: i32,
+    token: &str,
+) -> Result<()> {
+    lock_oidc_verification(tx, user_id, token, Purpose::SsoConfiguration, true).await?;
+    Ok(())
+}
+
+pub(crate) async fn lock_oidc_verification(
+    tx: &Transaction<'_>,
+    user_id: i32,
+    token: &str,
+    purpose: Purpose,
+    admin: bool,
+) -> Result<i32> {
+    if lock_account(tx, user_id).await?.get::<_, i32>("role") != 1 && admin {
+        return Err(ApiError::forbidden());
+    }
+    let permitted = tx.query_opt(
+        &format!("SELECT id FROM session WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
+         AND totp_verify_successful AND {}>clock_timestamp()
+         AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000 FOR UPDATE", purpose.column()),
+        &[&token, &user_id],
+    ).await?;
+    Ok(permitted.ok_or_else(step_up_required)?.get(0))
+}
+
 pub(crate) enum Verification {
     Accepted(i32),
     Denied(ApiError),
@@ -133,13 +259,10 @@ pub(crate) async fn verify_credentials(
     tx: &Transaction<'_>,
     user_id: i32,
     session_token: &str,
-    password: &str,
-    totp: &str,
+    purpose: Option<Purpose>,
+    credential: Credential<'_>,
     encryption_key: &str,
 ) -> Result<Verification> {
-    if password.is_empty() || password.chars().count() > 256 {
-        return Err(ApiError::bad("请输入当前密码"));
-    }
     let account = lock_account(tx, user_id).await?;
     let session = lock_session(tx, user_id, session_token, true).await?;
     if tx.query_opt(
@@ -151,17 +274,38 @@ pub(crate) async fn verify_credentials(
     ).await?.is_none() {
         return Ok(Verification::Denied(rate_limited()));
     }
-    if !crate::identity::verify_password(password, account.get::<_, &str>("password")) {
-        return Ok(Verification::Denied(invalid_verification()));
-    }
-    if account.get("enable_2fa") {
-        match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
-            TotpCheck::Accepted => {}
-            TotpCheck::Rejected => return Ok(Verification::Denied(invalid_verification())),
-            TotpCheck::RateLimited => return Ok(Verification::Denied(rate_limited())),
+    let session_id = session.get("id");
+    let methods = VerificationMethods::for_session(&account, session.get("sso_session"), purpose);
+    let valid = match credential {
+        Credential::Password(password) if methods.password => {
+            crate::identity::verify_password(password, account.get::<_, &str>("password"))
         }
-    }
-    Ok(Verification::Accepted(session.get("id")))
+        Credential::Email(code) if methods.email => {
+            email::consume(
+                tx,
+                user_id,
+                session_id,
+                purpose,
+                &account,
+                code,
+                encryption_key,
+            )
+            .await?
+        }
+        Credential::Totp(totp) if methods.totp => {
+            match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
+                TotpCheck::Accepted => true,
+                TotpCheck::Rejected => false,
+                TotpCheck::RateLimited => return Ok(Verification::Denied(rate_limited())),
+            }
+        }
+        _ => false,
+    };
+    Ok(if valid {
+        Verification::Accepted(session_id)
+    } else {
+        Verification::Denied(invalid_verification())
+    })
 }
 
 pub(crate) async fn verify_for_purpose(
@@ -178,8 +322,8 @@ pub(crate) async fn verify_for_purpose(
         &tx,
         user.id,
         session_token,
-        &input.password,
-        &input.totp,
+        Some(input.purpose),
+        Credential::from_fields(&input.password, &input.totp, &input.email)?,
         encryption_key,
     )
     .await?;
@@ -351,6 +495,9 @@ pub(crate) async fn update_profile(
     let email = input.email.trim();
     let name_changed = username != current_name;
     let email_changed = email != current_email.unwrap_or("").trim();
+    if email_changed && account.get::<_, bool>("sso_only") {
+        return Err(ApiError::bad("企业账户邮箱由身份提供方管理"));
+    }
     if !(name_changed || email_changed) {
         return Ok(());
     }
@@ -359,6 +506,14 @@ pub(crate) async fn update_profile(
         .unwrap_or(false)
     {
         return Err(step_up_required());
+    }
+    if email_changed && email.is_empty()
+        && tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM oidc_identity WHERE user_id=$1 AND revoked_at IS NULL)",
+            &[&user.id],
+        ).await?.get::<_,bool>(0)
+    {
+        return Err(ApiError::bad("已绑定企业身份的账户必须保留邮箱"));
     }
     if name_changed {
         crate::handlers::admin_user::validate_username(username).map_err(ApiError::bad)?;
@@ -436,6 +591,10 @@ mod tests {
             ))
             .await
             .unwrap();
+        client
+            .batch_execute(crate::sso::LOGIN_SCHEMA)
+            .await
+            .unwrap();
         let password_hash =
             identity::generate_hash_password(PASSWORD, PasswordHashConfig { m: 1, t: 1, p: 1 })
                 .unwrap();
@@ -443,6 +602,7 @@ mod tests {
             "INSERT INTO users(username,password,role,email) VALUES('reader',$1,3,'old@example.test') RETURNING id",
             &[&password_hash],
         ).await.unwrap().get(0);
+        client.execute("INSERT INTO oidc_identity(user_id,issuer,subject) VALUES($1,'https://fixture.example.test','reader')",&[&id]).await.unwrap();
         let user = UserBaseI {
             id,
             username: "reader".into(),
@@ -458,7 +618,8 @@ mod tests {
 
     async fn make_session(pool: &Pool, user_id: i32, token: &str, verified: bool) {
         pool.get().await.unwrap().execute(
-            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,$2,$2,$3)",
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id)
+             VALUES($1,$2,$2,$3,(SELECT id FROM oidc_identity WHERE user_id=$1 LIMIT 1))",
             &[&user_id, &token, &verified],
         ).await.unwrap();
     }
@@ -476,8 +637,13 @@ mod tests {
     fn input(purpose: Purpose, totp: &str) -> VerificationInput {
         VerificationInput {
             purpose,
-            password: PASSWORD.into(),
+            password: if totp.is_empty() {
+                PASSWORD.into()
+            } else {
+                String::new()
+            },
             totp: totp.into(),
+            email: String::new(),
         }
     }
 
@@ -701,6 +867,174 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn email_code_is_single_use_and_scoped_to_session_purpose_and_address() {
+        let (pool, schema, user, key) = database().await;
+        let audit = AuditContext::cli("account-security-test");
+        for token in ["email-session", "other-email-session"] {
+            make_session(&pool, user.id, token, true).await;
+        }
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("UPDATE session SET oidc_identity_id=NULL")
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE users SET email='original@example.invalid' WHERE id=$1",
+                &[&user.id],
+            )
+            .await
+            .unwrap();
+        let code = "045881";
+        let purpose = Purpose::TotpBinding;
+        email::reserve_code(&pool, user.id, "email-session", Some(purpose), &key, code)
+            .await
+            .unwrap();
+        assert_eq!(
+            email::reserve_code(&pool, user.id, "email-session", Some(purpose), &key, code)
+                .await
+                .unwrap_err()
+                .code,
+            "email_verification_rate_limited"
+        );
+        let request = VerificationInput {
+            purpose,
+            password: String::new(),
+            totp: String::new(),
+            email: code.into(),
+        };
+        let other_purpose = VerificationInput {
+            purpose: Purpose::ProfileUpdate,
+            email: code.into(),
+            password: String::new(),
+            totp: String::new(),
+        };
+        for (token, request) in [
+            ("other-email-session", &request),
+            ("email-session", &other_purpose),
+        ] {
+            assert_eq!(
+                verify_for_purpose(&pool, &user, token, request, &key, &audit)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "verification_failed"
+            );
+        }
+        client
+            .execute(
+                "UPDATE users SET email='changed@example.invalid' WHERE id=$1",
+                &[&user.id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_for_purpose(&pool, &user, "email-session", &request, &key, &audit)
+                .await
+                .unwrap_err()
+                .code,
+            "verification_failed"
+        );
+        client
+            .execute(
+                "UPDATE users SET email='original@example.invalid' WHERE id=$1",
+                &[&user.id],
+            )
+            .await
+            .unwrap();
+        verify_for_purpose(&pool, &user, "email-session", &request, &key, &audit)
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_for_purpose(&pool, &user, "email-session", &request, &key, &audit)
+                .await
+                .unwrap_err()
+                .code,
+            "verification_failed"
+        );
+        drop(client);
+        cleanup(pool, &schema).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn available_factors_follow_the_current_login_method_and_account_type() {
+        let (pool, schema, user, key) = database().await;
+        let audit = AuditContext::cli("account-security-test");
+        for token in ["local-session", "oidc-session"] {
+            make_session(&pool, user.id, token, true).await;
+        }
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("UPDATE session SET oidc_identity_id=NULL WHERE token='local-session'")
+            .await
+            .unwrap();
+        let local = verification_methods(&pool, user.id, "local-session", None)
+            .await
+            .unwrap();
+        assert!(!local.password && !local.totp && local.email && local.password_change_allowed);
+        assert_eq!(local.default_method, Some("email"));
+        let proof = input(Purpose::ProfileUpdate, "");
+        assert_eq!(
+            verify_for_purpose(&pool, &user, "local-session", &proof, &key, &audit)
+                .await
+                .unwrap_err()
+                .code,
+            "verification_failed"
+        );
+        verify_for_purpose(&pool, &user, "oidc-session", &proof, &key, &audit)
+            .await
+            .unwrap();
+        client
+            .batch_execute("UPDATE users SET enable_2fa=TRUE, totp_secret='fixture'")
+            .await
+            .unwrap();
+        let oidc = verification_methods(&pool, user.id, "oidc-session", None)
+            .await
+            .unwrap();
+        assert!(oidc.password && oidc.totp && oidc.email);
+        assert_eq!(oidc.default_method, Some("password"));
+        client
+            .batch_execute("UPDATE users SET sso_only=TRUE")
+            .await
+            .unwrap();
+        let provisioned = verification_methods(&pool, user.id, "oidc-session", None)
+            .await
+            .unwrap();
+        assert!(
+            !provisioned.password
+                && provisioned.totp
+                && provisioned.email
+                && !provisioned.password_change_allowed
+        );
+        assert_eq!(provisioned.default_method, Some("totp"));
+        let setup =
+            verification_methods(&pool, user.id, "oidc-session", Some(Purpose::TotpBinding))
+                .await
+                .unwrap();
+        assert!(!setup.password && !setup.totp && setup.email);
+        assert_eq!(setup.default_method, Some("email"));
+        assert_eq!(
+            verify_for_purpose(&pool, &user, "oidc-session", &proof, &key, &audit)
+                .await
+                .unwrap_err()
+                .code,
+            "verification_failed"
+        );
+        let totp = input(Purpose::TotpBinding, "123456");
+        assert_eq!(
+            verify_for_purpose(&pool, &user, "oidc-session", &totp, &key, &audit)
+                .await
+                .unwrap_err()
+                .code,
+            "verification_failed"
+        );
+        drop(client);
+        cleanup(pool, &schema).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
     async fn concurrent_totp_requests_share_replay_state_and_attempt_budget() {
         let (pool, schema, user, key) = database().await;
         let audit = AuditContext::cli("account-security-test");
@@ -739,6 +1073,23 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            verification_methods(&pool, user.id, verified.get(0), None)
+                .await
+                .unwrap()
+                .totp,
+            true
+        );
+        verify_for_purpose(
+            &pool,
+            &user,
+            verified.get(0),
+            &input(Purpose::ProfileUpdate, ""),
+            &key,
+            &audit,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             verify_for_purpose(
                 &pool,

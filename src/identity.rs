@@ -68,7 +68,7 @@ pub async fn get_password_and_id_from_database(
     let client = pool.get().await?;
     if let Some(row) = client.query_opt(
         "SELECT id, username, password, role, email, enable_2fa, totp_secret, login_ip_allowlist FROM users \
-         WHERE limit_login = FALSE AND disabled_at IS NULL AND deleted_at IS NULL AND username = $1",
+         WHERE limit_login = FALSE AND NOT sso_only AND disabled_at IS NULL AND deleted_at IS NULL AND username = $1",
         &[&username]
     ).await? {
         // TODO 需要改进，避免闭包获得所有权

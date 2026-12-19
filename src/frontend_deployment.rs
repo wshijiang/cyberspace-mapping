@@ -87,7 +87,7 @@ impl Settings {
     }
 }
 
-fn validate_origin(value: &str) -> Result<(), String> {
+pub(crate) fn validate_origin(value: &str) -> Result<(), String> {
     if value.len() <= 512
         && reqwest::Url::parse(value).is_ok_and(|url| {
             url.scheme() == "https"
@@ -365,15 +365,46 @@ pub(crate) async fn manifest(deployment: web::Data<Deployment>) -> HttpResponse 
         .json(deployment.active.manifest())
 }
 
+pub(crate) struct TotpPending(pub(crate) bool);
+
 async fn session(req: HttpRequest) -> HttpResponse {
-    let extensions = req.extensions();
-    let Some(token) = extensions.get::<ExpectedCsrfToken>() else {
+    let (token, user, session, pending) = {
+        let extensions = req.extensions();
+        (
+            extensions
+                .get::<ExpectedCsrfToken>()
+                .map(|token| token.as_str().to_owned()),
+            extensions.get::<UserBaseI>().cloned(),
+            extensions.get::<crate::admin::UserSession>().cloned(),
+            extensions.get::<TotpPending>().is_some_and(|flag| flag.0),
+        )
+    };
+    let Some(token) = token else {
         return HttpResponse::Unauthorized().finish();
     };
+    let mut return_path: Option<String> = None;
+    if req
+        .app_data::<web::Data<crate::sso::provider::Provider>>()
+        .is_some()
+        && let (Some(pool), Some(session)) = (req.app_data::<web::Data<Pool>>(), session)
+    {
+        let result = async {
+            let client = pool.get().await.ok()?;
+            client.query_opt("SELECT oidc_return_path FROM session WHERE token=$1 AND is_enable AND deleted_at IS NULL", &[&session.session])
+                .await.ok()?.map(|row|row.get(0))
+        }.await;
+        let Some(path) = result else {
+            return HttpResponse::ServiceUnavailable().finish();
+        };
+        return_path = path;
+    }
+    if pending && return_path.is_none() {
+        return HttpResponse::Unauthorized().finish();
+    }
     HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((CSRF_HEADER, token.as_str()))
-        .json(json!({"success": true}))
+        .insert_header((CSRF_HEADER, token))
+        .json(json!({"success":true,"totp_pending":pending,"username":user.map(|user|user.username),"redirect":return_path}))
 }
 
 async fn show(

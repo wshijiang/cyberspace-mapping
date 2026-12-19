@@ -25,6 +25,8 @@ pub trait SelfChecking {
 #[derive(Debug, Deserialize)]
 pub struct Config {
     #[serde(default)]
+    pub sso_trust: crate::sso::provider::TrustConfig,
+    #[serde(default)]
     pub human_verification: crate::human_verification::config::HumanVerificationConfig,
     #[serde(default)]
     pub report_renderer: crate::reports::service::ReportRendererConfig,
@@ -1851,6 +1853,16 @@ impl Config {
 
     fn resolve_paths(&mut self, path: &Path, working_directory: &Path) {
         let config = self;
+        config.sso_trust.ca_certificate_file = config
+            .sso_trust
+            .ca_certificate_file
+            .take()
+            .filter(|ca| !ca.as_os_str().is_empty());
+        if let Some(ca) = &mut config.sso_trust.ca_certificate_file
+            && ca.is_relative()
+        {
+            *ca = working_directory.join(path).with_file_name(&*ca);
+        }
         config.product_rules.file = config
             .product_rules
             .file
@@ -2993,6 +3005,11 @@ pub enum ConfigSource {
 
 #[derive(Debug, Subcommand)]
 pub enum ServerCommand {
+    /// 管理单点登录草稿（仅需 PostgreSQL）
+    Sso {
+        #[command(subcommand)]
+        command: crate::sso::cli::Command,
+    },
     /// 管理前端部署拓扑
     Frontend {
         #[command(subcommand)]

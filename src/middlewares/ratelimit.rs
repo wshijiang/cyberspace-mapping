@@ -126,6 +126,13 @@ where
 }
 
 fn policy_for_path(path: &str) -> Option<RateLimitPolicy> {
+    if crate::sso::scim::is_request(path) {
+        return Some(RateLimitPolicy {
+            max_requests: 600,
+            window: Duration::from_secs(60),
+            message: "SCIM 接口请求过于频繁",
+        });
+    }
     if path.starts_with("/open-api/v1/") {
         return Some(RateLimitPolicy {
             max_requests: 600,

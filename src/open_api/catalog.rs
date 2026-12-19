@@ -350,3 +350,29 @@ pub(crate) fn openapi() -> Value {
     }
     json!({"openapi":"3.1.0","info":{"title":"Cyberspace Mapping Open API","version":"1.0.0","description":"外部应用独立鉴权，权限与数据范围取交集；不开放用户和系统管理。完整数据口径与示例见 docs/OPEN_API.md。"},"servers":[{"url":"/open-api/v1"}],"paths":paths,"components":{"securitySchemes":{"BearerAuth":{"type":"http","scheme":"bearer","bearerFormat":"nm_api_<uuid>.<secret>"}},"schemas":super::contract::schemas()}})
 }
+
+pub(crate) fn deployed_openapi(req: &actix_web::HttpRequest) -> Value {
+    let mut document = openapi();
+    let Some(config) = req
+        .app_data::<actix_web::web::Data<crate::sso::provider::Provider>>()
+        .and_then(|provider| provider.oauth_config())
+    else {
+        return document;
+    };
+    let mut scopes = serde_json::Map::new();
+    for endpoint in ENDPOINTS
+        .iter()
+        .copied()
+        .filter(|endpoint| super::oauth::operation(*endpoint))
+    {
+        scopes
+            .entry(endpoint.scope)
+            .or_insert_with(|| json!(endpoint.summary));
+        document["paths"][endpoint.path][endpoint.method.to_lowercase()]["security"] =
+            json!([{"BearerAuth":[]},{"OAuth2ClientCredentials":[endpoint.scope]}]);
+    }
+    document["components"]["securitySchemes"]["OAuth2ClientCredentials"] = json!({
+        "type":"oauth2","flows":{"clientCredentials":{"tokenUrl":config.token_url,"scopes":scopes}}
+    });
+    document
+}
