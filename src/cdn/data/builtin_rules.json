@@ -405,6 +405,34 @@
     "note": "Tencent Cloud CDN / EdgeOne CNAME suffixes"
   },
   {
+    "id": "tencent-cos-headers",
+    "provider": "tencent_cos",
+    "kind": "edge_proxy",
+    "signal": "header",
+    "strength": "strong",
+    "dedicated": false,
+    "values": [
+      "server: tencent-cos",
+      "x-cos-request-id"
+    ],
+    "source": "builtin",
+    "note": "Tencent Cloud COS HTTP response headers"
+  },
+  {
+    "id": "tencent-cos-cname",
+    "provider": "tencent_cos",
+    "kind": "edge_proxy",
+    "signal": "cname_suffix",
+    "strength": "strong",
+    "dedicated": false,
+    "values": [
+      "cos.*.myqcloud.com",
+      "cos-website.*.myqcloud.com"
+    ],
+    "source": "builtin",
+    "note": "Tencent Cloud COS CNAME suffixes"
+  },
+  {
     "id": "wangsu-cname",
     "provider": "wangsu",
     "kind": "cdn",

@@ -104,6 +104,14 @@
     "enabled": true
   },
   {
+    "id": "tencent_cos",
+    "name": "腾讯云 COS",
+    "kind": "edge_proxy",
+    "builtin": true,
+    "self_operated": false,
+    "enabled": true
+  },
+  {
     "id": "wangsu",
     "name": "网宿科技 CDN",
     "kind": "cdn",

@@ -192,10 +192,52 @@ fn parse_lookup_headers(raw: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
+fn synthetic_web_from_headers(
+    headers: &[(String, String)],
+    now_ms: i64,
+) -> Option<crate::web_detection::WebInference> {
+    if headers.is_empty() {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    for (k, v) in headers {
+        let key = k.to_ascii_lowercase();
+        match map.get_mut(&key) {
+            Some(serde_json::Value::Array(arr)) => arr.push(json!(v)),
+            Some(existing) => {
+                let prev = existing.take();
+                *existing = json!([prev, v]);
+            }
+            None => {
+                map.insert(key, json!(v));
+            }
+        }
+    }
+    let data = json!({
+        "schema_version": 2,
+        "evidence": [{
+            "module": "http",
+            "result": {
+                "response": {
+                    "headers": map
+                }
+            }
+        }]
+    });
+    Some(crate::web_detection::infer_with_excerpt_limit(
+        Some("http"),
+        Some(&data),
+        now_ms,
+        None,
+        crate::limits::DEFAULT_EXCERPT_BYTES,
+    ))
+}
+
 async fn lookup(query: web::Query<LookupQuery>, _user: UserBaseI) -> HttpResponse {
     let matcher = active_matcher();
     let now = Utc::now().timestamp_millis();
     let parsed_headers = parse_lookup_headers(query.headers.as_deref());
+    let synthetic_web = synthetic_web_from_headers(&parsed_headers, now);
     if let Some(raw_ip) = query.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let Ok(ip) = raw_ip.parse::<IpAddr>() else {
             return bad_request("无效 IP 地址");
@@ -208,7 +250,7 @@ async fn lookup(query: web::Query<LookupQuery>, _user: UserBaseI) -> HttpRespons
                 tls_issuer: None,
                 tls_default_cert: None,
                 http_headers: &parsed_headers,
-                web: None,
+                web: synthetic_web.as_ref(),
                 ip_reverse_hint: None,
                 evaluated_at: now,
             },
@@ -606,5 +648,47 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
         }
+    }
+
+    #[test]
+    fn lookup_headers_match_tencent_cos_and_builtin_web_markers() {
+        let matcher = super::super::CdnMatcher::builtin();
+        let cos_headers = parse_lookup_headers(Some("Server:tencent-cos"));
+        let cos_web = synthetic_web_from_headers(&cos_headers, 1_000);
+        let cos_res = infer_endpoint(
+            &EndpointInput {
+                ip: Some("203.0.113.10".parse().unwrap()),
+                asn: None,
+                tls_names: &[],
+                tls_issuer: None,
+                tls_default_cert: None,
+                http_headers: &cos_headers,
+                web: cos_web.as_ref(),
+                ip_reverse_hint: None,
+                evaluated_at: 1_000,
+            },
+            &matcher,
+        );
+        assert!(cos_res.is_cdn);
+        assert_eq!(cos_res.provider.as_deref(), Some("tencent_cos"));
+
+        let cf_headers = parse_lookup_headers(Some("cf-ray: 123456-SIN"));
+        let cf_web = synthetic_web_from_headers(&cf_headers, 1_000);
+        let cf_res = infer_endpoint(
+            &EndpointInput {
+                ip: Some("203.0.113.10".parse().unwrap()),
+                asn: None,
+                tls_names: &[],
+                tls_issuer: None,
+                tls_default_cert: None,
+                http_headers: &cf_headers,
+                web: cf_web.as_ref(),
+                ip_reverse_hint: None,
+                evaluated_at: 1_000,
+            },
+            &matcher,
+        );
+        assert!(cf_res.is_cdn);
+        assert_eq!(cf_res.provider.as_deref(), Some("cloudflare"));
     }
 }
