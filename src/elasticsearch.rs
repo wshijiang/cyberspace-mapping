@@ -1148,6 +1148,11 @@ impl ElasticsearchService {
             }
             Err(_) => Some("bulk_request"),
         };
+        let item_error = result
+            .as_ref()
+            .ok()
+            .filter(|_| failure_kind == Some("bulk_items"))
+            .and_then(|value| first_bulk_item_error(value, create_conflict_is_success));
         info!(event = "ElasticsearchBulkCompleted", trace_id = %trace_id,
             duration_ms = started.elapsed().as_millis() as u64,
             queue_wait_ms = if timing.acquired { timing.queue_wait_ms } else { started.elapsed().as_millis() as u64 },
@@ -1155,6 +1160,7 @@ impl ElasticsearchService {
             attempts = timing.attempts, request_bytes = body.len(),
             operations,
             es_took_ms = result.as_ref().ok().and_then(|value| value.get("took")).and_then(serde_json::Value::as_i64),
+            item_error = item_error.as_deref(),
             success = failure_kind.is_none());
         self.observe_elasticsearch(
             ElasticsearchOperation::BulkWrite,
@@ -4026,9 +4032,56 @@ fn bulk_response_is_retryable(result: &Value, create_conflict_is_success: bool) 
         if !is_retryable_bulk_status(status) {
             return false;
         }
+        // A 429 cluster_block_exception (e.g. flood-stage disk watermark read-only block)
+        // is deterministic until the block is cleared and should not burn retry backoff.
+        if status == StatusCode::TOO_MANY_REQUESTS
+            && action.pointer("/error/type").and_then(Value::as_str)
+                == Some("cluster_block_exception")
+        {
+            return false;
+        }
         saw_retryable = true;
     }
     saw_retryable
+}
+
+fn first_bulk_item_error(result: &Value, create_conflict_is_success: bool) -> Option<String> {
+    for action in result
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|item| item.values())
+    {
+        let status = action.get("status").and_then(Value::as_u64);
+        if status.is_some_and(|s| s < 300 || (create_conflict_is_success && s == 409)) {
+            continue;
+        }
+        let err_type = action
+            .pointer("/error/type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let reason = action
+            .pointer("/error/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut msg = format!(
+            "status={} type={} reason={}",
+            status.map_or_else(|| "none".to_owned(), |s| s.to_string()),
+            err_type,
+            reason
+        );
+        if msg.len() > 256 {
+            let mut end = 256;
+            while end > 0 && !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
+        }
+        return Some(msg);
+    }
+    None
 }
 
 fn bulk_retry_delay(initial_ms: u64, attempt: u32) -> Duration {
@@ -5858,6 +5911,23 @@ mod tests {
         });
         assert!(!bulk_response_is_retryable(&existing, true));
         assert!(!bulk_response_is_retryable(&existing, false));
+
+        let disk_block = serde_json::json!({
+            "errors": true,
+            "items": [{
+                "update": {
+                    "status": 429,
+                    "error": {
+                        "type": "cluster_block_exception",
+                        "reason": "disk usage exceeded flood-stage watermark"
+                    }
+                }
+            }]
+        });
+        assert!(!bulk_response_is_retryable(&disk_block, false));
+        let summary = super::first_bulk_item_error(&disk_block, false).expect("item error");
+        assert!(summary.contains("429"));
+        assert!(summary.contains("cluster_block_exception"));
     }
 
     #[test]

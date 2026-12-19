@@ -173,8 +173,9 @@ async fn rebuild_endpoints(
         if hits.is_empty() {
             return Ok((cursor, true, processed));
         }
-        cursor = hits.last().and_then(|h| h.get("sort").cloned());
+        let next_cursor = hits.last().and_then(|h| h.get("sort").cloned());
         let mut bulk = String::new();
+        let mut batch_count = 0usize;
         for hit in &hits {
             let (Some(id), Some(source)) =
                 (hit.get("_id").and_then(Value::as_str), hit.get("_source"))
@@ -218,11 +219,14 @@ async fn rebuild_endpoints(
             bulk.push('\n');
             bulk.push_str(&json!({"doc": {"cdn": cdn}}).to_string());
             bulk.push('\n');
-            processed += 1;
+            batch_count += 1;
         }
         if !bulk.is_empty() {
-            es.raw_bulk(&bulk).await?;
+            let bulk_resp = es.raw_bulk(&bulk).await?;
+            check_bulk_update_response(&bulk_resp, batch_count)?;
+            processed += batch_count;
         }
+        cursor = next_cursor;
         if hits.len() < PAGE_SIZE {
             return Ok((cursor, true, processed));
         }
@@ -260,8 +264,9 @@ async fn rebuild_domain_assets(
         if hits.is_empty() {
             return Ok((cursor, true, processed));
         }
-        cursor = hits.last().and_then(|h| h.get("sort").cloned());
+        let next_cursor = hits.last().and_then(|h| h.get("sort").cloned());
         let mut bulk = String::new();
+        let mut batch_count = 0usize;
         for hit in &hits {
             let (Some(id), Some(source)) =
                 (hit.get("_id").and_then(Value::as_str), hit.get("_source"))
@@ -304,14 +309,99 @@ async fn rebuild_domain_assets(
                 &json!({"doc": {"cdn": cdn, "cdn_fronting": fronting.as_str()}}).to_string(),
             );
             bulk.push('\n');
-            processed += 1;
+            batch_count += 1;
         }
         if !bulk.is_empty() {
-            es.raw_bulk(&bulk).await?;
+            let bulk_resp = es.raw_bulk(&bulk).await?;
+            check_bulk_update_response(&bulk_resp, batch_count)?;
+            processed += batch_count;
         }
+        cursor = next_cursor;
         if hits.len() < PAGE_SIZE {
             return Ok((cursor, true, processed));
         }
     }
     Ok((cursor, false, processed))
+}
+
+fn check_bulk_update_response(response: &Value, expected: usize) -> Result<(), String> {
+    let items = response
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "CDN rebuild bulk response missing items".to_owned())?;
+    let mut failures = Vec::new();
+    for item in items {
+        let Some(update) = item.get("update") else {
+            failures.push("missing update result".to_owned());
+            continue;
+        };
+        let status = update.get("status").and_then(Value::as_u64);
+        let deleted = status == Some(404)
+            && update.pointer("/error/type").and_then(Value::as_str)
+                == Some("document_missing_exception");
+        if deleted || status.is_some_and(|s| (200..300).contains(&s)) {
+            continue;
+        }
+        if failures.len() < 3 {
+            let err_type = update
+                .pointer("/error/type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let reason = update
+                .pointer("/error/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            failures.push(format!(
+                "status={} type={} reason={}",
+                status.map_or_else(|| "none".to_owned(), |s| s.to_string()),
+                err_type,
+                reason
+            ));
+        }
+    }
+    if !failures.is_empty() || items.len() != expected {
+        return Err(format!(
+            "CDN rebuild bulk update failed (expected={}, items={}): {}",
+            expected,
+            items.len(),
+            failures.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_bulk_update_response;
+    use serde_json::json;
+
+    #[test]
+    fn bulk_update_response_accepts_2xx_and_deleted_docs_and_rejects_blocks() {
+        let ok = json!({
+            "errors": false,
+            "items": [
+                {"update": {"status": 200}},
+                {"update": {"status": 404, "error": {"type": "document_missing_exception"}}}
+            ]
+        });
+        assert!(check_bulk_update_response(&ok, 2).is_ok());
+
+        let blocked = json!({
+            "errors": true,
+            "items": [
+                {
+                    "update": {
+                        "status": 429,
+                        "error": {
+                            "type": "cluster_block_exception",
+                            "reason": "disk usage exceeded flood-stage watermark"
+                        }
+                    }
+                }
+            ]
+        });
+        let err = check_bulk_update_response(&blocked, 1).unwrap_err();
+        assert!(err.contains("429"));
+        assert!(err.contains("cluster_block_exception"));
+    }
 }
