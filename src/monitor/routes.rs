@@ -80,6 +80,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ),
     ("GET /api/config/scan", "读取扫描默认配置"),
     ("GET /api/config/network-proxy", "读取全局网络代理"),
+    ("GET /api/config/sso/pilot", "读取 SSO 试点绑定状态"),
     ("GET /api/domain-discovery/settings", "读取域名发现代理"),
     ("GET /api/config/security/session", "读取会话有效期"),
     (
@@ -196,6 +197,11 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/totp/get", "读取双因素认证状态"),
     ("GET /api/updaterir", "读取RIR 数据更新"),
     ("GET /api/user/login-records", "读取个人登录记录"),
+    ("GET /api/user/security/oidc", "读取个人企业身份绑定状态"),
+    (
+        "GET /api/user/security/verification-methods",
+        "读取账户身份验证方式",
+    ),
     (
         "GET /api/user/security/login-ip-allowlist",
         "读取个人登录白名单",
@@ -230,6 +236,11 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("POST /api/config/scan", "提交扫描默认配置"),
     ("POST /api/config/network-proxy/clear", "清除全局网络代理"),
     ("POST /api/config/network-proxy/test", "测试全局网络代理"),
+    ("POST /api/config/sso/pilot", "发起 SSO 试点绑定或试登"),
+    (
+        "POST /api/config/sso/registration-invitations",
+        "生成企业单点登录注册邀请",
+    ),
     (
         "POST /api/domain-discovery/settings/clear",
         "清除域名发现代理",
@@ -333,6 +344,11 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("POST /api/totp/unbind", "提交双因素认证解绑"),
     ("POST /api/totp/verify", "提交双因素认证验证"),
     ("POST /api/user/password/update", "提交账户密码"),
+    ("POST /api/user/security/oidc", "发起个人企业身份绑定"),
+    (
+        "POST /api/user/security/verification-email",
+        "发送账户身份验证码",
+    ),
     ("POST /api/user/security/verify", "验证账户敏感操作身份"),
     ("POST /api/userinfo/update", "提交账户信息"),
     ("PUT /api/admin/users/{user_id}/access", "更新用户权限"),
