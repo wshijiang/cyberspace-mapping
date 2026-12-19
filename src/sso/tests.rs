@@ -79,8 +79,10 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     ).await.unwrap();
     client
         .batch_execute(
-            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful)
-         VALUES(1,'admin-session','admin-csrf',TRUE),(2,'member-session','member-csrf',TRUE)",
+            "INSERT INTO oidc_identity(user_id,issuer,subject) VALUES(1,'https://fixture.example.invalid','admin');
+             INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id)
+             VALUES(1,'admin-session','admin-csrf',TRUE,(SELECT id FROM oidc_identity WHERE user_id=1)),
+                   (2,'member-session','member-csrf',TRUE,NULL)",
         )
         .await
         .unwrap();
@@ -422,14 +424,26 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
             .unwrap()
             .is_none()
     );
+    client
+        .execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id)
+         VALUES($1,'provisioned-session','fixture-csrf',TRUE,$2)",
+            &[&account.id, &account.identity_id],
+        )
+        .await
+        .unwrap();
     let methods = crate::account_security::verification_methods(
         &pool,
         account.id,
+        "provisioned-session",
         Some(crate::account_security::Purpose::TotpBinding),
     )
     .await
     .unwrap();
-    assert_eq!(methods, json!({"password":false,"totp":false,"email":true}));
+    assert_eq!(
+        json!(methods),
+        json!({"password":false,"totp":false,"email":true,"default_method":"email","password_change_allowed":false})
+    );
     let tx = client.transaction().await.unwrap();
     lifecycle::config_lock(&tx).await.unwrap();
     let mut identity = identity;

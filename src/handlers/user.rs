@@ -435,11 +435,14 @@ async fn verification_methods(
     req: HttpRequest,
     pool: web::Data<Pool>,
     user: UserBaseI,
+    session: UserSession,
     input: web::Query<EmailVerificationRequest>,
 ) -> HttpResponse {
     crate::open_api::response(
         &req,
-        account_security::verification_methods(&pool, user.id, input.purpose).await,
+        account_security::verification_methods(&pool, user.id, &session.session, input.purpose)
+            .await
+            .map(|methods| json!(methods)),
     )
 }
 

@@ -1069,6 +1069,10 @@ mod tests {
             .batch_execute(include_str!("../source/database/migrate_open_api.sql"))
             .await
             .unwrap();
+        client
+            .batch_execute(crate::sso::LOGIN_SCHEMA)
+            .await
+            .unwrap();
         let scanner = Uuid::now_v7();
         client.batch_execute("INSERT INTO users(id,username,password,role) VALUES (1,'admin','unused',1),(2,'owner','unused',2),(3,'reader','unused',3);").await.unwrap();
         client.execute("INSERT INTO scanner_info(scanner_id,name,create_user,is_enable,dispatch_scope) VALUES($1,'test',1,true,'shared')", &[&scanner.to_string()]).await.unwrap();
@@ -1178,8 +1182,10 @@ mod tests {
             .unwrap();
         client
             .batch_execute(
-                "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful)
-             VALUES (1,'admin-session','test-csrf',true),(3,'reader-session','reader-csrf',true)",
+                "INSERT INTO oidc_identity(user_id,issuer,subject) VALUES(1,'https://fixture.example.test','administrator');
+             INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id)
+             VALUES (1,'admin-session','test-csrf',true,(SELECT id FROM oidc_identity WHERE user_id=1)),
+                    (3,'reader-session','reader-csrf',true,NULL)",
             )
             .await
             .unwrap();

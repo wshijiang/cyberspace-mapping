@@ -470,8 +470,27 @@ async fn task_creation_replay_isolation_and_revocation_gate() {
 #[ignore = "requires disposable OPEN_API_TEST_DATABASE_URL"]
 async fn console_approval_key_and_metadata_version_lifecycle() {
     let (pool, schema) = database().await;
-    // Session extensions are supplied by the production authentication middleware.
-    // This fixture exercises console authorization without creating real sessions.
+    let client = pool.get().await.unwrap();
+    client
+        .batch_execute(crate::sso::LOGIN_SCHEMA)
+        .await
+        .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../source/database/migrate_open_api_oauth.sql"
+        ))
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO oidc_identity(user_id,issuer,subject)
+         SELECT id,'https://fixture.example.test',username FROM users;
+         INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id)
+         SELECT user_id,'test-session-'||user_id,'fixture-csrf-'||user_id,TRUE,id FROM oidc_identity;",
+        )
+        .await
+        .unwrap();
+    drop(client);
     let es = crate::elasticsearch::ElasticsearchService::new(
         crate::config::ElasticsearchConfig::default(),
     )
