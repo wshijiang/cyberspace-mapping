@@ -453,23 +453,38 @@ mod tests {
     use super::sanitize_probe_domain;
 
     #[test]
-    fn sanitize_probe_domain_rejects_special_dns_names() {
+    fn sanitize_probe_domain_rejects_empty_and_special_dns_names() {
         assert_eq!(
             sanitize_probe_domain("WWW.Example.COM.").as_deref(),
             Some("www.example.com")
         );
+        let overlong_label = format!("{}.example.com", "a".repeat(64));
         for invalid in [
+            "",
+            "   ",
+            "\t\r\n",
+            ".",
+            "..",
             "_dmarc.example.com",
             "_sip._tcp.example.com",
             "*.example.com",
             "\\032space.example.com",
+            "bad space.example.com",
+            "bad\0null.example.com",
+            "bad\nline.example.com",
+            "中文.example.com",
+            "bad'quote.example.com",
+            "bad\"quote.example.com",
+            "bad;semi.example.com",
             "localhost",
             "-bad.example.com",
+            "bad-.example.com",
             "a..example.com",
+            overlong_label.as_str(),
         ] {
             assert!(
                 sanitize_probe_domain(invalid).is_none(),
-                "expected {invalid} to be rejected"
+                "expected {invalid:?} to be rejected"
             );
         }
     }
