@@ -22,6 +22,7 @@ pub(crate) const LOGIN_SCHEMA: &str = include_str!("../../source/database/migrat
 const NAMESPACE: &str = "sso";
 const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
 const SECRET_LIMIT: usize = 2048;
+const CLAIM_NAME_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +51,18 @@ struct Settings {
     session_ttl_seconds: u32,
     #[serde(default)]
     registration_mode: RegistrationMode,
+    #[serde(default = "default_username_claim")]
+    username_claim: String,
+    #[serde(default = "default_email_claim")]
+    email_claim: String,
+}
+
+fn default_username_claim() -> String {
+    "preferred_username".into()
+}
+
+fn default_email_claim() -> String {
+    "email".into()
 }
 
 impl Settings {
@@ -66,6 +79,11 @@ impl Settings {
         crate::frontend_deployment::validate_origin(&self.web_origin).map_err(ApiError::bad)?;
         if !(60..=28_800).contains(&self.session_ttl_seconds) {
             return Err(ApiError::bad("会话时长上限必须在 60 至 28800 秒之间"));
+        }
+        if !valid_text(&self.username_claim, CLAIM_NAME_LIMIT)
+            || !valid_text(&self.email_claim, CLAIM_NAME_LIMIT)
+        {
+            return Err(ApiError::bad("用户名或邮箱字段名无效，最多 256 字节"));
         }
         Ok(())
     }

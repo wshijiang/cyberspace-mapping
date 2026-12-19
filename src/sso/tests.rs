@@ -108,7 +108,9 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
             .cookie(Cookie::new("session", "admin-session"))
             .insert_header(("X-CSRF-Token", "admin-csrf"))
     };
-    let settings: Value = serde_json::from_str(SETTINGS).unwrap();
+    let mut settings: Value = serde_json::from_str(SETTINGS).unwrap();
+    settings["username_claim"] = json!("directory.login");
+    settings["email_claim"] = json!("mail");
     let payload = json!({"document":settings,"expected_revision":1,"change_reason":"SSO fixture"});
     let get =
         http_test::call_service(&app, http_test::TestRequest::get().uri(path).to_request()).await;
@@ -166,7 +168,13 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     )
     .await;
     assert_eq!(stale.status(), StatusCode::CONFLICT);
-    assert_eq!(read(&pool).await.unwrap()["revision"], 2);
+    let saved_draft = read(&pool).await.unwrap();
+    assert_eq!(saved_draft["revision"], 2);
+    assert_eq!(
+        saved_draft["draft"]["document"]["username_claim"],
+        "directory.login"
+    );
+    assert_eq!(saved_draft["draft"]["document"]["email_claim"], "mail");
 
     let revision = |expected_revision| Revision {
         expected_revision,

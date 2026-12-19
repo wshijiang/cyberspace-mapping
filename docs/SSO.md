@@ -1,6 +1,6 @@
 # 企业单点登录（SSO）
 
-控制台支持企业 OIDC 与本地账号并行登录。部署初始状态为关闭。管理员可以选择自动注册或邀请注册。在 IdP 客户端开放 `openid`、`profile` 和 `email`，并确认 ID Token 包含 `sub`、`preferred_username`、`email` 和值为 `true` 的 `email_verified`。系统以签发者和 `sub` 关联企业身份，为新账户分配本地用户 ID。
+控制台支持企业 OIDC 与本地账号并行登录。部署初始状态为关闭。管理员可以选择自动注册或邀请注册。在 IdP 客户端开放 `openid`、`profile` 和 `email`，并确认 ID Token 包含 `sub`、配置的用户名和邮箱声明，以及值为布尔 `true` 的 `email_verified`。用户名和邮箱声明默认使用 `preferred_username` 和 `email`。系统以签发者和 `sub` 关联企业身份，为新账户分配本地用户 ID。
 
 ## 批准部署地址
 
@@ -35,10 +35,14 @@ ca_certificate_file = ""
 | `client_authentication` | 按 IdP 的客户端配置填写 `client_secret_basic` 或 `client_secret_post`。 |
 | `redirect_uri` | 完整的 HTTPS 回调地址，路径固定为 `/api/auth/oidc/callback`。 |
 | `web_origin` | 浏览器访问控制台的 HTTPS 来源，填写协议、主机和可选端口。 |
+| `username_claim` | 「用户名字段名」对应的 ID Token 顶层声明名称，默认 `preferred_username`。 |
+| `email_claim` | 「邮箱字段名」对应的 ID Token 顶层声明名称，默认 `email`。 |
 | `session_ttl_seconds` | 拟用于 SSO 会话的时长上限，可填 60 至 28800 秒。 |
 | `registration_mode` | `invitation` 为默认模式，`automatic` 允许用户首次 SSO 登录时自动注册。 |
 
 `issuer` 和 `redirect_uri` 禁止携带用户名、密码、查询串和片段。`web_origin` 示例为 `https://console.example.com`。修改 issuer 或客户端 ID 后，需要为新草稿重新设置密钥。
+
+如果 IdP 使用自定义声明，例如 `login_name` 和 `mail`，在 SSO 草稿中填写对应的字段名，保存后完成试登再启用。字段名区分大小写，每项最多 256 字节，包含点号的名称按原样匹配顶层声明。IdP 必须为配置的邮箱提供布尔值 `email_verified: true`。当 ID Token 同时提供标准 `email` 声明时，两处邮箱须一致，大小写可不同。 [OpenID Connect Core 的标准声明](https://openid.net/specs/openid-connect-core-1_0.html#StandardClaims)
 
 ## 使用本地 Rauthy 验证
 
@@ -127,6 +131,8 @@ IdP 发送签名退出令牌后，带 `sid` 的通知撤销对应客户端会话
   "client_authentication": "client_secret_basic",
   "redirect_uri": "https://console.example.com/api/auth/oidc/callback",
   "web_origin": "https://console.example.com",
+  "username_claim": "preferred_username",
+  "email_claim": "email",
   "session_ttl_seconds": 28800,
   "registration_mode": "invitation"
 }
@@ -191,7 +197,7 @@ Web 和 CLI 共用 PostgreSQL 中的草稿及历史。每次写入在同一事�
 | --- | --- |
 | 保存返回 `409` 或 CLI 提示修订冲突 | 重新读取草稿，核对他人修改后，用最新修订号重新提交。 |
 | 本地密码登录后无法完成二次验证 | 使用已绑定的 TOTP。尚未绑定时，确认当前账户已设置邮箱且 SMTP 可用。 |
-| IdP 登录成功后，控制台提示身份资料不完整 | 确认客户端已获准请求 `profile` 和 `email`，且 ID Token 返回用户名及已验证邮箱。 |
+| IdP 登录成功后，控制台提示身份资料不完整 | 确认客户端已获准请求 `profile` 和 `email`，检查生效修订中的字段名，并确认 ID Token 返回对应的顶层声明及已验证邮箱。 |
 | 邮件验证码发送失败 | 在系统邮件设置检查 SMTP 发件配置并测试连通性。 |
 | 校验提示需先配置客户端密钥 | 先保存当前草稿，再单独写入密钥。Issuer 或客户端 ID 变更后也需要这一步。 |
 | 草稿存在但校验提示服务暂不可用 | 检查数据库连通性，以及 CLI 和 Web 的 `server.encrypt_key` 是否与写入密钥时使用的值一致。 |

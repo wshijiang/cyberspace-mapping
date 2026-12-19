@@ -561,14 +561,20 @@ fn verify(
     if auth_time.is_some_and(|time| time > now + 60) {
         return Err(provider_error());
     }
-    let username = payload["preferred_username"]
+    let username = payload[settings.username_claim.as_str()]
         .as_str()
         .filter(|value| super::valid_text(value, 200) && !value.chars().any(char::is_whitespace))
         .ok_or_else(profile_required)?;
-    let email = payload["email"]
+    let email = payload[settings.email_claim.as_str()]
         .as_str()
         .filter(|value| super::valid_text(value, 320) && value.parse::<lettre::Address>().is_ok())
         .filter(|_| payload["email_verified"].as_bool() == Some(true))
+        // The standard verification flag attests to the standard email when both are present.
+        .filter(|email| {
+            payload["email"]
+                .as_str()
+                .is_none_or(|standard| standard.eq_ignore_ascii_case(email))
+        })
         .ok_or_else(profile_required)?;
     Ok(Identity {
         subject: claims.subject().as_str().to_owned(),
@@ -682,5 +688,32 @@ mod tests {
                 "{claim}"
             );
         }
+
+        let mapped = Settings {
+            username_claim: "directory.login".into(),
+            email_claim: "https://identity.example.com/claims/mail".into(),
+            ..settings
+        };
+        let mut custom = base.clone();
+        let claims = custom.as_object_mut().unwrap();
+        claims.remove("preferred_username");
+        claims.remove("email");
+        claims.insert(mapped.username_claim.clone(), json!("directory-user"));
+        claims.insert(
+            mapped.email_claim.clone(),
+            json!("directory-user@example.invalid"),
+        );
+        let identity = verify(&metadata, &mapped, &sign(&custom), "expected").unwrap();
+        assert_eq!(identity.subject, "opaque-subject");
+        assert_eq!(identity.username, "directory-user");
+        assert_eq!(identity.email, "directory-user@example.invalid");
+        assert!(verify(&metadata, &mapped, &sign(&base), "expected").is_err());
+
+        custom["email"] = json!("another-user@example.invalid");
+        assert!(verify(&metadata, &mapped, &sign(&custom), "expected").is_err());
+        custom["email"] = json!("directory-user@example.invalid");
+        assert!(verify(&metadata, &mapped, &sign(&custom), "expected").is_ok());
+        custom["email_verified"] = json!("true");
+        assert!(verify(&metadata, &mapped, &sign(&custom), "expected").is_err());
     }
 }
