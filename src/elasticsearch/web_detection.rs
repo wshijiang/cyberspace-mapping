@@ -322,6 +322,7 @@ impl ElasticsearchService {
                         .collect()
                 })
                 .unwrap_or_default();
+            let http_headers = crate::cdn::extract_http_headers(source.get("data"));
             let cdn = crate::cdn::infer_endpoint(
                 &crate::cdn::EndpointInput {
                     ip: ip.parse().ok(),
@@ -329,6 +330,7 @@ impl ElasticsearchService {
                     tls_names: &tls_names,
                     tls_issuer: source.get("tls_issuer").and_then(Value::as_str),
                     tls_default_cert: crate::cdn::extract_tls_default_cert(source.get("data")),
+                    http_headers: &http_headers,
                     web: Some(&web),
                     ip_reverse_hint: None,
                     evaluated_at: at,

@@ -654,6 +654,7 @@ async fn save_scanner_results_inner(
         let web_parsed: Option<crate::web_detection::WebInference> = web_value
             .as_ref()
             .and_then(|value| serde_json::from_value(value.clone()).ok());
+        let http_headers = crate::cdn::extract_http_headers(observation.data.as_ref());
         let cdn_inference = crate::cdn::infer_endpoint(
             &crate::cdn::EndpointInput {
                 ip: Some(parsed_ip),
@@ -661,6 +662,7 @@ async fn save_scanner_results_inner(
                 tls_names: &search_content.tls_names,
                 tls_issuer: search_content.tls_issuer.as_deref(),
                 tls_default_cert: crate::cdn::extract_tls_default_cert(observation.data.as_ref()),
+                http_headers: &http_headers,
                 web: web_parsed.as_ref(),
                 ip_reverse_hint: None,
                 evaluated_at: observed_at,

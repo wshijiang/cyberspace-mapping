@@ -10,7 +10,9 @@ pub(crate) mod routes;
 pub(crate) mod settings;
 pub(crate) mod store;
 
-pub(crate) use infer::{EndpointInput, extract_tls_default_cert, infer_domain, infer_endpoint};
+pub(crate) use infer::{
+    EndpointInput, extract_http_headers, extract_tls_default_cert, infer_domain, infer_endpoint,
+};
 pub(crate) use matcher::CdnMatcher;
 pub(crate) use model::{CdnInference, mapping};
 

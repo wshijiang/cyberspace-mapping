@@ -586,6 +586,7 @@ async fn get_asset_summary_from_elasticsearch(
                 tls_names: &[],
                 tls_issuer: None,
                 tls_default_cert: None,
+                http_headers: &[],
                 web: None,
                 ip_reverse_hint: None,
                 evaluated_at: chrono::Utc::now().timestamp_millis(),

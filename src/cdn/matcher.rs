@@ -24,8 +24,15 @@ struct RangeSeg<T> {
 
 #[derive(Clone, Debug)]
 struct WildcardPattern {
-    prefix: Box<str>,
-    suffix: Box<str>,
+    pattern: Box<str>,
+    anchored_start: bool,
+    rule_idx: usize,
+}
+
+#[derive(Clone, Debug)]
+struct HeaderRulePattern {
+    name_pattern: Box<str>,
+    value_pattern: Option<Box<str>>,
     rule_idx: usize,
 }
 
@@ -43,6 +50,7 @@ pub(crate) struct CdnMatcher {
     tls_name_map: HashMap<Box<str>, Vec<usize>>,
     tls_name_wildcards: Vec<WildcardPattern>,
     tls_issuer_patterns: Vec<(Box<str>, usize)>,
+    header_rules: Vec<HeaderRulePattern>,
     dedicated_cidrs_v4: Vec<Ipv4Net>,
     dedicated_cidrs_v6: Vec<Ipv6Net>,
     all_cidrs: BTreeSet<String>,
@@ -186,46 +194,109 @@ fn normalize_domain(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn parse_wildcard(raw: &str) -> Option<(Box<str>, Box<str>)> {
+/// Case-sensitive glob matching (`*` matches 0+ chars, `?` matches 1 char).
+/// Callers normalize both pattern and text to lowercase for case-insensitive matching.
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub(crate) fn parse_header_rule(raw: &str) -> Option<(Box<str>, Option<Box<str>>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (name_raw, value_opt) = match trimmed.split_once(':') {
+        Some((n, v)) => {
+            let v_trimmed = v.trim().to_ascii_lowercase();
+            (
+                n.trim(),
+                if v_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(v_trimmed.into_boxed_str())
+                },
+            )
+        }
+        None => (trimmed, None),
+    };
+    if name_raw.is_empty() {
+        return None;
+    }
+    let valid_name = name_raw.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'?'
+            )
+    });
+    if !valid_name {
+        return None;
+    }
+    Some((name_raw.to_ascii_lowercase().into_boxed_str(), value_opt))
+}
+
+fn parse_domain_wildcard(raw: &str) -> Option<(Box<str>, bool)> {
     let lower = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    let lower = lower.strip_prefix("*.").unwrap_or(&lower);
-    let star = lower.find('*')?;
-    // Support single wildcard like `kunlun*.com` or `tdnsv*.com`
-    if lower[star + 1..].contains('*') {
+    let stripped = lower.strip_prefix("*.").unwrap_or(&lower);
+    if !stripped.contains('*') && !stripped.contains('?') {
         return None;
     }
-    let prefix = lower[..star].to_owned().into_boxed_str();
-    let suffix = lower[star + 1..].to_owned().into_boxed_str();
-    if suffix.is_empty() {
-        return None;
-    }
-    Some((prefix, suffix))
+    let anchored_start = stripped.starts_with('*');
+    Some((stripped.to_owned().into_boxed_str(), anchored_start))
 }
 
 fn wildcard_matches(name: &str, pat: &WildcardPattern) -> bool {
-    let Some(head) = name.strip_suffix(pat.suffix.as_ref()) else {
-        return false;
-    };
-    if pat.prefix.is_empty() {
-        return !head.is_empty();
+    if glob_matches(pat.pattern.as_ref(), name) {
+        return true;
     }
-    let prefix_dots = pat.prefix.bytes().filter(|&b| b == b'.').count();
-    let mut dots_seen = 0usize;
-    let mut start = 0usize;
-    for (idx, b) in head.bytes().enumerate().rev() {
-        if b == b'.' {
-            if dots_seen == prefix_dots {
-                start = idx + 1;
-                break;
+    if !pat.anchored_start {
+        let mut cursor = name;
+        while let Some(dot) = cursor.find('.') {
+            cursor = &cursor[dot + 1..];
+            if glob_matches(pat.pattern.as_ref(), cursor) {
+                return true;
             }
-            dots_seen += 1;
         }
     }
-    if dots_seen < prefix_dots {
-        return false;
-    }
-    let tail = &head[start..];
-    tail.starts_with(pat.prefix.as_ref()) && !tail[pat.prefix.len()..].contains('.')
+    false
 }
 
 fn registrable_root_if_static(raw: &str) -> Option<String> {
@@ -302,6 +373,7 @@ impl CdnMatcher {
         let mut tls_name_map: HashMap<Box<str>, Vec<usize>> = HashMap::new();
         let mut tls_name_wildcards: Vec<WildcardPattern> = Vec::new();
         let mut tls_issuer_patterns: Vec<(Box<str>, usize)> = Vec::new();
+        let mut header_rules: Vec<HeaderRulePattern> = Vec::new();
         let mut dedicated_cidrs_v4: Vec<Ipv4Net> = Vec::new();
         let mut dedicated_cidrs_v6: Vec<Ipv6Net> = Vec::new();
         let mut all_cidrs: BTreeSet<String> = BTreeSet::new();
@@ -392,10 +464,10 @@ impl CdnMatcher {
                         {
                             shared_roots.insert(root);
                         }
-                        if let Some((prefix, suffix)) = parse_wildcard(&trimmed) {
+                        if let Some((pattern, anchored_start)) = parse_domain_wildcard(&trimmed) {
                             wildcard_suffixes.push(WildcardPattern {
-                                prefix,
-                                suffix,
+                                pattern,
+                                anchored_start,
                                 rule_idx,
                             });
                         } else {
@@ -422,10 +494,10 @@ impl CdnMatcher {
                         {
                             shared_roots.insert(root);
                         }
-                        if let Some((prefix, suffix)) = parse_wildcard(&trimmed) {
+                        if let Some((pattern, anchored_start)) = parse_domain_wildcard(&trimmed) {
                             tls_name_wildcards.push(WildcardPattern {
-                                prefix,
-                                suffix,
+                                pattern,
+                                anchored_start,
                                 rule_idx,
                             });
                         } else {
@@ -444,6 +516,17 @@ impl CdnMatcher {
                         let lower = val.trim().to_ascii_lowercase();
                         if !lower.is_empty() {
                             tls_issuer_patterns.push((lower.into_boxed_str(), rule_idx));
+                        }
+                    }
+                }
+                CdnSignal::Header => {
+                    for val in &rule.values {
+                        if let Some((name_pattern, value_pattern)) = parse_header_rule(val) {
+                            header_rules.push(HeaderRulePattern {
+                                name_pattern,
+                                value_pattern,
+                                rule_idx,
+                            });
                         }
                     }
                 }
@@ -469,6 +552,7 @@ impl CdnMatcher {
             tls_name_map,
             tls_name_wildcards,
             tls_issuer_patterns,
+            header_rules,
             dedicated_cidrs_v4,
             dedicated_cidrs_v6,
             all_cidrs,
@@ -539,9 +623,43 @@ impl CdnMatcher {
         let lower = issuer.to_ascii_lowercase();
         self.tls_issuer_patterns
             .iter()
-            .filter(|(pat, _)| lower.contains(pat.as_ref()))
+            .filter(|(pat, _)| {
+                let p = pat.as_ref();
+                if p.contains('*') || p.contains('?') {
+                    glob_matches(p, &lower)
+                } else {
+                    lower.contains(p)
+                }
+            })
             .map(|(_, idx)| &self.rules[*idx])
             .collect()
+    }
+
+    pub(crate) fn match_header(&self, name: &str, value: &str) -> Vec<&CompiledRuleMeta> {
+        if self.header_rules.is_empty() {
+            return Vec::new();
+        }
+        let name_lower = name.trim().to_ascii_lowercase();
+        if name_lower.is_empty() {
+            return Vec::new();
+        }
+        let value_lower = value.trim().to_ascii_lowercase();
+        let mut hits = Vec::new();
+        let mut seen = HashSet::new();
+        for pat in &self.header_rules {
+            if !glob_matches(pat.name_pattern.as_ref(), &name_lower) {
+                continue;
+            }
+            if let Some(vp) = &pat.value_pattern
+                && !glob_matches(vp.as_ref(), &value_lower)
+            {
+                continue;
+            }
+            if seen.insert(pat.rule_idx) {
+                hits.push(&self.rules[pat.rule_idx]);
+            }
+        }
+        hits
     }
 
     pub(crate) fn is_dedicated_non_self_operated_cdn_ip(&self, ip: IpAddr) -> bool {
@@ -868,5 +986,91 @@ mod tests {
             elapsed,
             elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64
         );
+    }
+
+    #[test]
+    fn header_and_general_wildcard_rules_match_star_and_question() {
+        assert!(glob_matches("x-cdn-*", "x-cdn-edge"));
+        assert!(glob_matches("*cloudflare*", "my-cloudflare-proxy"));
+        assert!(glob_matches("node-?.cdn.net", "node-a.cdn.net"));
+        assert!(!glob_matches("node-?.cdn.net", "node-ab.cdn.net"));
+
+        let providers = vec![ProviderDef {
+            id: "my_cdn".into(),
+            name: "My CDN".into(),
+            kind: CdnKind::Cdn,
+            builtin: false,
+            self_operated: true,
+            enabled: true,
+        }];
+        let rules = vec![
+            RuleDef {
+                id: "hdr-name-wild".into(),
+                provider: "my_cdn".into(),
+                kind: CdnKind::Cdn,
+                signal: CdnSignal::Header,
+                strength: EvidenceStrength::Strong,
+                dedicated: false,
+                values: vec!["x-mycdn-*".into()],
+                source: "custom".into(),
+                note: String::new(),
+                override_rule_id: None,
+                enabled: true,
+            },
+            RuleDef {
+                id: "hdr-val-wild".into(),
+                provider: "my_cdn".into(),
+                kind: CdnKind::Cdn,
+                signal: CdnSignal::Header,
+                strength: EvidenceStrength::Medium,
+                dedicated: false,
+                values: vec!["server: *myedge-?*".into()],
+                source: "custom".into(),
+                note: String::new(),
+                override_rule_id: None,
+                enabled: true,
+            },
+            RuleDef {
+                id: "cname-multi-wild".into(),
+                provider: "my_cdn".into(),
+                kind: CdnKind::Cdn,
+                signal: CdnSignal::CnameSuffix,
+                strength: EvidenceStrength::Strong,
+                dedicated: false,
+                values: vec!["*edge-*.mycdn.net".into()],
+                source: "custom".into(),
+                note: String::new(),
+                override_rule_id: None,
+                enabled: true,
+            },
+            RuleDef {
+                id: "issuer-wild".into(),
+                provider: "my_cdn".into(),
+                kind: CdnKind::Cdn,
+                signal: CdnSignal::TlsIssuer,
+                strength: EvidenceStrength::Medium,
+                dedicated: false,
+                values: vec!["*MyCDN*CA*".into()],
+                source: "custom".into(),
+                note: String::new(),
+                override_rule_id: None,
+                enabled: true,
+            },
+        ];
+        let matcher = CdnMatcher::compile(&providers, &rules, 1, 1);
+
+        assert_eq!(matcher.match_header("X-MyCDN-Ray", "12345").len(), 1);
+        assert!(matcher.match_header("X-Other", "12345").is_empty());
+        assert_eq!(
+            matcher.match_header("Server", "nginx/myedge-3/prod").len(),
+            1
+        );
+        assert!(matcher.match_header("Server", "nginx/origin").is_empty());
+        assert_eq!(
+            matcher.match_cname_suffix("a.hk-edge-01.mycdn.net").len(),
+            1
+        );
+        assert!(matcher.match_cname_suffix("a.origin.mycdn.net").is_empty());
+        assert_eq!(matcher.match_tls_issuer("CN=MyCDN Edge CA G1").len(), 1);
     }
 }

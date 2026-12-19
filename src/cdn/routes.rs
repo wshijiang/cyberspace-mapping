@@ -1,5 +1,5 @@
 //! HTTP management API under `/api/cdn/*`.
-use super::store::{self, CustomRuleInput};
+use super::store::{self, CustomRuleInput, ProviderInput, ProviderUpdateInput};
 use super::{EndpointInput, active_matcher, feeds, infer_domain, infer_endpoint, settings};
 use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent};
@@ -59,6 +59,9 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/api/cdn")
             .route("/providers", web::get().to(list_providers))
+            .route("/providers", web::post().to(create_provider))
+            .route("/providers/{id}", web::put().to(update_provider))
+            .route("/providers/{id}", web::delete().to(delete_provider))
             .route("/lookup", web::get().to(lookup))
             .route("/rules", web::get().to(list_rules))
             .route("/rules", web::post().to(create_rule))
@@ -84,17 +87,115 @@ async fn list_providers(pool: web::Data<Pool>, _user: UserBaseI) -> HttpResponse
     }
 }
 
+async fn create_provider(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    body: web::Json<ProviderInput>,
+) -> HttpResponse {
+    if let Err(resp) = admin(&user) {
+        return resp;
+    }
+    match store::create_provider(&pool, &body).await {
+        Ok(provider) => {
+            audit_config(
+                &pool,
+                &req,
+                &user,
+                "cdn_provider.create",
+                &provider.id,
+                json!({"name": provider.name, "kind": provider.kind.as_str(), "self_operated": provider.self_operated}),
+            )
+            .await;
+            HttpResponse::Created().json(json!({"success": true, "data": provider}))
+        }
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn update_provider(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    path: web::Path<String>,
+    body: web::Json<ProviderUpdateInput>,
+) -> HttpResponse {
+    if let Err(resp) = admin(&user) {
+        return resp;
+    }
+    let id = path.into_inner();
+    match store::update_provider(&pool, &id, &body).await {
+        Ok(Some(provider)) => {
+            audit_config(
+                &pool,
+                &req,
+                &user,
+                "cdn_provider.update",
+                &provider.id,
+                json!({"name": provider.name, "kind": provider.kind.as_str(), "enabled": provider.enabled}),
+            )
+            .await;
+            HttpResponse::Ok().json(json!({"success": true, "data": provider}))
+        }
+        Ok(None) => HttpResponse::NotFound()
+            .json(json!({"success": false, "code": "not_found", "message": "厂商不存在"})),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn delete_provider(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    path: web::Path<String>,
+) -> HttpResponse {
+    if let Err(resp) = admin(&user) {
+        return resp;
+    }
+    let id = path.into_inner();
+    match store::delete_provider(&pool, &id).await {
+        Ok(true) => {
+            audit_config(&pool, &req, &user, "cdn_provider.delete", &id, json!({})).await;
+            HttpResponse::Ok().json(json!({"success": true}))
+        }
+        Ok(false) => HttpResponse::NotFound()
+            .json(json!({"success": false, "code": "not_found", "message": "厂商不存在"})),
+        Err(e) => bad_request(e),
+    }
+}
+
 #[derive(Deserialize)]
 struct LookupQuery {
     ip: Option<String>,
     domain: Option<String>,
     asn: Option<String>,
     cname: Option<String>,
+    headers: Option<String>,
+}
+
+fn parse_lookup_headers(raw: Option<&str>) -> Vec<(String, String)> {
+    raw.unwrap_or_default()
+        .split(['\n', ';'])
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            match trimmed.split_once(':') {
+                Some((k, v)) if !k.trim().is_empty() => {
+                    Some((k.trim().to_owned(), v.trim().to_owned()))
+                }
+                _ => Some((trimmed.to_owned(), String::new())),
+            }
+        })
+        .take(32)
+        .collect()
 }
 
 async fn lookup(query: web::Query<LookupQuery>, _user: UserBaseI) -> HttpResponse {
     let matcher = active_matcher();
     let now = Utc::now().timestamp_millis();
+    let parsed_headers = parse_lookup_headers(query.headers.as_deref());
     if let Some(raw_ip) = query.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let Ok(ip) = raw_ip.parse::<IpAddr>() else {
             return bad_request("无效 IP 地址");
@@ -106,6 +207,7 @@ async fn lookup(query: web::Query<LookupQuery>, _user: UserBaseI) -> HttpRespons
                 tls_names: &[],
                 tls_issuer: None,
                 tls_default_cert: None,
+                http_headers: &parsed_headers,
                 web: None,
                 ip_reverse_hint: None,
                 evaluated_at: now,

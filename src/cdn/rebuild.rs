@@ -1,6 +1,7 @@
 //! Lease-based incremental CDN recomputation worker for `current_endpoint` and `domain_asset`.
 use super::{
-    EndpointInput, active_matcher, extract_tls_default_cert, infer_domain, infer_endpoint,
+    EndpointInput, active_matcher, extract_http_headers, extract_tls_default_cert, infer_domain,
+    infer_endpoint,
 };
 use crate::elasticsearch::ElasticsearchService;
 use chrono::Utc;
@@ -196,6 +197,7 @@ async fn rebuild_endpoints(
                 .get("web")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok());
+            let http_headers = extract_http_headers(source.get("data"));
             let cdn = infer_endpoint(
                 &EndpointInput {
                     ip: source
@@ -206,6 +208,7 @@ async fn rebuild_endpoints(
                     tls_names: &tls_names,
                     tls_issuer: source.get("tls_issuer").and_then(Value::as_str),
                     tls_default_cert: extract_tls_default_cert(source.get("data")),
+                    http_headers: &http_headers,
                     web: web.as_ref(),
                     ip_reverse_hint: None,
                     evaluated_at: now_ms,

@@ -15,6 +15,7 @@ pub(crate) struct EndpointInput<'a> {
     pub tls_names: &'a [String],
     pub tls_issuer: Option<&'a str>,
     pub tls_default_cert: Option<&'a Value>,
+    pub http_headers: &'a [(String, String)],
     pub web: Option<&'a WebInference>,
     pub ip_reverse_hint: Option<(&'a str, CdnKind)>,
     pub evaluated_at: i64,
@@ -322,6 +323,28 @@ pub(crate) fn infer_endpoint(input: &EndpointInput<'_>, matcher: &CdnMatcher) ->
         }
     }
 
+    // Match custom HTTP header rules (with wildcard support).
+    for (name, value) in input.http_headers.iter().take(64) {
+        for rule in matcher.match_header(name, value) {
+            push_evidence(
+                &mut evidence,
+                CdnEvidence {
+                    provider: rule.provider.clone(),
+                    kind: rule.kind,
+                    signal: CdnSignal::Header,
+                    strength: rule.strength,
+                    rule_id: rule.id.clone(),
+                    field_path: format!("http.headers.{}", name.to_ascii_lowercase()),
+                    excerpt: if value.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name}: {value}")
+                    },
+                },
+            );
+        }
+    }
+
     // Reuse HTTP header/body detections from web_detection.
     if let Some(web) = input.web {
         for tech in &web.technologies {
@@ -534,6 +557,62 @@ pub(crate) fn extract_tls_default_cert(data: Option<&Value>) -> Option<&Value> {
     })
 }
 
+/// Extract HTTP response headers from observation `data` for custom header rule matching.
+pub(crate) fn extract_http_headers(data: Option<&Value>) -> Vec<(String, String)> {
+    const MAX_HEADERS: usize = 64;
+    fn collect_from(
+        response: &serde_json::Map<String, Value>,
+        out: &mut Vec<(String, String)>,
+        max_headers: usize,
+    ) {
+        let Some(fields) = response.get("headers").and_then(Value::as_object) else {
+            return;
+        };
+        for (name, value) in fields {
+            if out.len() >= max_headers {
+                break;
+            }
+            if let Some(text) = value.as_str() {
+                out.push((name.clone(), text.to_owned()));
+            } else if let Some(arr) = value.as_array() {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    if out.len() >= max_headers {
+                        break;
+                    }
+                    out.push((name.clone(), item.to_owned()));
+                }
+            }
+        }
+    }
+
+    let Some(data) = data else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    if let Some(items) = data.get("evidence").and_then(Value::as_array) {
+        for item in items.iter().take(32) {
+            let module = item.get("module").and_then(Value::as_str).unwrap_or("");
+            if !matches!(module, "http" | "https" | "doh") {
+                continue;
+            }
+            if let Some(response) = item.pointer("/result/response").and_then(Value::as_object) {
+                collect_from(response, &mut out, MAX_HEADERS);
+            }
+            if out.len() >= MAX_HEADERS {
+                break;
+            }
+        }
+    }
+    if out.is_empty()
+        && data.get("schema_version").is_none()
+        && let Some(response) = data.pointer("/result/response").and_then(Value::as_object)
+    {
+        collect_from(response, &mut out, MAX_HEADERS);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +655,7 @@ mod tests {
                         tls_names: &f.tls_names,
                         tls_issuer: None,
                         tls_default_cert: None,
+                        http_headers: &[],
                         web: None,
                         ip_reverse_hint: None,
                         evaluated_at: 1_000,
@@ -649,6 +729,7 @@ mod tests {
                 tls_names: &[],
                 tls_issuer: None,
                 tls_default_cert: None,
+                http_headers: &[],
                 web: Some(&cf_web),
                 ip_reverse_hint: None,
                 evaluated_at: 1_000,
@@ -667,6 +748,7 @@ mod tests {
                 tls_names: &[],
                 tls_issuer: None,
                 tls_default_cert: None,
+                http_headers: &[],
                 web: Some(&cf_web),
                 ip_reverse_hint: None,
                 evaluated_at: 1_000,
@@ -685,6 +767,7 @@ mod tests {
                 tls_names: &[],
                 tls_issuer: None,
                 tls_default_cert: None,
+                http_headers: &[],
                 web: None,
                 ip_reverse_hint: Some(("aliyun_cdn", CdnKind::Cdn)),
                 evaluated_at: 1_000,
@@ -693,6 +776,61 @@ mod tests {
         );
         assert_eq!(hinted.status, CdnStatus::Suspected);
         assert!(hinted.ip_provider.is_none());
+
+        // Custom HTTP header wildcard rule hits via EndpointInput::http_headers and extract_http_headers.
+        let custom_providers = vec![super::super::model::ProviderDef {
+            id: "corp_cdn".into(),
+            name: "Corp CDN".into(),
+            kind: CdnKind::Cdn,
+            builtin: false,
+            self_operated: true,
+            enabled: true,
+        }];
+        let custom_rules = vec![super::super::model::RuleDef {
+            id: "custom-hdr".into(),
+            provider: "corp_cdn".into(),
+            kind: CdnKind::Cdn,
+            signal: CdnSignal::Header,
+            strength: EvidenceStrength::Strong,
+            dedicated: false,
+            values: vec!["x-corp-*: *edge*".into()],
+            source: "custom".into(),
+            note: String::new(),
+            override_rule_id: None,
+            enabled: true,
+        }];
+        let custom_matcher = CdnMatcher::compile(&custom_providers, &custom_rules, 1, 1);
+        let obs_data = serde_json::json!({
+            "schema_version": 2,
+            "evidence": [{
+                "module": "https",
+                "result": {
+                    "response": {
+                        "headers": {
+                            "X-Corp-Node": "bj-edge-01"
+                        }
+                    }
+                }
+            }]
+        });
+        let headers = extract_http_headers(Some(&obs_data));
+        let hdr_hit = infer_endpoint(
+            &EndpointInput {
+                ip: Some("203.0.113.55".parse().unwrap()),
+                asn: None,
+                tls_names: &[],
+                tls_issuer: None,
+                tls_default_cert: None,
+                http_headers: &headers,
+                web: None,
+                ip_reverse_hint: None,
+                evaluated_at: 1_000,
+            },
+            &custom_matcher,
+        );
+        assert_eq!(hdr_hit.provider.as_deref(), Some("corp_cdn"));
+        assert!(hdr_hit.is_cdn);
+        assert!(hdr_hit.signals.contains(&"header".to_owned()));
     }
 
     #[test]

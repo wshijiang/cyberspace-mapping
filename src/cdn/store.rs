@@ -58,6 +58,53 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ProviderInput {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub self_operated: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ProviderUpdateInput {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub self_operated: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn validate_provider_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.len() < 2 || id.len() > 64 {
+        return Err("厂商 ID 长度需在 2-64 字符之间".into());
+    }
+    let mut chars = id.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !first_ok || !rest_ok {
+        return Err("厂商 ID 仅支持小写字母、数字、下划线和连字符，且须以字母或数字开头".into());
+    }
+    Ok(id)
+}
+
+fn validate_provider_fields(name: &str, kind: &str) -> Result<(String, CdnKind), String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() || trimmed_name.len() > 128 {
+        return Err("厂商名称不能为空且不超过 128 字符".into());
+    }
+    let parsed_kind = CdnKind::parse(kind).ok_or_else(|| format!("无效的厂商类型: {kind}"))?;
+    Ok((trimmed_name.to_owned(), parsed_kind))
+}
+
 impl CustomRuleInput {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.provider_id.trim().is_empty() || self.provider_id.len() > 64 {
@@ -70,6 +117,7 @@ impl CustomRuleInput {
             CdnSignal::IpRange
                 | CdnSignal::Asn
                 | CdnSignal::CnameSuffix
+                | CdnSignal::Header
                 | CdnSignal::TlsName
                 | CdnSignal::TlsIssuer
                 | CdnSignal::PortProfile
@@ -98,6 +146,13 @@ impl CustomRuleInput {
                     super::matcher::parse_asn_number(value)
                         .ok_or_else(|| format!("无效 ASN: {value}"))?;
                 }
+                CdnSignal::Header => {
+                    super::matcher::parse_header_rule(value).ok_or_else(|| {
+                        format!(
+                            "无效请求头/响应头规则: {value}（示例：cf-ray、x-akamai-* 或 server: *cloudflare*）"
+                        )
+                    })?;
+                }
                 _ => {}
             }
         }
@@ -113,6 +168,14 @@ impl CustomRuleInput {
 /// Seed built-in providers and compile the active matcher snapshot from PG.
 pub(crate) async fn initialize(pool: &Pool) -> Result<(), String> {
     let client = pool.get().await.map_err(|e| e.to_string())?;
+    // Ensure existing databases accept the `header` signal in `cdn_custom_rule`.
+    let _ = client
+        .batch_execute(
+            "ALTER TABLE cdn_custom_rule DROP CONSTRAINT IF EXISTS cdn_custom_rule_signal_check; \
+             ALTER TABLE cdn_custom_rule ADD CONSTRAINT cdn_custom_rule_signal_check \
+             CHECK (signal IN ('ip_range', 'asn', 'cname_suffix', 'header', 'tls_name', 'tls_issuer', 'port_profile'));",
+        )
+        .await;
     for provider in builtin_providers() {
         client
             .execute(
@@ -259,6 +322,130 @@ pub(crate) async fn list_providers(pool: &Pool) -> Result<Vec<ProviderDef>, Stri
             })
         })
         .collect())
+}
+
+pub(crate) async fn create_provider(
+    pool: &Pool,
+    input: &ProviderInput,
+) -> Result<ProviderDef, String> {
+    let id = validate_provider_id(&input.id)?;
+    let (name, kind) = validate_provider_fields(&input.name, &input.kind)?;
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let row = client
+        .query_one(
+            "INSERT INTO cdn_provider (id, name, kind, builtin, self_operated, enabled) \
+             VALUES ($1, $2, $3, FALSE, $4, $5) \
+             RETURNING id, name, kind, builtin, self_operated, enabled",
+            &[
+                &id,
+                &name,
+                &kind.as_str(),
+                &input.self_operated,
+                &input.enabled,
+            ],
+        )
+        .await
+        .map_err(|e| {
+            if e.as_db_error()
+                .is_some_and(|db| db.code().code() == "23505")
+            {
+                format!("厂商 ID `{id}` 已存在")
+            } else {
+                e.to_string()
+            }
+        })?;
+    let new_matcher = Arc::new(compile_from_db(&client).await?);
+    install_matcher(new_matcher);
+    Ok(ProviderDef {
+        id: row.get("id"),
+        name: row.get("name"),
+        kind,
+        builtin: row.get("builtin"),
+        self_operated: row.get("self_operated"),
+        enabled: row.get("enabled"),
+    })
+}
+
+pub(crate) async fn update_provider(
+    pool: &Pool,
+    raw_id: &str,
+    input: &ProviderUpdateInput,
+) -> Result<Option<ProviderDef>, String> {
+    let id = raw_id.trim().to_ascii_lowercase();
+    let (name, kind) = validate_provider_fields(&input.name, &input.kind)?;
+    let old_matcher = super::active_matcher();
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let row = client
+        .query_opt(
+            "UPDATE cdn_provider \
+             SET name = $2, kind = $3, self_operated = $4, enabled = $5, updated_at = NOW() \
+             WHERE id = $1 \
+             RETURNING id, name, kind, builtin, self_operated, enabled",
+            &[
+                &id,
+                &name,
+                &kind.as_str(),
+                &input.self_operated,
+                &input.enabled,
+            ],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let new_matcher = Arc::new(compile_from_db(&client).await?);
+    enqueue_diff_jobs(&client, &old_matcher, &new_matcher).await?;
+    install_matcher(new_matcher);
+    Ok(Some(ProviderDef {
+        id: row.get("id"),
+        name: row.get("name"),
+        kind,
+        builtin: row.get("builtin"),
+        self_operated: row.get("self_operated"),
+        enabled: row.get("enabled"),
+    }))
+}
+
+pub(crate) async fn delete_provider(pool: &Pool, raw_id: &str) -> Result<bool, String> {
+    let id = raw_id.trim().to_ascii_lowercase();
+    let old_matcher = super::active_matcher();
+    let client = pool.get().await.map_err(|e| e.to_string())?;
+    let existing = client
+        .query_opt("SELECT builtin FROM cdn_provider WHERE id = $1", &[&id])
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(existing) = existing else {
+        return Ok(false);
+    };
+    let builtin: bool = existing.get("builtin");
+    if builtin {
+        return Err("内置厂商不可删除，可将其停用".into());
+    }
+    let rule_count: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM cdn_custom_rule WHERE provider_id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .get(0);
+    if rule_count > 0 {
+        return Err(format!(
+            "该厂商仍关联 {rule_count} 条自定义规则，请先删除关联规则"
+        ));
+    }
+    let deleted = client
+        .execute("DELETE FROM cdn_provider WHERE id = $1", &[&id])
+        .await
+        .map_err(|e| e.to_string())?;
+    if deleted == 0 {
+        return Ok(false);
+    }
+    let new_matcher = Arc::new(compile_from_db(&client).await?);
+    enqueue_diff_jobs(&client, &old_matcher, &new_matcher).await?;
+    install_matcher(new_matcher);
+    Ok(true)
 }
 
 pub(crate) async fn list_rules(pool: &Pool) -> Result<Vec<CustomRuleRecord>, String> {

@@ -4953,6 +4953,7 @@ fn endpoint_projection_document(
                 .collect()
         })
         .unwrap_or_default();
+    let http_headers = crate::cdn::extract_http_headers(observation.get("data"));
     let cdn_inference = crate::cdn::infer_endpoint(
         &crate::cdn::EndpointInput {
             ip: ip.as_str().and_then(|s| s.parse().ok()),
@@ -4960,6 +4961,7 @@ fn endpoint_projection_document(
             tls_names: &tls_names,
             tls_issuer: observation.get("tls_issuer").and_then(Value::as_str),
             tls_default_cert: crate::cdn::extract_tls_default_cert(observation.get("data")),
+            http_headers: &http_headers,
             web: web_parsed.as_ref(),
             ip_reverse_hint: None,
             evaluated_at: observed_at_ms,

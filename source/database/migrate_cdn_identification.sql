@@ -28,7 +28,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS cdn_dataset_one_active
 CREATE TABLE IF NOT EXISTS cdn_custom_rule (
   id BIGSERIAL PRIMARY KEY,
   provider_id TEXT NOT NULL REFERENCES cdn_provider(id),
-  signal TEXT NOT NULL CHECK (signal IN ('ip_range', 'asn', 'cname_suffix', 'tls_name', 'tls_issuer', 'port_profile')),
+  signal TEXT NOT NULL CHECK (signal IN ('ip_range', 'asn', 'cname_suffix', 'header', 'tls_name', 'tls_issuer', 'port_profile')),
   strength TEXT NOT NULL CHECK (strength IN ('strong', 'medium', 'weak')),
   dedicated BOOLEAN NOT NULL DEFAULT FALSE,
   value TEXT NOT NULL,
