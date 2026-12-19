@@ -260,7 +260,7 @@ async fn invited_start(
             StartTransaction {
                 candidate: &candidate,
                 generation: None,
-                return_path: if trial {
+                return_path: if trial && user.role == crate::access::ADMIN {
                     "/setting/sso"
                 } else {
                     "/user/security"
@@ -525,12 +525,11 @@ async fn callback(
         if let Some(invitation) = pending.invitation {
             let purpose =
                 complete_invitation(&pool, &pending, invitation, identity, &context).await?;
-            let next = if purpose == TRIAL {
-                "/setting/sso?oidc=trial_passed"
-            } else if pending.return_path == "/setting/sso" {
-                "/setting/sso?oidc=pilot_bound"
-            } else {
-                "/user/security?oidc=bound"
+            let next = match (purpose.as_str(), pending.return_path.as_str()) {
+                (TRIAL, "/setting/sso") => "/setting/sso?oidc=trial_passed",
+                (TRIAL, _) => "/user/security?oidc=trial_passed",
+                (BIND, "/setting/sso") => "/setting/sso?oidc=pilot_bound",
+                _ => "/user/security?oidc=bound",
             };
             Ok((format!("{web_origin}{next}"), None))
         } else {
