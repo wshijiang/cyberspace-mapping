@@ -34,6 +34,8 @@ pub struct DnsObservation {
     #[serde(default)]
     pub resolver_port: Option<u16>,
     pub resolver_transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_subnet: Option<String>,
     pub latency_ms: Option<u32>,
 }
 
@@ -291,6 +293,20 @@ impl DnsObservation {
         {
             return Err("unsupported DNS resolver transport".to_owned());
         }
+        self.client_subnet = match self
+            .client_subnet
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => {
+                let net: ipnet::IpNet = raw
+                    .parse()
+                    .map_err(|_| format!("invalid DNS client_subnet CIDR: {raw}"))?;
+                Some(net.trunc().to_string())
+            }
+            None => None,
+        };
         for answer in self
             .answers
             .iter_mut()
@@ -563,6 +579,7 @@ mod tests {
             resolver_label: Some("Resolver A".into()),
             resolver_port: Some(53),
             resolver_transport: Some("UDP".into()),
+            client_subnet: None,
             latency_ms: Some(23),
         }
         .normalize()

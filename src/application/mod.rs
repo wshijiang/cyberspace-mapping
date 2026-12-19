@@ -776,6 +776,14 @@ pub async fn run(args: Clis) -> io::Result<()> {
         "cdn-rebuild",
         crate::cdn::rebuild::run_worker(db_pool.clone(), elasticsearch_service.clone()),
     );
+    background.spawn(
+        "cdn-multi-view-dns",
+        crate::cdn::multi_view::run_scheduler(
+            db_pool.clone(),
+            elasticsearch_service.clone(),
+            maxmind_state.clone(),
+        ),
+    );
     let rate_limiter = RateLimitMiddleware::default();
     background.spawn(
         "open-api",

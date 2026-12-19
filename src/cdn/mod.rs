@@ -4,6 +4,7 @@ pub(crate) mod feeds;
 pub(crate) mod infer;
 pub(crate) mod matcher;
 pub(crate) mod model;
+pub(crate) mod multi_view;
 pub(crate) mod policy;
 pub(crate) mod rebuild;
 pub(crate) mod routes;
@@ -11,7 +12,8 @@ pub(crate) mod settings;
 pub(crate) mod store;
 
 pub(crate) use infer::{
-    EndpointInput, extract_http_headers, extract_tls_default_cert, infer_domain, infer_endpoint,
+    EndpointInput, compute_geo_dispersion, extract_http_headers, extract_tls_default_cert,
+    infer_domain, infer_domain_with_dispersion, infer_endpoint,
 };
 pub(crate) use matcher::CdnMatcher;
 pub(crate) use model::{CdnInference, mapping};

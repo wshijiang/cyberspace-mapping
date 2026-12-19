@@ -890,6 +890,7 @@ fn dns_test_observation(name: &str) -> DnsObservation {
         resolver_label: None,
         resolver_port: None,
         resolver_transport: None,
+        client_subnet: None,
         latency_ms: Some(1),
     }
 }

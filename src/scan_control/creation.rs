@@ -358,7 +358,7 @@ pub fn build_scan_plan(profile: &str) -> Result<Value, &'static str> {
             {"type": "service_detection", "required": false},
             {"type": "vulnerability_detection", "required": true}
         ]),
-        "dns_records" | "dns_enum" => serde_json::json!([
+        "dns_records" | "dns_enum" | "dns_cdn_probe" => serde_json::json!([
             {"type": "dns_lookup", "required": true}
         ]),
         "dns_ports" => serde_json::json!([

@@ -186,12 +186,16 @@ impl CustomRuleInput {
 /// Seed built-in providers and compile the active matcher snapshot from PG.
 pub(crate) async fn initialize(pool: &Pool) -> Result<(), String> {
     let client = pool.get().await.map_err(|e| e.to_string())?;
-    // Ensure existing databases accept the `header` signal in `cdn_custom_rule`.
+    // Ensure existing databases accept the `header` signal in `cdn_custom_rule`
+    // and the `cdn_probe` stage in `domain_scope_task`.
     let _ = client
         .batch_execute(
             "ALTER TABLE cdn_custom_rule DROP CONSTRAINT IF EXISTS cdn_custom_rule_signal_check; \
              ALTER TABLE cdn_custom_rule ADD CONSTRAINT cdn_custom_rule_signal_check \
-             CHECK (signal IN ('ip_range', 'asn', 'cname_suffix', 'header', 'tls_name', 'tls_issuer', 'port_profile'));",
+             CHECK (signal IN ('ip_range', 'asn', 'cname_suffix', 'header', 'tls_name', 'tls_issuer', 'port_profile')); \
+             ALTER TABLE domain_scope_task DROP CONSTRAINT IF EXISTS domain_scope_task_stage_check; \
+             ALTER TABLE domain_scope_task ADD CONSTRAINT domain_scope_task_stage_check \
+             CHECK (stage IN ('dns', 'port', 'enum', 'cdn_probe'));",
         )
         .await;
     for provider in builtin_providers() {

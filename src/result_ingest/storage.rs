@@ -224,7 +224,8 @@ async fn validate_task_observations(
     let kind: &str = task.get("task_kind");
     let legacy_dns = matches!(profile, "dns_ports" | "dns_full");
     if !dns.is_empty()
-        && (kind != "dns" || !legacy_dns && !matches!(profile, "dns_records" | "dns_enum"))
+        && (kind != "dns"
+            || !legacy_dns && !matches!(profile, "dns_records" | "dns_enum" | "dns_cdn_probe"))
     {
         return Err(SaveScannerResultsError::InvalidUpload(
             "task does not accept DNS observations".into(),
@@ -354,7 +355,7 @@ async fn save_scanner_results_inner(
             .is_some_and(|row| {
                 matches!(
                     row.get::<_, String>("scan_profile").as_str(),
-                    "dns_records" | "dns_enum"
+                    "dns_records" | "dns_enum" | "dns_cdn_probe"
                 )
             });
         drop(client);

@@ -185,7 +185,7 @@ pub(crate) async fn save_dns_scanner_results(
     let profile: &str = task.get("scan_profile");
     let legacy_dns = matches!(profile, "dns_ports" | "dns_full");
     if task.get::<_, &str>("task_kind") != "dns"
-        || (!legacy_dns && !matches!(profile, "dns_records" | "dns_enum"))
+        || (!legacy_dns && !matches!(profile, "dns_records" | "dns_enum" | "dns_cdn_probe"))
     {
         return Err(SaveScannerResultsError::InvalidUpload(
             "task does not accept DNS observations".into(),
@@ -842,6 +842,7 @@ mod dns_follow_up_tests {
             resolver_label: None,
             resolver_port: None,
             resolver_transport: None,
+            client_subnet: None,
             latency_ms: None,
         }
     }

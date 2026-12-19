@@ -903,7 +903,8 @@ async fn reconcile(pool: &Pool, es: &ElasticsearchService) -> Result<(), Error> 
                     t.task_status, t.task_create_time, t.address_family, s.config, s.owner_id
              FROM domain_scope_task st JOIN scan_task t ON t.id = st.task_id
              JOIN domain_scope s ON s.id = st.scope_id
-             WHERE st.reconciled_at IS NULL AND t.task_status NOT IN ('pending','running')
+             WHERE st.reconciled_at IS NULL AND st.stage IN ('enum','dns','port')
+               AND t.task_status NOT IN ('pending','running')
              ORDER BY st.created_at LIMIT $1",
             &[&RECONCILE_PER_TICK],
         )

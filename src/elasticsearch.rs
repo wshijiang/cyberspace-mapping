@@ -1048,6 +1048,10 @@ impl ElasticsearchService {
         self.inner.config.current_endpoint_index.clone()
     }
 
+    pub(crate) fn dns_observation_data_stream_name(&self) -> String {
+        self.inner.config.dns_observation_data_stream.clone()
+    }
+
     pub(crate) async fn raw_search(&self, index: &str, body: &Value) -> Result<Value, String> {
         self.send_json_request(
             ElasticsearchOperation::AssetSearch,
@@ -1402,7 +1406,18 @@ impl ElasticsearchService {
             ElasticsearchOperation::IndexAdmin,
             Method::PUT,
             &format!("{}/_mapping", self.inner.config.dns_observation_data_stream),
-            |request| request.json(&json!({"properties": {"resolver": dns_resolver_mapping()}})),
+            |request| {
+                request.json(&json!({
+                    "properties": {
+                        "resolver": dns_resolver_mapping(),
+                        "dns": {
+                            "properties": {
+                                "client_subnet": {"type": "keyword"}
+                            }
+                        }
+                    }
+                }))
+            },
         )
         .await?;
         self.ensure_named_index(
@@ -1751,6 +1766,7 @@ impl ElasticsearchService {
                     "authoritative": observation.authoritative,
                     "truncated": observation.truncated,
                     "dnssec_authenticated": observation.dnssec_authenticated,
+                    "client_subnet": observation.client_subnet,
                     "answers": observation.answers,
                     "authority": observation.authority,
                     "additional": observation.additional
@@ -4506,6 +4522,7 @@ fn dns_observation_template(data_stream: &str, replicas: u32, retention_days: u1
                         }},
                         "response_code": {"type": "keyword"}, "authoritative": {"type": "boolean"},
                         "truncated": {"type": "boolean"}, "dnssec_authenticated": {"type": "boolean"},
+                        "client_subnet": {"type": "keyword"},
                         "answers": {"type": "object", "properties": {
                             "type": {"type": "keyword"}, "value": {"type": "keyword", "ignore_above": 4096},
                             "ttl": {"type": "integer"}, "priority": {"type": "integer"},

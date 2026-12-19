@@ -433,12 +433,100 @@ pub(crate) fn infer_endpoint(input: &EndpointInput<'_>, matcher: &CdnMatcher) ->
     inference
 }
 
+/// Multi-view DNS dispersion summary derived from querying A/AAAA across resolvers x ECS subnets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GeoDispersionSummary {
+    pub unique_prefixes: usize,
+    pub unique_asns: usize,
+    pub unique_countries: usize,
+    pub matched_cdn_asn: bool,
+    pub sample_subnets: usize,
+}
+
+/// Compute prefix/ASN/country dispersion from multi-view DNS resolved addresses.
+pub(crate) fn compute_geo_dispersion(
+    addresses: &[IpAddr],
+    matcher: &CdnMatcher,
+    maxmind: Option<&crate::maxmind::MaxMindState>,
+    sample_subnets: usize,
+) -> GeoDispersionSummary {
+    let mut prefixes_v4: BTreeSet<u32> = BTreeSet::new();
+    let mut prefixes_v6: BTreeSet<u64> = BTreeSet::new();
+    let mut asns: BTreeSet<u32> = BTreeSet::new();
+    let mut countries: BTreeSet<String> = BTreeSet::new();
+    let mut matched_cdn_asn = false;
+
+    for &ip in addresses {
+        match ip {
+            IpAddr::V4(v4) => {
+                prefixes_v4.insert(u32::from(v4) & 0xFFFF_FF00);
+            }
+            IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let key = ((u64::from(segs[0])) << 32)
+                    | ((u64::from(segs[1])) << 16)
+                    | u64::from(segs[2]);
+                prefixes_v6.insert(key);
+            }
+        }
+        if let Some(mm) = maxmind {
+            let intel = mm.lookup(ip);
+            if let Some(asn_str) = intel.asn.as_deref()
+                && let Some(asn_num) = parse_asn_number(asn_str)
+            {
+                asns.insert(asn_num);
+                if matcher
+                    .match_asn(asn_num)
+                    .iter()
+                    .any(|rule| rule.kind.is_edge())
+                {
+                    matched_cdn_asn = true;
+                }
+            }
+            if let Some(country) = intel.country_code.as_deref()
+                && !country.trim().is_empty()
+            {
+                countries.insert(country.trim().to_ascii_uppercase());
+            }
+        }
+    }
+
+    GeoDispersionSummary {
+        unique_prefixes: prefixes_v4.len() + prefixes_v6.len(),
+        unique_asns: asns.len(),
+        unique_countries: countries.len(),
+        matched_cdn_asn,
+        sample_subnets,
+    }
+}
+
 /// Evaluate CDN classification for a domain using its CNAME chain and resolved addresses.
 pub(crate) fn infer_domain(
     domain: &str,
     cname_chain: &[String],
     addresses: &[IpAddr],
     ip_hints: &BTreeMap<IpAddr, (String, CdnKind)>,
+    matcher: &CdnMatcher,
+    evaluated_at: i64,
+) -> (CdnInference, CdnFronting) {
+    infer_domain_with_dispersion(
+        domain,
+        cname_chain,
+        addresses,
+        ip_hints,
+        None,
+        matcher,
+        evaluated_at,
+    )
+}
+
+/// Evaluate CDN classification for a domain, optionally incorporating multi-view DNS dispersion.
+pub(crate) fn infer_domain_with_dispersion(
+    domain: &str,
+    cname_chain: &[String],
+    addresses: &[IpAddr],
+    ip_hints: &BTreeMap<IpAddr, (String, CdnKind)>,
+    dispersion: Option<&GeoDispersionSummary>,
     matcher: &CdnMatcher,
     evaluated_at: i64,
 ) -> (CdnInference, CdnFronting) {
@@ -533,6 +621,39 @@ pub(crate) fn infer_domain(
         if addr_is_cdn {
             cdn_addr_count += 1;
         }
+    }
+
+    if let Some(disp) = dispersion
+        && disp.unique_prefixes >= 3
+    {
+        let strength = if disp.unique_countries >= 2 || disp.matched_cdn_asn {
+            EvidenceStrength::Medium
+        } else {
+            EvidenceStrength::Weak
+        };
+        let target_provider = evidence
+            .iter()
+            .find(|e| e.kind.is_edge())
+            .map(|e| (e.provider.clone(), e.kind))
+            .unwrap_or_else(|| ("multi_view_cdn".to_owned(), CdnKind::Cdn));
+        push_evidence(
+            &mut evidence,
+            CdnEvidence {
+                provider: target_provider.0,
+                kind: target_provider.1,
+                signal: CdnSignal::GeoDispersion,
+                strength,
+                rule_id: "multi-view-dns-dispersion".to_owned(),
+                field_path: "dns.client_subnet".to_owned(),
+                excerpt: format!(
+                    "prefixes={}, countries={}, asns={}, subnets={}",
+                    disp.unique_prefixes,
+                    disp.unique_countries,
+                    disp.unique_asns,
+                    disp.sample_subnets
+                ),
+            },
+        );
     }
 
     let fronting = if addresses.is_empty() || cdn_addr_count == 0 {
@@ -865,5 +986,49 @@ mod tests {
         );
         assert_eq!(full_inf.status, CdnStatus::Confirmed);
         assert_eq!(full_front, CdnFronting::Full);
+    }
+
+    #[test]
+    fn multi_view_dns_dispersion_scores_medium_and_weak() {
+        let matcher = CdnMatcher::builtin();
+        let addrs: Vec<IpAddr> = vec![
+            "198.51.100.1".parse().unwrap(),
+            "203.0.113.2".parse().unwrap(),
+            "192.0.2.3".parse().unwrap(),
+        ];
+        let base_disp = compute_geo_dispersion(&addrs, &matcher, None, 4);
+        assert_eq!(base_disp.unique_prefixes, 3);
+
+        let (weak_inf, _) = infer_domain_with_dispersion(
+            "gslb.example.com",
+            &[],
+            &addrs,
+            &BTreeMap::new(),
+            Some(&base_disp),
+            &matcher,
+            1,
+        );
+        assert!(!weak_inf.is_cdn);
+        assert!(weak_inf.signals.contains(&"geo_dispersion".to_owned()));
+        assert_eq!(weak_inf.score, 10);
+
+        let geo_disp = GeoDispersionSummary {
+            unique_prefixes: 4,
+            unique_asns: 2,
+            unique_countries: 3,
+            matched_cdn_asn: false,
+            sample_subnets: 4,
+        };
+        let (med_inf, _) = infer_domain_with_dispersion(
+            "edge.example.com",
+            &[],
+            &addrs,
+            &BTreeMap::new(),
+            Some(&geo_disp),
+            &matcher,
+            1,
+        );
+        assert_eq!(med_inf.status, CdnStatus::Suspected);
+        assert_eq!(med_inf.score, 35);
     }
 }
