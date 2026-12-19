@@ -10,7 +10,6 @@ pub(crate) struct CompiledRuleMeta {
     pub id: String,
     pub provider: String,
     pub kind: CdnKind,
-    pub signal: CdnSignal,
     pub strength: EvidenceStrength,
     pub dedicated: bool,
     pub self_operated: bool,
@@ -235,7 +234,7 @@ fn registrable_root_if_static(raw: &str) -> Option<String> {
     if lower.is_empty() || lower.contains('*') || !lower.contains('.') {
         return None;
     }
-    psl::domain_str(&lower)
+    psl::domain_str(lower)
         .filter(|d| !d.is_empty() && d.contains('.'))
         .map(str::to_owned)
         .or_else(|| {
@@ -328,7 +327,6 @@ impl CdnMatcher {
                 id: rule.id.clone(),
                 provider: rule.provider.clone(),
                 kind,
-                signal: rule.signal,
                 strength: rule.strength,
                 dedicated: rule.dedicated,
                 self_operated,
@@ -575,14 +573,6 @@ impl CdnMatcher {
             .symmetric_difference(&other.all_suffixes)
             .cloned()
             .collect()
-    }
-
-    pub(crate) fn rule_count(&self) -> usize {
-        self.rules.len()
-    }
-
-    pub(crate) fn range_segment_count(&self) -> usize {
-        self.ranges_v4.len() + self.ranges_v6.len()
     }
 }
 

@@ -532,6 +532,18 @@ pub(crate) async fn network_relations(
                 ]
             })
             .collect();
+        let matcher = crate::cdn::active_matcher();
+        let mut must_not: Vec<Value> = config
+            .excluded_cidrs
+            .iter()
+            .map(|net| json!({"term": {"ip": net.to_string()}}))
+            .collect();
+        for cidr in matcher.dedicated_cidrs_v4() {
+            must_not.push(json!({"term": {"ip": cidr.to_string()}}));
+        }
+        for cidr in matcher.dedicated_cidrs_v6() {
+            must_not.push(json!({"term": {"ip": cidr.to_string()}}));
+        }
         let query = json!({
             "size": 0, "track_total_hits": false,
             "query": {"bool": {"filter": [
@@ -540,7 +552,7 @@ pub(crate) async fn network_relations(
                 {"bool": {"should": included.iter().map(|net| json!({"term": {"ip": net}})).collect::<Vec<_>>(),
                           "minimum_should_match": 1}},
                 {"bool": {"should": should, "minimum_should_match": 1}}
-            ], "must_not": config.excluded_cidrs.iter().map(|net| json!({"term": {"ip": net.to_string()}})).collect::<Vec<_>>()}},
+            ], "must_not": must_not}},
             "aggs": {"domains": {"composite": {"size": 1000, "sources": [{"name": {"terms": {"field": "domain"}}}]}}}
         });
         let (names, _) = es.record_domains(query, 5_000).await?;

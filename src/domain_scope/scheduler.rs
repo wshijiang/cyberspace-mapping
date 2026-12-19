@@ -722,7 +722,30 @@ async fn refill_ports(
                 domains.push(domain.clone());
             }
             let targets: Vec<String> = targets.into_iter().take(batch).collect();
-            let port = if scope.config.ports.is_empty() {
+            let parsed_targets: Vec<std::net::IpAddr> =
+                targets.iter().filter_map(|s| s.parse().ok()).collect();
+            let cdn_settings = crate::cdn::settings::read(pool).await;
+            let cdn_matcher = crate::cdn::active_matcher();
+            let cdn_decision = crate::cdn::policy::apply_ip_policy(
+                &parsed_targets,
+                cdn_settings.scan_policy.domain_scope,
+                &cdn_matcher,
+            );
+            let effective_targets: Vec<String> = match cdn_settings.scan_policy.domain_scope {
+                crate::cdn::settings::ScanPolicyMode::Full => targets.clone(),
+                crate::cdn::settings::ScanPolicyMode::Skip => cdn_decision
+                    .normal_ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                crate::cdn::settings::ScanPolicyMode::WebPorts => targets.clone(),
+            };
+            if effective_targets.is_empty() {
+                tx.rollback().await?;
+                defer_ports(es, scope, family, &domains).await?;
+                continue;
+            }
+            let base_port = if scope.config.ports.is_empty() {
                 common_ports
                     .clone()
                     .filter(|ports| !ports.is_empty())
@@ -730,9 +753,23 @@ async fn refill_ports(
             } else {
                 scope.config.ports.clone()
             };
+            let port = if cdn_settings.scan_policy.domain_scope
+                == crate::cdn::settings::ScanPolicyMode::WebPorts
+                && cdn_decision.normal_ips.is_empty()
+                && cdn_decision.downgraded_count > 0
+            {
+                if !cdn_decision.cloudflare_ips.is_empty() {
+                    crate::cdn::policy::CLOUDFLARE_WEB_PORTS.to_owned()
+                } else {
+                    crate::cdn::policy::CDN_WEB_PORTS.to_owned()
+                }
+            } else {
+                base_port
+            };
             let task_id = Uuid::now_v7().to_string();
             let mut meta = metadata(scope, "port");
             meta["domain_scope"]["domains"] = json!(domains.len());
+            meta["cdn_policy_applied"] = cdn_decision.applied_summary();
             let id: i32 = tx
                 .query_one(
                     "INSERT INTO scan_task (
@@ -744,7 +781,7 @@ async fn refill_ports(
                     &[
                         &scope.owner_id,
                         &task_id,
-                        &targets,
+                        &effective_targets,
                         &port,
                         &PORT_PROFILE,
                         &plan,
@@ -846,7 +883,9 @@ pub(crate) fn resolutions(
             );
             DnsResolution {
                 domain: domain.to_owned(),
-                authorized: addrs.iter().any(|ip| config.ip_authorized(*ip)),
+                authorized: addrs.iter().any(|ip| {
+                    config.ip_authorized(*ip) && !matcher.is_dedicated_non_self_operated_cdn_ip(*ip)
+                }),
                 addresses: addrs,
                 cname,
                 cdn: Some(cdn),

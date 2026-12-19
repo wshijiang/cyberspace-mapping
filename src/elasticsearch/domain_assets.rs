@@ -838,10 +838,13 @@ impl ElasticsearchService {
             .map(|network| json!({"term": {"ip": network}}))
             .collect();
         self.certificate_names(
-            json!({"bool": {"filter": [
-                {"term": {"scope_type": "global"}}, {"term": {"scope_id": 0}},
-                {"bool": {"should": network_filters, "minimum_should_match": 1}}
-            ]}}),
+            json!({"bool": {
+                "filter": [
+                    {"term": {"scope_type": "global"}}, {"term": {"scope_id": 0}},
+                    {"bool": {"should": network_filters, "minimum_should_match": 1}}
+                ],
+                "must_not": [{"term": {"cdn.is_cdn": true}}]
+            }}),
             limit,
         )
         .await

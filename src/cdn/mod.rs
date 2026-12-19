@@ -1,24 +1,18 @@
 //! CDN, cloud WAF, and edge-proxy identification engine.
-#![allow(dead_code)]
 pub mod cli;
 pub(crate) mod feeds;
 pub(crate) mod infer;
 pub(crate) mod matcher;
 pub(crate) mod model;
+pub(crate) mod policy;
 pub(crate) mod rebuild;
 pub(crate) mod routes;
 pub(crate) mod settings;
 pub(crate) mod store;
 
-#[allow(unused_imports)]
 pub(crate) use infer::{EndpointInput, extract_tls_default_cert, infer_domain, infer_endpoint};
-#[allow(unused_imports)]
-pub(crate) use matcher::{CdnMatcher, builtin_providers, builtin_rules};
-#[allow(unused_imports)]
-pub(crate) use model::{
-    BUILTIN_REVISION, CdnEvidence, CdnFronting, CdnInference, CdnKind, CdnSignal, CdnStatus,
-    EvidenceStrength, ProviderDef, RuleDef, mapping,
-};
+pub(crate) use matcher::CdnMatcher;
+pub(crate) use model::{CdnInference, mapping};
 
 use std::sync::{Arc, OnceLock, RwLock};
 

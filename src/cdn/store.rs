@@ -135,13 +135,6 @@ pub(crate) async fn initialize(pool: &Pool) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) async fn reload_matcher(pool: &Pool) -> Result<Arc<CdnMatcher>, String> {
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let matcher = Arc::new(compile_from_db(&client).await?);
-    install_matcher(Arc::clone(&matcher));
-    Ok(matcher)
-}
-
 pub(crate) async fn compile_from_db(client: &impl GenericClient) -> Result<CdnMatcher, String> {
     let mut providers: Vec<ProviderDef> = builtin_providers();
     let provider_rows = client

@@ -409,6 +409,31 @@ impl AutomaticTargetService {
             .await?
             .get("id");
         let task_id = Uuid::now_v7().to_string();
+        let cdn_settings = crate::cdn::settings::read_from(transaction)
+            .await
+            .unwrap_or_default();
+        let cdn_matcher = crate::cdn::active_matcher();
+        let mut effective_ports = self.policy.common_ports.clone();
+        let mut cdn_downgraded = 0usize;
+        if let Ok(net) = target.cidr.parse::<IpNet>()
+            && let Some(provider) =
+                crate::cdn::policy::matching_dedicated_cdn_provider(net, &cdn_matcher)
+        {
+            match cdn_settings.scan_policy.automatic {
+                crate::cdn::settings::ScanPolicyMode::WebPorts => {
+                    effective_ports = if provider == "cloudflare" {
+                        crate::cdn::policy::CLOUDFLARE_WEB_PORTS.to_owned()
+                    } else {
+                        crate::cdn::policy::CDN_WEB_PORTS.to_owned()
+                    };
+                    cdn_downgraded = 1;
+                }
+                crate::cdn::settings::ScanPolicyMode::Skip => {
+                    return Ok(());
+                }
+                crate::cdn::settings::ScanPolicyMode::Full => {}
+            }
+        }
         let metadata = json!({
             "refresh_policy": {"repeat_after_seconds":self.policy.repeat_after_seconds,"failure_backoff_seconds":self.policy.failure_backoff_seconds,"change_refresh_seconds":self.policy.change_refresh_seconds},
             "strategy": self.policy.strategy,
@@ -418,6 +443,7 @@ impl AutomaticTargetService {
             "policy_hash": generator.policy_hash,
             "queue_depth_before": queue_depth_before,
             "scan_profile": scan_profile,
+            "cdn_policy_applied": {"downgraded": cdn_downgraded, "skipped": 0},
         });
         let task_pk: i32 = transaction
             .query_one(
@@ -426,7 +452,7 @@ impl AutomaticTargetService {
                  generation_metadata, address_family, scan_profile, scan_plan) \
                  VALUES ($1, $2, 'system', ARRAY[$3::text::inet], $4, $5, \
                  '系统自动生成扫描任务', 'automatic', 'automatic', $6, $7, $8, $9, $10, $11) RETURNING id;",
-                &[&system_user_id, &task_id, &target.cidr, &self.policy.common_ports, &self.policy.priority,
+                &[&system_user_id, &task_id, &target.cidr, &effective_ports, &self.policy.priority,
                   &self.policy.strategy, &target.generation_key, &metadata, &generator.family, &scan_profile, &scan_plan],
             )
             .await?

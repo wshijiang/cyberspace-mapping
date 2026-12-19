@@ -130,11 +130,18 @@ const SHARED_INFRASTRUCTURE: &[&str] = &[
     "workers.dev",
 ];
 
-/// Whether `root` is a shared hosting/CDN/PKI domain (built-in plus `extra`).
+/// Whether `root` is a shared hosting/CDN/PKI domain (built-in plus CDN rules plus `extra`).
 pub fn shared_infrastructure(root: &str, extra: &[String]) -> bool {
+    let matcher = crate::cdn::active_matcher();
     SHARED_INFRASTRUCTURE
         .iter()
         .copied()
+        .chain(
+            matcher
+                .shared_infrastructure_roots()
+                .iter()
+                .map(String::as_str),
+        )
         .chain(extra.iter().map(String::as_str))
         .any(|entry| within(root, entry))
 }
