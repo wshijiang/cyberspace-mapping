@@ -17,6 +17,8 @@ pub(super) struct PatchChanges {
     pub email: FieldChange<String>,
     pub external_id: FieldChange<String>,
     pub active: FieldChange<bool>,
+    pub roles: FieldChange<Vec<String>>,
+    pub entitlements: FieldChange<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +154,21 @@ fn apply_object(
                 Some(email) => changes.email = FieldChange::Set(email),
                 None => changes.email = FieldChange::Clear,
             },
+            "roles" => {
+                if op == "remove" {
+                    changes.roles = FieldChange::Clear;
+                } else {
+                    changes.roles = FieldChange::Set(super::access::extract_string_values(val)?);
+                }
+            }
+            "entitlements" => {
+                if op == "remove" {
+                    changes.entitlements = FieldChange::Clear;
+                } else {
+                    changes.entitlements =
+                        FieldChange::Set(super::access::extract_string_values(val)?);
+                }
+            }
             // Ignore unmapped standard SCIM attributes (name, displayName, title, extensions, etc.).
             _ => {}
         }
@@ -227,6 +244,28 @@ pub(super) fn parse(body: &[u8]) -> Result<PatchChanges, &'static str> {
                             None => changes.email = FieldChange::Clear,
                         }
                     }
+                } else if lower == "roles" || lower == "roles.value" {
+                    if op == "remove" {
+                        changes.roles = FieldChange::Clear;
+                    } else {
+                        let val = operation
+                            .value
+                            .as_ref()
+                            .ok_or("Missing value for roles patch operation")?;
+                        changes.roles =
+                            FieldChange::Set(super::access::extract_string_values(val)?);
+                    }
+                } else if lower == "entitlements" || lower == "entitlements.value" {
+                    if op == "remove" {
+                        changes.entitlements = FieldChange::Clear;
+                    } else {
+                        let val = operation
+                            .value
+                            .as_ref()
+                            .ok_or("Missing value for entitlements patch operation")?;
+                        changes.entitlements =
+                            FieldChange::Set(super::access::extract_string_values(val)?);
+                    }
                 }
                 // Unmapped paths (e.g. name.givenName, title, phoneNumbers) are safely ignored.
             }
@@ -271,6 +310,22 @@ mod tests {
         assert_eq!(changes.active, FieldChange::Set(true));
         assert_eq!(changes.external_id, FieldChange::Set("ext-42".into()));
         assert_eq!(changes.email, FieldChange::Clear);
+    }
+
+    #[test]
+    fn parses_roles_and_entitlements_patch_operations() {
+        let payload = json!({
+            "Operations": [
+                { "op": "replace", "path": "roles", "value": [{ "value": "SecOps" }] },
+                { "op": "add", "path": "entitlements", "value": [{ "value": "read_results" }, { "value": "create_scan" }] }
+            ]
+        });
+        let changes = parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(changes.roles, FieldChange::Set(vec!["SecOps".into()]));
+        assert_eq!(
+            changes.entitlements,
+            FieldChange::Set(vec!["read_results".into(), "create_scan".into()])
+        );
     }
 
     #[test]

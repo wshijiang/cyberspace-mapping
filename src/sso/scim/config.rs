@@ -3,11 +3,12 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{GenericClient, Pool};
 use openssl::{memcmp, rand::rand_bytes, sha::sha256};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::super::{Actor, lifecycle, optional_text};
+use super::super::{Actor, lifecycle, optional_text, valid_text};
+use crate::access::{ADMIN, AUDITOR, Permission, Policy, READ_ONLY, USER};
 use crate::audit::{self, AuditContext};
 use crate::login_allowlist::{
     IpGroup, LoginIpPolicy, MAX_EFFECTIVE_ENTRIES, MAX_LOGIN_ALLOWLIST_ENTRIES,
@@ -17,10 +18,62 @@ use crate::open_api::{ApiError, Result};
 
 const TOKEN_PREFIX: &str = "nm_scim_";
 const CONFIGURATION_RESOURCE: &str = "sso_scim";
+pub(super) const MAX_ROLE_MAPPINGS: usize = 64;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(in crate::sso) struct RoleMapping {
+    pub external_value: String,
+    pub role: i32,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+}
+
+pub(super) fn validate_role_mappings(mappings: &[RoleMapping]) -> Result<Vec<RoleMapping>> {
+    if mappings.len() > MAX_ROLE_MAPPINGS {
+        return Err(ApiError::bad("SCIM 权限映射最多允许 64 条规则"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(mappings.len());
+    for rule in mappings {
+        let external_value = rule.external_value.trim();
+        if !valid_text(external_value, 128) {
+            return Err(ApiError::bad("SCIM 角色/组名映射值无效，最多 128 字节"));
+        }
+        let lower = external_value.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            return Err(ApiError::bad("SCIM 权限映射中存在重复的角色或组名"));
+        }
+        if rule.role == ADMIN {
+            return Err(ApiError::bad("SCIM 权限映射不允许授予管理员角色"));
+        }
+        if !matches!(rule.role, USER | READ_ONLY | AUDITOR) {
+            return Err(ApiError::bad("SCIM 权限映射角色必须为普通、只读或审计用户"));
+        }
+        let mut policy = Policy {
+            permissions: rule.permissions.clone(),
+            max_priority: if rule.role == USER { 4 } else { 0 },
+            ..Policy::default()
+        };
+        policy.validate(rule.role).map_err(ApiError::bad)?;
+        normalized.push(RoleMapping {
+            external_value: external_value.to_owned(),
+            role: rule.role,
+            permissions: policy.permissions,
+        });
+    }
+    Ok(normalized)
+}
 
 pub(super) struct ScimSettings {
     pub enabled: bool,
     pub allow_profile_sync: bool,
+    pub allow_access_sync: bool,
+    pub role_mappings: Vec<RoleMapping>,
     pub ip_policy: LoginIpPolicy,
     pub token_hash: Option<String>,
 }
@@ -30,10 +83,14 @@ pub(super) struct ScimSettings {
 pub(in crate::sso) struct UpdateInput {
     pub enabled: bool,
     pub allow_profile_sync: bool,
+    #[serde(default = "default_true")]
+    pub allow_access_sync: bool,
     #[serde(default)]
     pub ip_allowlist: Vec<String>,
     #[serde(default)]
     pub ip_group_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub role_mappings: Vec<RoleMapping>,
     #[serde(default)]
     pub change_reason: String,
 }
@@ -48,7 +105,8 @@ pub(in crate::sso) struct ReasonInput {
 pub(super) async fn load(client: &impl GenericClient) -> Result<ScimSettings> {
     let row = client
         .query_one(
-            "SELECT s.enabled, s.allow_profile_sync, s.ip_allowlist, s.ip_group_ids, s.token_hash,
+            "SELECT s.enabled, s.allow_profile_sync, s.allow_access_sync,
+                    s.role_mappings, s.ip_allowlist, s.ip_group_ids, s.token_hash,
                     (SELECT COALESCE(
                          jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'values', g.entries) ORDER BY g.id),
                          '[]'::jsonb
@@ -63,9 +121,13 @@ pub(super) async fn load(client: &impl GenericClient) -> Result<ScimSettings> {
         .await?;
     let groups: Vec<IpGroup> =
         serde_json::from_value(row.get("ip_groups")).map_err(|_| ApiError::unavailable())?;
+    let role_mappings: Vec<RoleMapping> =
+        serde_json::from_value(row.get("role_mappings")).map_err(|_| ApiError::unavailable())?;
     Ok(ScimSettings {
         enabled: row.get("enabled"),
         allow_profile_sync: row.get("allow_profile_sync"),
+        allow_access_sync: row.get("allow_access_sync"),
+        role_mappings,
         ip_policy: LoginIpPolicy {
             entries: row.get("ip_allowlist"),
             group_ids: row.get("ip_group_ids"),
@@ -119,7 +181,8 @@ pub(in crate::sso) async fn read(pool: &Pool) -> Result<Value> {
     let client = pool.get().await?;
     let row = client
         .query_one(
-            "SELECT s.enabled, s.allow_profile_sync, s.ip_allowlist, s.ip_group_ids,
+            "SELECT s.enabled, s.allow_profile_sync, s.allow_access_sync,
+                    s.role_mappings, s.ip_allowlist, s.ip_group_ids,
                     (SELECT COALESCE(
                          jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'values', g.entries) ORDER BY g.id),
                          '[]'::jsonb
@@ -138,6 +201,8 @@ pub(in crate::sso) async fn read(pool: &Pool) -> Result<Value> {
         .await?;
     let groups: Vec<IpGroup> =
         serde_json::from_value(row.get("ip_groups")).map_err(|_| ApiError::unavailable())?;
+    let role_mappings: Vec<RoleMapping> =
+        serde_json::from_value(row.get("role_mappings")).map_err(|_| ApiError::unavailable())?;
     let ip_policy = LoginIpPolicy {
         entries: row.get("ip_allowlist"),
         group_ids: row.get("ip_group_ids"),
@@ -159,6 +224,9 @@ pub(in crate::sso) async fn read(pool: &Pool) -> Result<Value> {
     Ok(json!({
         "enabled": row.get::<_, bool>("enabled"),
         "allow_profile_sync": row.get::<_, bool>("allow_profile_sync"),
+        "allow_access_sync": row.get::<_, bool>("allow_access_sync"),
+        "role_mappings": role_mappings,
+        "max_role_mappings": MAX_ROLE_MAPPINGS,
         "ip_allowlist": display_login_allowlist(&ip_policy.entries),
         "ip_group_ids": ip_policy.group_ids,
         "ip_groups": ip_groups,
@@ -186,6 +254,9 @@ pub(in crate::sso) async fn update(
     }
     let ip_allowlist =
         normalize_login_allowlist(&input.ip_allowlist).map_err(|e| ApiError::bad(e.to_string()))?;
+    let role_mappings = validate_role_mappings(&input.role_mappings)?;
+    let role_mappings_json =
+        serde_json::to_value(&role_mappings).map_err(|_| ApiError::unavailable())?;
     let group_ids: Vec<Uuid> = input
         .ip_group_ids
         .into_iter()
@@ -259,14 +330,17 @@ pub(in crate::sso) async fn update(
         .map_err(|e| ApiError::bad(e.to_string()))?;
     tx.execute(
         "UPDATE sso_scim_settings
-         SET enabled=$1, allow_profile_sync=$2, ip_allowlist=$3, ip_group_ids=$4,
-             updated_at=NOW(), updated_by_user_id=$5
+         SET enabled=$1, allow_profile_sync=$2, allow_access_sync=$3,
+             ip_allowlist=$4, ip_group_ids=$5, role_mappings=$6,
+             updated_at=NOW(), updated_by_user_id=$7
          WHERE singleton",
         &[
             &input.enabled,
             &input.allow_profile_sync,
+            &input.allow_access_sync,
             &ip_policy.entries,
             &ip_policy.group_ids,
+            &role_mappings_json,
             &user_id,
         ],
     )
@@ -275,6 +349,8 @@ pub(in crate::sso) async fn update(
     event.metadata = json!({
         "enabled": input.enabled,
         "allow_profile_sync": input.allow_profile_sync,
+        "allow_access_sync": input.allow_access_sync,
+        "role_mapping_count": role_mappings.len(),
         "ip_allowlist_count": ip_policy.entries.len(),
         "ip_group_count": ip_policy.group_ids.len(),
         "change_reason": input.change_reason,

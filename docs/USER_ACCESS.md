@@ -66,7 +66,7 @@ cyberspace-mapping-server --config config.toml user access set alice \
 
 使用 `read_audit`、`export_audit` 和 `audit_categories` 配置审计账号。业务结果导出使用 `export_results`。重试使用 `retry_scan`，同时需要 `create_scan`。用空 `permissions` 数组清空业务授权。配置到期时间时使用 RFC3339，例如 `2027-01-01T00:00:00+08:00`。原因会写入审计记录，请填写业务原因并避免粘贴凭据。
 
-更多创建账号、会话和凭据命令见[用户管理 CLI](USER_MANAGEMENT_CLI.md)。
+更多创建账号、会话和凭据命令见[用户管理 CLI](USER_MANAGEMENT_CLI.md)。若启用了 SCIM v2 自动开通，普通、只读和审计账号也可由身份提供方通过 `roles`、`entitlements` 或 `/api/scim/v2/Groups` 自动同步角色与权限（管理员拥有全平台权限，不会被自动调整）；详情见[企业单点登录（SSO）](SSO.md#scim-v2-自动开通与资料同步)。
 
 ## 升级及撤权
 

@@ -1,7 +1,11 @@
-//! Optional SCIM v2 provisioning and profile synchronization endpoints.
+//! Optional SCIM v2 provisioning, profile sync, and non-admin access sync endpoints.
+mod access;
 pub(crate) mod config;
 mod filter;
+mod groups;
 mod patch;
+
+use std::collections::HashMap;
 
 use actix_web::{
     HttpRequest, HttpResponse,
@@ -18,7 +22,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
 use super::{lifecycle, provider::Identity, registration, valid_text};
-use crate::access::{ADMIN, Policy, READ_ONLY};
+use crate::access::{ADMIN, Policy, apply_scim_access};
 use crate::audit::{self, AuditContext, AuditEvent};
 use crate::client_ip::request_ip;
 use crate::login_allowlist::login_ip_is_allowed;
@@ -61,7 +65,8 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/Users/{id}", web::get().to(get_user))
             .route("/Users/{id}", web::put().to(replace_user))
             .route("/Users/{id}", web::patch().to(patch_user))
-            .route("/Users/{id}", web::delete().to(delete_user)),
+            .route("/Users/{id}", web::delete().to(delete_user))
+            .configure(groups::configure),
     );
 }
 
@@ -289,41 +294,79 @@ async fn authenticate(req: &HttpRequest, pool: &Pool) -> Result<ScimContext, Sci
     })
 }
 
-fn user_resource(row: &Row, base_url: &str) -> Value {
+async fn load_user_groups_batch(
+    client: &impl GenericClient,
+    issuer: &str,
+    user_ids: &[i32],
+    base_url: &str,
+) -> Result<HashMap<i32, Vec<Value>>, ScimError> {
+    let mut map: HashMap<i32, Vec<Value>> = HashMap::new();
+    if user_ids.is_empty() {
+        return Ok(map);
+    }
+    let rows = client
+        .query(
+            "SELECT m.user_id, g.id, g.display_name
+             FROM scim_group_member m
+             JOIN scim_group g ON g.id = m.group_id
+             WHERE g.issuer = $1 AND m.user_id = ANY($2)
+             ORDER BY g.display_name ASC, g.id ASC",
+            &[&issuer, &user_ids],
+        )
+        .await?;
+    for row in rows {
+        let uid: i32 = row.get("user_id");
+        let gid: uuid::Uuid = row.get("id");
+        let display_name: String = row.get("display_name");
+        map.entry(uid).or_default().push(json!({
+            "value": gid.to_string(),
+            "display": display_name,
+            "$ref": format!("{base_url}/Groups/{gid}"),
+        }));
+    }
+    Ok(map)
+}
+
+fn access_json(role: i32, policy: Option<&Policy>) -> (Value, Value) {
+    let roles = json!([{ "value": access::role_label(role), "primary": true }]);
+    let entitlements = match policy {
+        Some(p) => json!(
+            p.permissions
+                .iter()
+                .map(|perm| json!({ "value": access::permission_label(*perm) }))
+                .collect::<Vec<_>>()
+        ),
+        None => json!([]),
+    };
+    (roles, entitlements)
+}
+
+fn user_resource(row: &Row, base_url: &str, groups: Vec<Value>) -> Value {
     let id: i32 = row.get("id");
     let username: String = row.get("username");
     let email: Option<String> = row.get("email");
+    let role: i32 = row.get("role");
+    let policy: Option<Policy> = row
+        .get::<_, Option<Value>>("access_policy")
+        .and_then(|v| serde_json::from_value(v).ok());
     let external_id: Option<String> = row.get("external_id");
     let active: bool = row.get("active");
     let create_time_ms: Option<i64> = row.get("create_time");
     let update_at: Option<DateTime<Utc>> = row.get("update_at");
-    let created = create_time_ms
-        .and_then(DateTime::<Utc>::from_timestamp_millis)
-        .map(|dt| dt.to_rfc3339());
-    let last_modified = update_at
-        .map(|dt| dt.to_rfc3339())
-        .or_else(|| created.clone());
-    let emails = match email.filter(|e| !e.trim().is_empty()) {
-        Some(value) => json!([{ "value": value, "type": "work", "primary": true }]),
-        None => json!([]),
-    };
-    let mut resource = json!({
-        "schemas": [USER_SCHEMA],
-        "id": id.to_string(),
-        "userName": username,
-        "active": active,
-        "emails": emails,
-        "meta": {
-            "resourceType": "User",
-            "location": format!("{base_url}/Users/{id}"),
-            "created": created,
-            "lastModified": last_modified,
-        }
-    });
-    if let Some(ext) = external_id.filter(|v| !v.is_empty()) {
-        resource["externalId"] = json!(ext);
-    }
-    resource
+    let created = create_time_ms.and_then(DateTime::<Utc>::from_timestamp_millis);
+    user_resource_from_values(
+        id,
+        &username,
+        email.as_deref(),
+        external_id.as_deref(),
+        role,
+        policy.as_ref(),
+        groups,
+        active,
+        created,
+        update_at,
+        base_url,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,6 +375,9 @@ fn user_resource_from_values(
     username: &str,
     email: Option<&str>,
     external_id: Option<&str>,
+    role: i32,
+    policy: Option<&Policy>,
+    groups: Vec<Value>,
     active: bool,
     created: Option<DateTime<Utc>>,
     last_modified: Option<DateTime<Utc>>,
@@ -345,12 +391,16 @@ fn user_resource_from_values(
         Some(value) => json!([{ "value": value, "type": "work", "primary": true }]),
         None => json!([]),
     };
+    let (roles, entitlements) = access_json(role, policy);
     let mut resource = json!({
         "schemas": [USER_SCHEMA],
         "id": id.to_string(),
         "userName": username,
         "active": active,
         "emails": emails,
+        "roles": roles,
+        "entitlements": entitlements,
+        "groups": groups,
         "meta": {
             "resourceType": "User",
             "location": format!("{base_url}/Users/{id}"),
@@ -427,6 +477,26 @@ fn user_schema_doc(base_url: &str) -> Value {
                     { "name": "type", "type": "string", "multiValued": false, "required": false, "caseExact": false, "mutability": "readWrite", "returned": "default", "uniqueness": "none" },
                     { "name": "primary", "type": "boolean", "multiValued": false, "required": false, "mutability": "readWrite", "returned": "default", "uniqueness": "none" }
                 ]
+            },
+            {
+                "name": "roles", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite", "returned": "default", "uniqueness": "none",
+                "subAttributes": [
+                    { "name": "value", "type": "string", "multiValued": false, "required": false, "caseExact": false, "mutability": "readWrite", "returned": "default", "uniqueness": "none" },
+                    { "name": "primary", "type": "boolean", "multiValued": false, "required": false, "mutability": "readWrite", "returned": "default", "uniqueness": "none" }
+                ]
+            },
+            {
+                "name": "entitlements", "type": "complex", "multiValued": true, "required": false, "mutability": "readWrite", "returned": "default", "uniqueness": "none",
+                "subAttributes": [
+                    { "name": "value", "type": "string", "multiValued": false, "required": false, "caseExact": false, "mutability": "readWrite", "returned": "default", "uniqueness": "none" }
+                ]
+            },
+            {
+                "name": "groups", "type": "complex", "multiValued": true, "required": false, "mutability": "readOnly", "returned": "default", "uniqueness": "none",
+                "subAttributes": [
+                    { "name": "value", "type": "string", "multiValued": false, "required": false, "caseExact": true, "mutability": "readOnly", "returned": "default", "uniqueness": "none" },
+                    { "name": "display", "type": "string", "multiValued": false, "required": false, "caseExact": false, "mutability": "readOnly", "returned": "default", "uniqueness": "none" }
+                ]
             }
         ],
         "meta": {
@@ -445,10 +515,13 @@ async fn resource_types(req: HttpRequest, pool: web::Data<Pool>) -> HttpResponse
         StatusCode::OK,
         json!({
             "schemas": [LIST_SCHEMA],
-            "totalResults": 1,
+            "totalResults": 2,
             "startIndex": 1,
-            "itemsPerPage": 1,
-            "Resources": [user_resource_type(&ctx.base_url)],
+            "itemsPerPage": 2,
+            "Resources": [
+                user_resource_type(&ctx.base_url),
+                groups::group_resource_type(&ctx.base_url)
+            ],
         }),
     )
 }
@@ -462,10 +535,10 @@ async fn resource_type(
         Ok(ctx) => ctx,
         Err(error) => return scim_error_response(&req, error),
     };
-    if id.as_str() == "User" {
-        scim_json(StatusCode::OK, user_resource_type(&ctx.base_url))
-    } else {
-        scim_error_response(&req, ScimError::not_found("ResourceType not found"))
+    match id.as_str() {
+        "User" => scim_json(StatusCode::OK, user_resource_type(&ctx.base_url)),
+        "Group" => scim_json(StatusCode::OK, groups::group_resource_type(&ctx.base_url)),
+        _ => scim_error_response(&req, ScimError::not_found("ResourceType not found")),
     }
 }
 
@@ -478,10 +551,13 @@ async fn schemas(req: HttpRequest, pool: web::Data<Pool>) -> HttpResponse {
         StatusCode::OK,
         json!({
             "schemas": [LIST_SCHEMA],
-            "totalResults": 1,
+            "totalResults": 2,
             "startIndex": 1,
-            "itemsPerPage": 1,
-            "Resources": [user_schema_doc(&ctx.base_url)],
+            "itemsPerPage": 2,
+            "Resources": [
+                user_schema_doc(&ctx.base_url),
+                groups::group_schema_doc(&ctx.base_url)
+            ],
         }),
     )
 }
@@ -491,10 +567,10 @@ async fn schema(req: HttpRequest, pool: web::Data<Pool>, id: web::Path<String>) 
         Ok(ctx) => ctx,
         Err(error) => return scim_error_response(&req, error),
     };
-    if id.as_str() == USER_SCHEMA {
-        scim_json(StatusCode::OK, user_schema_doc(&ctx.base_url))
-    } else {
-        scim_error_response(&req, ScimError::not_found("Schema not found"))
+    match id.as_str() {
+        USER_SCHEMA => scim_json(StatusCode::OK, user_schema_doc(&ctx.base_url)),
+        groups::GROUP_SCHEMA => scim_json(StatusCode::OK, groups::group_schema_doc(&ctx.base_url)),
+        _ => scim_error_response(&req, ScimError::not_found("Schema not found")),
     }
 }
 
@@ -543,7 +619,8 @@ async fn query_users(
         let limit_idx = filter_params.len() + 2;
         let offset_idx = filter_params.len() + 3;
         let list_sql = format!(
-            "SELECT u.id, u.username, u.email, (u.disabled_at IS NULL) AS active,
+            "SELECT u.id, u.username, u.email, u.role, u.access_policy,
+                    (u.disabled_at IS NULL) AS active,
                     u.create_time, u.update_at,
                     COALESCE(s.external_id, i.subject) AS external_id
              FROM users u
@@ -556,11 +633,19 @@ async fn query_users(
         let mut list_args = count_args;
         list_args.push(&count);
         list_args.push(&offset);
-        client
-            .query(&list_sql, &list_args)
-            .await?
-            .iter()
-            .map(|row| user_resource(row, &ctx.base_url))
+        let rows = client.query(&list_sql, &list_args).await?;
+        let user_ids: Vec<i32> = rows.iter().map(|r| r.get("id")).collect();
+        let mut groups_map =
+            load_user_groups_batch(&client, &ctx.issuer, &user_ids, &ctx.base_url).await?;
+        rows.iter()
+            .map(|row| {
+                let uid: i32 = row.get("id");
+                user_resource(
+                    row,
+                    &ctx.base_url,
+                    groups_map.remove(&uid).unwrap_or_default(),
+                )
+            })
             .collect::<Vec<_>>()
     };
     Ok(json!({
@@ -623,7 +708,8 @@ async fn get_user(req: HttpRequest, pool: web::Data<Pool>, id: web::Path<String>
         let client = pool.get().await?;
         let row = client
             .query_opt(
-                "SELECT u.id, u.username, u.email, (u.disabled_at IS NULL) AS active,
+                "SELECT u.id, u.username, u.email, u.role, u.access_policy,
+                        (u.disabled_at IS NULL) AS active,
                         u.create_time, u.update_at,
                         COALESCE(s.external_id, i.subject) AS external_id
                  FROM users u
@@ -634,7 +720,13 @@ async fn get_user(req: HttpRequest, pool: web::Data<Pool>, id: web::Path<String>
             )
             .await?
             .ok_or_else(|| ScimError::not_found("User not found"))?;
-        Ok::<_, ScimError>(user_resource(&row, &ctx.base_url))
+        let mut groups_map =
+            load_user_groups_batch(&client, &ctx.issuer, &[user_id], &ctx.base_url).await?;
+        Ok::<_, ScimError>(user_resource(
+            &row,
+            &ctx.base_url,
+            groups_map.remove(&user_id).unwrap_or_default(),
+        ))
     }
     .await;
     match result {
@@ -667,7 +759,14 @@ fn validate_scim_external_id(value: &str) -> Result<String, ScimError> {
     Ok(trimmed.to_owned())
 }
 
-async fn recheck_scim_active(tx: &Transaction<'_>) -> Result<(String, bool), ScimError> {
+struct ActiveScim {
+    issuer: String,
+    allow_profile_sync: bool,
+    allow_access_sync: bool,
+    role_mappings: Vec<config::RoleMapping>,
+}
+
+async fn recheck_scim_active(tx: &Transaction<'_>) -> Result<ActiveScim, ScimError> {
     let settings = config::load(tx)
         .await
         .map_err(|_| ScimError::unavailable("SCIM configuration unavailable"))?;
@@ -683,10 +782,12 @@ async fn recheck_scim_active(tx: &Transaction<'_>) -> Result<(String, bool), Sci
         .await
         .map_err(|_| ScimError::unavailable("SSO configuration unavailable"))?
         .ok_or_else(|| ScimError::unavailable("SSO is not active"))?;
-    Ok((
-        active.candidate.settings.issuer,
-        settings.allow_profile_sync,
-    ))
+    Ok(ActiveScim {
+        issuer: active.candidate.settings.issuer,
+        allow_profile_sync: settings.allow_profile_sync,
+        allow_access_sync: settings.allow_access_sync,
+        role_mappings: settings.role_mappings,
+    })
 }
 
 struct LockedUser {
@@ -694,6 +795,7 @@ struct LockedUser {
     username: String,
     email: Option<String>,
     role: i32,
+    policy: Option<Policy>,
     active: bool,
     create_time: Option<i64>,
     update_at: Option<DateTime<Utc>>,
@@ -709,7 +811,7 @@ async fn lock_scim_user(
 ) -> Result<LockedUser, ScimError> {
     let row = tx
         .query_opt(
-            "SELECT u.id, u.username, u.email, u.role, (u.disabled_at IS NULL) AS active,
+            "SELECT u.id, u.username, u.email, u.role, u.access_policy, (u.disabled_at IS NULL) AS active,
                     u.create_time, u.update_at
              FROM users u
              WHERE u.id = $1 AND u.role BETWEEN 1 AND 4 AND u.deleted_at IS NULL
@@ -718,6 +820,11 @@ async fn lock_scim_user(
         )
         .await?
         .ok_or_else(|| ScimError::not_found("User not found"))?;
+    let policy: Option<Policy> = row
+        .get::<_, Option<Value>>("access_policy")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ScimError::unavailable("Invalid stored access policy"))?;
     let scim_external_id: Option<String> = tx
         .query_opt(
             "SELECT external_id FROM scim_user WHERE user_id = $1 AND issuer = $2",
@@ -740,6 +847,7 @@ async fn lock_scim_user(
         username: row.get("username"),
         email: row.get("email"),
         role: row.get("role"),
+        policy,
         active: row.get("active"),
         create_time: row.get("create_time"),
         update_at: row.get("update_at"),
@@ -749,29 +857,16 @@ async fn lock_scim_user(
     })
 }
 
-fn locked_user_json(user: &LockedUser, base_url: &str) -> Value {
-    user_resource_from_values(
-        user.id,
-        &user.username,
-        user.email.as_deref(),
-        user.external_id.as_deref(),
-        user.active,
-        user.create_time
-            .and_then(DateTime::<Utc>::from_timestamp_millis),
-        user.update_at,
-        base_url,
-    )
-}
-
 async fn write_admin_ignored_audit(
     tx: &Transaction<'_>,
     context: &AuditContext,
     user_id: i32,
+    reason_code: &str,
     operation: &str,
 ) -> Result<(), ScimError> {
     let mut event = AuditEvent::system("user_security", "scim.user_ignored", "ignored")
         .resource("user", user_id.to_string());
-    event.reason_code = Some("scim_admin_ignored".to_owned());
+    event.reason_code = Some(reason_code.to_owned());
     event.metadata = json!({ "operation": operation });
     audit::write(tx, context, &event)
         .await
@@ -813,13 +908,22 @@ async fn create_user(req: HttpRequest, pool: web::Data<Pool>, body: web::Bytes) 
             Some(v) => patch::parse_bool(v).map_err(ScimError::bad)?,
             None => true,
         };
+        let requested_roles = match obj.get("roles") {
+            Some(v) => Some(access::extract_string_values(v).map_err(ScimError::bad)?),
+            None => None,
+        };
+        let requested_entitlements = match obj.get("entitlements") {
+            Some(v) => Some(access::extract_string_values(v).map_err(ScimError::bad)?),
+            None => None,
+        };
 
         let mut client = pool.get().await?;
         let tx = client.transaction().await?;
         lifecycle::config_lock(&tx)
             .await
             .map_err(|_| ScimError::unavailable("SSO configuration lock unavailable"))?;
-        let (issuer, _) = recheck_scim_active(&tx).await?;
+        let active_scim = recheck_scim_active(&tx).await?;
+        let issuer = active_scim.issuer.as_str();
 
         let username_exists: bool = tx
             .query_one(
@@ -855,14 +959,21 @@ async fn create_user(req: HttpRequest, pool: web::Data<Pool>, body: web::Bytes) 
             }
         }
 
-        let policy = serde_json::to_value(Policy::for_new_user(READ_ONLY))
+        let (initial_role, initial_policy) = access::resolve_new_user_access(
+            active_scim.allow_access_sync,
+            requested_roles.as_deref(),
+            requested_entitlements.as_deref(),
+            &active_scim.role_mappings,
+        )
+        .map_err(ScimError::bad)?;
+        let policy_json = serde_json::to_value(&initial_policy)
             .map_err(|_| ScimError::unavailable("Failed to build user access policy"))?;
         let row = tx
             .query_one(
                 "INSERT INTO users(username, email, password, role, sso_only, access_policy, login_error_count, disabled_at)
                  VALUES($1, $2, '1', $3, TRUE, $4, 0, CASE WHEN $5 THEN NULL ELSE NOW() END)
                  RETURNING id, create_time, update_at",
-                &[&username, &email, &READ_ONLY, &policy, &active],
+                &[&username, &email, &initial_role, &policy_json, &active],
             )
             .await
             .map_err(|error| {
@@ -902,11 +1013,10 @@ async fn create_user(req: HttpRequest, pool: web::Data<Pool>, body: web::Bytes) 
                 }
             })?;
         }
-        let mut event =
-            AuditEvent::system("authentication", "auth.oidc_provision", "success")
-                .resource("user", user_id.to_string());
+        let mut event = AuditEvent::system("authentication", "auth.oidc_provision", "success")
+            .resource("user", user_id.to_string());
         event.metadata = json!({
-            "role": READ_ONLY,
+            "role": initial_role,
             "registration_mode": "automatic",
             "provisioning": "scim",
             "active": active,
@@ -921,6 +1031,9 @@ async fn create_user(req: HttpRequest, pool: web::Data<Pool>, body: web::Bytes) 
             &username,
             Some(&email),
             external_id.as_deref(),
+            initial_role,
+            Some(&initial_policy),
+            Vec::new(),
             active,
             create_time.and_then(DateTime::<Utc>::from_timestamp_millis),
             update_at,
@@ -946,16 +1059,19 @@ async fn create_user(req: HttpRequest, pool: web::Data<Pool>, body: web::Bytes) 
 async fn apply_user_update(
     tx: &Transaction<'_>,
     user: &LockedUser,
-    issuer: &str,
-    allow_profile_sync: bool,
+    active_scim: &ActiveScim,
     changes: patch::PatchChanges,
     audit_ctx: &AuditContext,
     base_url: &str,
     operation: &str,
 ) -> Result<Value, ScimError> {
+    let issuer = active_scim.issuer.as_str();
+    let is_admin = user.role == ADMIN;
     let mut new_username = user.username.clone();
     let mut username_changed = false;
-    if allow_profile_sync && let FieldChange::Set(raw) = changes.username {
+    if active_scim.allow_profile_sync
+        && let FieldChange::Set(raw) = changes.username
+    {
         let validated = validate_scim_username(&raw)?;
         if validated != user.username {
             let taken: bool = tx
@@ -975,7 +1091,7 @@ async fn apply_user_update(
 
     let mut new_email = user.email.clone();
     let mut email_changed = false;
-    if allow_profile_sync {
+    if active_scim.allow_profile_sync {
         match changes.email {
             FieldChange::Set(raw) => {
                 let validated = validate_scim_email(&raw)?;
@@ -1006,11 +1122,22 @@ async fn apply_user_update(
 
     let mut new_active = user.active;
     let mut active_changed = false;
-    if let FieldChange::Set(active) = changes.active
-        && active != user.active
+    let mut admin_ignored = false;
+    if let FieldChange::Set(active) = changes.active {
+        if is_admin {
+            if !active {
+                admin_ignored = true;
+            }
+        } else if active != user.active {
+            new_active = active;
+            active_changed = true;
+        }
+    }
+    if is_admin
+        && (!matches!(changes.roles, FieldChange::Unchanged)
+            || !matches!(changes.entitlements, FieldChange::Unchanged))
     {
-        new_active = active;
-        active_changed = true;
+        admin_ignored = true;
     }
 
     let mut new_scim_ext = user.scim_external_id.clone();
@@ -1129,6 +1256,44 @@ async fn apply_user_update(
             .map_err(|_| ScimError::unavailable("Failed to write audit log"))?;
     }
 
+    let mut result_role = user.role;
+    let mut result_policy = user.policy.clone();
+    if is_admin {
+        if admin_ignored {
+            write_admin_ignored_audit(
+                tx,
+                audit_ctx,
+                user.id,
+                "scim_admin_access_or_status_ignored",
+                operation,
+            )
+            .await?;
+        }
+    } else if active_scim.allow_access_sync
+        && let Some((target_role, target_policy)) = access::resolve_user_access(
+            user.role,
+            user.policy.as_ref(),
+            &changes.roles,
+            &changes.entitlements,
+            &active_scim.role_mappings,
+        )
+        .map_err(ScimError::bad)?
+        && let Some(updated_access) = apply_scim_access(
+            tx,
+            user.id,
+            target_role,
+            target_policy,
+            "SCIM 权限同步",
+            audit_ctx,
+        )
+        .await
+        .map_err(|error| ScimError::bad(error.to_string()))?
+    {
+        result_role = updated_access.role;
+        result_policy = updated_access.policy;
+    }
+
+    let mut groups_map = load_user_groups_batch(tx, issuer, &[user.id], base_url).await?;
     let response_external_id = new_scim_ext.as_deref().or(if !ext_changed {
         user.external_id.as_deref()
     } else {
@@ -1140,6 +1305,9 @@ async fn apply_user_update(
         &new_username,
         new_email.as_deref(),
         response_external_id,
+        result_role,
+        result_policy.as_ref(),
+        groups_map.remove(&user.id).unwrap_or_default(),
         new_active,
         user.create_time
             .and_then(DateTime::<Utc>::from_timestamp_millis),
@@ -1198,24 +1366,26 @@ async fn replace_user(
         if let Some(v) = obj.get("active") {
             changes.active = FieldChange::Set(patch::parse_bool(v).map_err(ScimError::bad)?);
         }
+        if let Some(v) = obj.get("roles") {
+            changes.roles =
+                FieldChange::Set(access::extract_string_values(v).map_err(ScimError::bad)?);
+        }
+        if let Some(v) = obj.get("entitlements") {
+            changes.entitlements =
+                FieldChange::Set(access::extract_string_values(v).map_err(ScimError::bad)?);
+        }
 
         let mut client = pool.get().await?;
         let tx = client.transaction().await?;
         lifecycle::config_lock(&tx)
             .await
             .map_err(|_| ScimError::unavailable("SSO configuration lock unavailable"))?;
-        let (issuer, allow_profile_sync) = recheck_scim_active(&tx).await?;
-        let user = lock_scim_user(&tx, user_id, &issuer).await?;
-        if user.role == ADMIN {
-            write_admin_ignored_audit(&tx, &audit_ctx, user.id, "put").await?;
-            tx.commit().await?;
-            return Ok(locked_user_json(&user, &ctx.base_url));
-        }
+        let active_scim = recheck_scim_active(&tx).await?;
+        let user = lock_scim_user(&tx, user_id, &active_scim.issuer).await?;
         let resource = apply_user_update(
             &tx,
             &user,
-            &issuer,
-            allow_profile_sync,
+            &active_scim,
             changes,
             &audit_ctx,
             &ctx.base_url,
@@ -1256,18 +1426,12 @@ async fn patch_user(
         lifecycle::config_lock(&tx)
             .await
             .map_err(|_| ScimError::unavailable("SSO configuration lock unavailable"))?;
-        let (issuer, allow_profile_sync) = recheck_scim_active(&tx).await?;
-        let user = lock_scim_user(&tx, user_id, &issuer).await?;
-        if user.role == ADMIN {
-            write_admin_ignored_audit(&tx, &audit_ctx, user.id, "patch").await?;
-            tx.commit().await?;
-            return Ok(locked_user_json(&user, &ctx.base_url));
-        }
+        let active_scim = recheck_scim_active(&tx).await?;
+        let user = lock_scim_user(&tx, user_id, &active_scim.issuer).await?;
         let resource = apply_user_update(
             &tx,
             &user,
-            &issuer,
-            allow_profile_sync,
+            &active_scim,
             changes,
             &audit_ctx,
             &ctx.base_url,
@@ -1302,10 +1466,11 @@ async fn delete_user(
         lifecycle::config_lock(&tx)
             .await
             .map_err(|_| ScimError::unavailable("SSO configuration lock unavailable"))?;
-        let (issuer, _) = recheck_scim_active(&tx).await?;
-        let user = lock_scim_user(&tx, user_id, &issuer).await?;
+        let active_scim = recheck_scim_active(&tx).await?;
+        let user = lock_scim_user(&tx, user_id, &active_scim.issuer).await?;
         if user.role == ADMIN {
-            write_admin_ignored_audit(&tx, &audit_ctx, user.id, "delete").await?;
+            write_admin_ignored_audit(&tx, &audit_ctx, user.id, "scim_admin_ignored", "delete")
+                .await?;
             tx.commit().await?;
             return Ok(());
         }

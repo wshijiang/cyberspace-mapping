@@ -1108,16 +1108,17 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
     assert_eq!(updated["userName"], "bob.updated");
     assert_eq!(updated["emails"][0]["value"], "bob.new@example.invalid");
 
-    // Admin user PUT, PATCH, DELETE are completely ignored
+    // Admin user PUT/PATCH syncs profile (username & email), while ignoring deactivation, role/access changes, and DELETE
     let admin_put = http_test::call_service(
         &app,
         scim_req(http_test::TestRequest::put().uri("/api/scim/v2/Users/1"))
             .insert_header(("Content-Type", "application/scim+json"))
             .set_payload(
                 json!({
-                    "userName": "hacked-admin",
-                    "emails": [{ "value": "hacked@example.invalid", "primary": true }],
-                    "active": false
+                    "userName": "admin.synced",
+                    "emails": [{ "value": "admin.synced@example.invalid", "primary": true }],
+                    "active": false,
+                    "roles": [{ "value": "read_only" }]
                 })
                 .to_string(),
             )
@@ -1131,7 +1132,10 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
             .insert_header(("Content-Type", "application/scim+json"))
             .set_payload(
                 json!({
-                    "Operations": [{ "op": "replace", "path": "active", "value": false }]
+                    "Operations": [
+                        { "op": "replace", "path": "active", "value": false },
+                        { "op": "replace", "path": "entitlements", "value": [{ "value": "read_results" }] }
+                    ]
                 })
                 .to_string(),
             )
@@ -1147,13 +1151,18 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
     assert_eq!(admin_del.status(), StatusCode::NO_CONTENT);
     let admin_row = client
         .query_one(
-            "SELECT username, email, disabled_at IS NULL AS active, deleted_at IS NULL AS kept FROM users WHERE id=1",
+            "SELECT username, email, role, access_policy IS NULL AS full_access, disabled_at IS NULL AS active, deleted_at IS NULL AS kept FROM users WHERE id=1",
             &[],
         )
         .await
         .unwrap();
-    assert_eq!(admin_row.get::<_, &str>("username"), "scim-admin");
-    assert_eq!(admin_row.get::<_, &str>("email"), "admin@example.invalid");
+    assert_eq!(admin_row.get::<_, &str>("username"), "admin.synced");
+    assert_eq!(
+        admin_row.get::<_, &str>("email"),
+        "admin.synced@example.invalid"
+    );
+    assert_eq!(admin_row.get::<_, i32>("role"), crate::access::ADMIN);
+    assert!(admin_row.get::<_, bool>("full_access"));
     assert!(admin_row.get::<_, bool>("active"));
     assert!(admin_row.get::<_, bool>("kept"));
     let ignored_count: i64 = client
@@ -1165,6 +1174,174 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
         .unwrap()
         .get(0);
     assert_eq!(ignored_count, 3);
+
+    // Configure custom role mapping and test non-admin role/permission sync + SCIM Groups
+    let configure_mappings = http_test::call_service(
+        &app,
+        admin(http_test::TestRequest::put().uri("/api/config/sso/scim"))
+            .set_json(json!({
+                "enabled": true,
+                "allow_profile_sync": true,
+                "allow_access_sync": true,
+                "ip_allowlist": ["203.0.113.0/24"],
+                "role_mappings": [
+                    {
+                        "external_value": "SecOps-Scanners",
+                        "role": 2,
+                        "permissions": ["read_results", "create_scan", "cancel_scan"]
+                    }
+                ],
+                "change_reason": "configure role mappings"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(configure_mappings.status(), StatusCode::OK);
+
+    // Provision user directly with mapped role via SCIM POST /Users
+    let create_mapped = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::post().uri("/api/scim/v2/Users"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "userName": "carol.scim",
+                    "emails": [{ "value": "carol.scim@example.invalid", "primary": true }],
+                    "roles": [{ "value": "SecOps-Scanners" }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_mapped.status(), StatusCode::CREATED);
+    let carol: Value = http_test::read_body_json(create_mapped).await;
+    let carol_id: i32 = carol["id"].as_str().unwrap().parse().unwrap();
+    let carol_role: i32 = client
+        .query_one("SELECT role FROM users WHERE id=$1", &[&carol_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(carol_role, crate::access::USER);
+
+    // Attempt to escalate non-admin to admin via roles is ignored (role stays USER)
+    let escalate = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::patch().uri(&format!("/api/scim/v2/Users/{carol_id}")))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "Operations": [{ "op": "replace", "path": "roles", "value": [{ "value": "admin" }] }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(escalate.status(), StatusCode::OK);
+    let carol_role_after: i32 = client
+        .query_one("SELECT role FROM users WHERE id=$1", &[&carol_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(carol_role_after, crate::access::USER);
+
+    // PATCH roles to auditor invalidates active session
+    client
+        .execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,'carol-session','carol-csrf',TRUE)",
+            &[&carol_id],
+        )
+        .await
+        .unwrap();
+    let to_auditor = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::patch().uri(&format!("/api/scim/v2/Users/{carol_id}")))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "Operations": [
+                        { "op": "replace", "path": "roles", "value": [{ "value": "auditor" }] },
+                        { "op": "replace", "path": "entitlements", "value": [{ "value": "read_audit" }] }
+                    ]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(to_auditor.status(), StatusCode::OK);
+    let carol_session_enabled: bool = client
+        .query_one(
+            "SELECT is_enable FROM session WHERE token='carol-session'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!carol_session_enabled);
+
+    // SCIM Group reconciles non-admin member (bob -> USER) and ignores admin member
+    let create_group = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::post().uri("/api/scim/v2/Groups"))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+                    "displayName": "SecOps-Scanners",
+                    "members": [{ "value": bob_id.to_string() }, { "value": "1" }]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_group.status(), StatusCode::CREATED);
+    let group: Value = http_test::read_body_json(create_group).await;
+    let group_id = group["id"].as_str().unwrap();
+    assert_eq!(
+        client
+            .query_one("SELECT role FROM users WHERE id=$1", &[&bob_id])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        crate::access::USER
+    );
+    assert_eq!(
+        client
+            .query_one("SELECT role FROM users WHERE id=1", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        crate::access::ADMIN
+    );
+
+    // Removing bob from the group downgrades bob back to READ_ONLY
+    let remove_member = http_test::call_service(
+        &app,
+        scim_req(http_test::TestRequest::patch().uri(&format!("/api/scim/v2/Groups/{group_id}")))
+            .insert_header(("Content-Type", "application/scim+json"))
+            .set_payload(
+                json!({
+                    "Operations": [
+                        { "op": "remove", "path": format!("members[value eq \"{bob_id}\"]") }
+                    ]
+                })
+                .to_string(),
+            )
+            .to_request(),
+    )
+    .await;
+    assert_eq!(remove_member.status(), StatusCode::OK);
+    assert_eq!(
+        client
+            .query_one("SELECT role FROM users WHERE id=$1", &[&bob_id])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        crate::access::READ_ONLY
+    );
 
     // Disable allow_profile_sync -> PATCH username ignored
     let disable_sync = http_test::call_service(

@@ -104,10 +104,14 @@ pub enum ScimCommand {
         enabled: bool,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         allow_profile_sync: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        allow_access_sync: bool,
         #[arg(long = "allow-ip")]
         ip_allowlist: Vec<String>,
         #[arg(long = "allow-ip-group")]
         ip_group_ids: Vec<uuid::Uuid>,
+        #[arg(long = "role-mappings-file")]
+        role_mappings_file: Option<PathBuf>,
         #[arg(long, default_value = "")]
         reason: String,
     },
@@ -232,7 +236,23 @@ pub(crate) async fn execute(
         } else {
             false
         };
-        if !scim_ready || !scim_groups_ready {
+        let scim_access_ready: bool = if scim_ready {
+            client
+                .query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM information_schema.columns
+                         WHERE table_schema = current_schema()
+                           AND table_name = 'sso_scim_settings'
+                           AND column_name = 'allow_access_sync'
+                     ) AND to_regclass('scim_group') IS NOT NULL",
+                    &[],
+                )
+                .await?
+                .get(0)
+        } else {
+            false
+        };
+        if !scim_ready || !scim_groups_ready || !scim_access_ready {
             client.batch_execute(super::SCIM_SCHEMA).await?;
         }
         let groups_ready: bool = client
@@ -363,17 +383,34 @@ pub(crate) async fn execute(
             ScimCommand::Set {
                 enabled,
                 allow_profile_sync,
+                allow_access_sync,
                 ip_allowlist,
                 ip_group_ids,
+                role_mappings_file,
                 reason,
             } => {
+                let role_mappings = match role_mappings_file {
+                    Some(path) => {
+                        let mut bytes = Vec::new();
+                        File::open(path)?
+                            .take(64 * 1024 + 1)
+                            .read_to_end(&mut bytes)?;
+                        if bytes.len() > 64 * 1024 {
+                            return Err("角色映射文件超过 64 KiB".into());
+                        }
+                        serde_json::from_slice(&bytes).map_err(|_| "角色映射文件格式无效")?
+                    }
+                    None => Vec::new(),
+                };
                 super::scim::config::update(
                     pool,
                     super::scim::config::UpdateInput {
                         enabled: *enabled,
                         allow_profile_sync: *allow_profile_sync,
+                        allow_access_sync: *allow_access_sync,
                         ip_allowlist: ip_allowlist.clone(),
                         ip_group_ids: ip_group_ids.clone(),
+                        role_mappings,
                         change_reason: reason.clone(),
                     },
                     Actor::Cli,

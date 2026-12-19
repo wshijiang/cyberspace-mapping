@@ -68,7 +68,7 @@ impl Permission {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Policy {
     pub permissions: Vec<Permission>,
@@ -622,6 +622,70 @@ pub(crate) async fn update(
     write_audit(&tx, context, &event).await?;
     tx.commit().await?;
     Ok(after)
+}
+
+/// Applies SCIM-driven role and permission changes within an existing transaction.
+/// Administrators (`role = 1`) are never modified, and callers cannot escalate to `ADMIN`.
+pub(crate) async fn apply_scim_access(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i32,
+    new_role: i32,
+    mut policy: Policy,
+    reason: &str,
+    context: &AuditContext,
+) -> Result<Option<Access>, UpdateError> {
+    if !matches!(new_role, USER | READ_ONLY | AUDITOR) {
+        return Err(UpdateError::Invalid("SCIM 权限同步不允许授予管理员角色"));
+    }
+    policy.validate(new_role).map_err(UpdateError::Invalid)?;
+    let row = tx
+        .query_opt(
+            "SELECT role, access_version, access_policy FROM users
+             WHERE id=$1 AND role IN (2,3,4) AND deleted_at IS NULL FOR UPDATE",
+            &[&user_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let before = Access::from_row(&row)?;
+    if before.role == new_role && before.policy.as_ref() == Some(&policy) {
+        return Ok(None);
+    }
+    policy.validate_scanners(tx).await?;
+    let policy_value = serde_json::to_value(&policy)?;
+    let after = Access::from_row(
+        &tx.query_one(
+            "UPDATE users SET role=$2, access_policy=$3, access_version=access_version+1, update_at=NOW()
+             WHERE id=$1 RETURNING role, access_version, access_policy",
+            &[&user_id, &new_role, &policy_value],
+        )
+        .await?,
+    )?;
+    tx.execute(
+        "DELETE FROM api_console_grant WHERE user_id=$1",
+        &[&user_id],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE api_credential SET revoked_at=NOW()
+         WHERE revoked_at IS NULL AND client_id IN (SELECT id FROM api_client WHERE owner_user_id=$1)",
+        &[&user_id],
+    )
+    .await?;
+    if before.role != after.role {
+        tx.execute(
+            "UPDATE session SET is_enable=FALSE, deleted_at=NOW(), deletion_reason='access_role_changed'
+             WHERE user_id=$1 AND is_enable AND deleted_at IS NULL",
+            &[&user_id],
+        )
+        .await?;
+    }
+    let mut event = AuditEvent::system("user_security", "scim.user_access_update", "success")
+        .resource("user", user_id.to_string());
+    event.changes = Some(json!({"before":before,"after":after,"reason":reason}));
+    write_audit(tx, context, &event).await?;
+    Ok(Some(after))
 }
 
 pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(

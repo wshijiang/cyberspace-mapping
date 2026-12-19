@@ -122,15 +122,43 @@ IdP 发送签名退出令牌后，带 `sid` 的通知撤销对应客户端会话
 系统可选支持 RFC 7643/7644 SCIM v2 协议，用于由身份提供方主动开通和同步用户。SCIM v2 默认关闭，启用前必须先启用 SSO 并生成 SCIM 访问令牌。
 
 - **账号归类**：通过 SCIM v2 `POST /api/scim/v2/Users` 创建的账号与自动注册归类一致（`sso_only = TRUE`、默认只读角色 `READ_ONLY`、无可用本地密码、记录 `auth.oidc_provision` 审计事件）。创建时要求 `userName` 与有效邮箱；提供 `externalId` 时自动绑定 `oidc_identity`。未提供 `externalId` 的账号在首次使用已验证邮箱完成 OIDC 登录时自动关联。
-- **自动更新资料与管理员保护**：开启「自动更新用户资料」后，`PUT` / `PATCH /api/scim/v2/Users/{id}` 会同步非管理员用户的用户名和邮箱，并支持通过 `active` 启停账号（停用会立即失效其活动会话）以及通过 `DELETE` 软删除非管理员账号。**如果目标用户是管理员（`role = 1`），系统会直接忽略更新或删除请求**，不做任何数据库修改，并记录 `scim.user_ignored` 审计事件。
+- **自动更新资料（包含管理员）**：开启「自动更新用户资料」后，`PUT` / `PATCH /api/scim/v2/Users/{id}` 会同步用户的用户名和邮箱（**包含管理员账号**），以及非管理员账号的 `active` 启停（停用立即失效其活动会话）和 `DELETE` 软删除。管理员账号的停用（`active: false`）与删除请求仍会被直接忽略，并记录 `scim.user_ignored` 审计事件。
+- **自动调整权限（管理员除外）**：开启「自动调整用户权限」后，系统会依据 SCIM `User.roles`、`User.entitlements` 以及 `/api/scim/v2/Groups` 组成员关系自动调整普通（`2`）、只读（`3`）与审计（`4`）用户的角色和 `access_policy`：
+  - **管理员保护**：管理员拥有全平台权限，SCIM 永远不会调整管理员的角色或权限，也不允许通过映射规则或 `roles` 声明授予管理员角色（`role = 1`）。涉及管理员的权限变更请求会被直接忽略并记录 `scim.user_ignored`（`scim_admin_access_or_status_ignored` / `scim_admin_access_ignored`）。
+  - **优先级与回退**：优先按管理员配置的「角色与组映射规则」（最多 64 条，按顺序匹配 `external_value`，大小写不敏感）匹配；未命中自定义规则时，回退到内置角色名（`user` / `standard` / `member`、`read_only` / `read-only` / `readonly` / `reader`、`auditor` / `audit`，优先级 `user > auditor > read_only`）。`entitlements` 可覆盖最终权限列表（仍通过系统 `Policy::validate` 校验权限依赖，如 `export_results` 需含 `read_results`、`retry_scan` 需含 `create_scan`）。
+  - **组变更重算与安全撤权**：当 SCIM 组被创建、修改成员、重命名或删除时，系统会按 `user_id` 升序加锁并重算受影响的非管理员成员权限；若成员不再匹配任何组或角色规则，将回退为只读默认权限。每次权限调整都会递增 `access_version`、撤销旧的开放平台凭据与委派，并在角色变更时使活动会话失效，同时记录 `scim.user_access_update` 审计事件。
 - **服务器白名单**：管理员可在控制台或 CLI 配置 SCIM 服务器 IP/CIDR 白名单（直接地址最多 64 条）以及复用的 IP 组（`user_config_group`，最多 50 个管理员拥有的 IP 组，展开合并后最多 10000 条）。直接地址和 IP 组均为空时表示不限制来源，生产环境建议配置为 IdP 出口地址；若引用的 IP 组被删除或为空，请求将按失败关闭（fail-closed）策略拒绝并返回 `403`（`scim_ip_allowlist_invalid`）。非白名单来源会被拒绝并返回 `403` 与 `scim.source_rejected` 审计事件。
 - **Bearer 令牌**：令牌以 `nm_scim_` 开头，数据库仅保存 SHA-256 摘要，生成或轮换后仅展示一次。吊销令牌会自动关闭 SCIM v2。
 - **支持的协议端点**（基础路径 `/api/scim/v2`，响应 `application/scim+json`）：
   - `GET /ServiceProviderConfig`
-  - `GET /ResourceTypes`、`GET /ResourceTypes/{id}`
-  - `GET /Schemas`、`GET /Schemas/{id}`
+  - `GET /ResourceTypes`、`GET /ResourceTypes/{id}`（`User`、`Group`）
+  - `GET /Schemas`、`GET /Schemas/{id}`（`User`、`Group`）
   - `GET /Users`、`POST /Users/.search`（支持 `filter`、`startIndex`、`count`；过滤属性支持 `userName`、`externalId`、`id`、`active`、`emails`）
-  - `GET /Users/{id}`、`POST /Users`、`PUT /Users/{id}`、`PATCH /Users/{id}`、`DELETE /Users/{id}`
+  - `GET /Users/{id}`、`POST /Users`、`PUT /Users/{id}`、`PATCH /Users/{id}`、`DELETE /Users/{id}`（支持 `roles`、`entitlements`，响应同时返回当前 `groups`）
+  - `GET /Groups`、`POST /Groups/.search`（支持 `filter`：`displayName`、`externalId`、`id`）
+  - `GET /Groups/{id}`、`POST /Groups`、`PUT /Groups/{id}`、`PATCH /Groups/{id}`、`DELETE /Groups/{id}`（支持 `members` 增删改及 `members[value eq "<id>"]` 路径语法）
+
+示例：通过 `PATCH /api/scim/v2/Users/{id}` 调整非管理员用户的角色与权限，或通过 `PATCH /api/scim/v2/Groups/{id}` 增减组成员：
+
+```json
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+  "Operations": [
+    { "op": "replace", "path": "roles", "value": [{ "value": "SecOps-Scanners" }] },
+    { "op": "replace", "path": "entitlements", "value": [{ "value": "read_results" }, { "value": "create_scan" }] }
+  ]
+}
+```
+
+```json
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+  "Operations": [
+    { "op": "add", "path": "members", "value": [{ "value": "42" }] },
+    { "op": "remove", "path": "members[value eq \"7\"]" }
+  ]
+}
+```
 
 反向代理部署时需转发 `/api/scim/v2/`，并避免在访问日志中记录 `Authorization` 头。
 
@@ -180,7 +208,7 @@ cyberspace-mapping-server --config ./config.toml sso disable --expected-revision
 cyberspace-mapping-server --config ./config.toml sso rollback 3 --expected-revision 5 --reason '恢复已试登的修订'
 cyberspace-mapping-server --config ./config.toml sso scim show
 cyberspace-mapping-server --config ./config.toml sso scim token generate --reason '初始化 SCIM 令牌'
-cyberspace-mapping-server --config ./config.toml sso scim set --enabled true --allow-profile-sync true --allow-ip 203.0.113.10/32 --allow-ip-group <ip-group-uuid> --reason '启用 SCIM v2'
+cyberspace-mapping-server --config ./config.toml sso scim set --enabled true --allow-profile-sync true --allow-access-sync true --allow-ip 203.0.113.10/32 --allow-ip-group <ip-group-uuid> --role-mappings-file ./scim-role-mappings.json --reason '启用 SCIM v2'
 cyberspace-mapping-server --config ./config.toml sso scim token revoke --reason '吊销 SCIM 令牌'
 ```
 
@@ -206,7 +234,7 @@ cyberspace-mapping-server --config ./config.toml sso scim token revoke --reason 
 | `POST /api/config/sso/disable` | 暂停新登录 | `expected_revision`、`change_reason` |
 | `POST /api/config/sso/secret/{version}/retire` | 废弃未被草稿或生效配置使用的密钥版本 | `expected_revision`、`change_reason` |
 | `POST /api/config/sso/revoke-sessions` | 撤销指定签发者的 SSO 会话 | `issuer`、`change_reason` |
-| `GET`、`PUT /api/config/sso/scim` | 读取或更新 SCIM v2 开关、资料同步与 IP 白名单 | `enabled`、`allow_profile_sync`、`ip_allowlist`、`ip_group_ids`、`change_reason` |
+| `GET`、`PUT /api/config/sso/scim` | 读取或更新 SCIM v2 开关、资料与权限同步、映射规则及 IP 白名单 | `enabled`、`allow_profile_sync`、`allow_access_sync`、`role_mappings`、`ip_allowlist`、`ip_group_ids`、`change_reason` |
 | `POST`、`DELETE /api/config/sso/scim/token` | 生成（轮换）或吊销 SCIM v2 访问令牌 | `change_reason` |
 | `GET`、`POST`、`DELETE /api/admin/users/{user_id}/oidc-binding` | 查看、邀请或解除企业身份绑定 | 创建邀请时填写 `revision` |
 
