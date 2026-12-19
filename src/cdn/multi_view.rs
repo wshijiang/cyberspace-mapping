@@ -152,9 +152,26 @@ async fn schedule_round(
         let scope_name: String = scope_row.get("name");
         let owner_id: i32 = scope_row.get("owner_id");
         let revision: i64 = scope_row.get("revision");
+        let scope_config: Value = scope_row.get("config");
 
         let candidates = select_candidate_domains(es, &index, scope_id, domain_limit).await?;
         if candidates.is_empty() {
+            continue;
+        }
+
+        let tx = client.transaction().await.map_err(|e| e.to_string())?;
+        let allowed: Vec<String> = tx
+            .query(
+                "SELECT d FROM domain_scope_allowed_names($2, $1::TEXT[]) d",
+                &[&candidates, &scope_config],
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if allowed.is_empty() {
+            tx.commit().await.map_err(|e| e.to_string())?;
             continue;
         }
 
@@ -170,11 +187,10 @@ async fn schedule_round(
             },
             "cdn_multi_view": {
                 "client_subnets": cfg.client_subnets,
-                "domains": candidates.len()
+                "domains": allowed.len()
             }
         });
 
-        let tx = client.transaction().await.map_err(|e| e.to_string())?;
         let task_id = Uuid::now_v7().to_string();
         let db_id: i32 = tx
             .query_one(
@@ -186,7 +202,7 @@ async fn schedule_round(
                 &[
                     &owner_id,
                     &task_id,
-                    &candidates,
+                    &allowed,
                     &CDN_PROBE_PROFILE,
                     &plan,
                     &resolvers,
@@ -206,7 +222,7 @@ async fn schedule_round(
         .map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT INTO domain_scope_task (task_id, scope_id, stage, domains) VALUES ($1, $2, 'cdn_probe', $3)",
-            &[&db_id, &scope_id, &candidates],
+            &[&db_id, &scope_id, &allowed],
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -215,7 +231,7 @@ async fn schedule_round(
             event = "CdnMultiViewTaskScheduled",
             scope_id = %scope_id,
             task_id = %task_id,
-            domains = candidates.len(),
+            domains = allowed.len(),
             subnets = cfg.client_subnets.len()
         );
     }
@@ -257,12 +273,13 @@ async fn select_candidate_domains(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut seen = BTreeSet::new();
     let mut domains = Vec::new();
     for hit in hits {
         let Some(src) = hit.get("_source") else {
             continue;
         };
-        let Some(domain) = src.get("domain").and_then(Value::as_str) else {
+        let Some(raw_domain) = src.get("domain").and_then(Value::as_str) else {
             continue;
         };
         let status = src.pointer("/cdn/status").and_then(Value::as_str);
@@ -270,11 +287,20 @@ async fn select_candidate_domains(
             .get("addresses")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        if matches!(status, Some("suspected" | "likely")) || addr_count >= 2 {
-            domains.push(domain.to_owned());
+        if (matches!(status, Some("suspected" | "likely")) || addr_count >= 2)
+            && let Some(clean) = sanitize_probe_domain(raw_domain)
+            && seen.insert(clean.clone())
+        {
+            domains.push(clean);
         }
     }
     Ok(domains)
+}
+
+/// Only allow canonical, scanner-valid DNS hostnames (rejects underscores, wildcards,
+/// escaped octets, single-label names, and oversized labels).
+fn sanitize_probe_domain(raw: &str) -> Option<String> {
+    crate::dns::canonical_scan_domain(raw).ok()
 }
 
 async fn reconcile_completed(
@@ -420,4 +446,31 @@ async fn fetch_probe_observations(
         }
     }
     Ok(agg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_probe_domain;
+
+    #[test]
+    fn sanitize_probe_domain_rejects_special_dns_names() {
+        assert_eq!(
+            sanitize_probe_domain("WWW.Example.COM.").as_deref(),
+            Some("www.example.com")
+        );
+        for invalid in [
+            "_dmarc.example.com",
+            "_sip._tcp.example.com",
+            "*.example.com",
+            "\\032space.example.com",
+            "localhost",
+            "-bad.example.com",
+            "a..example.com",
+        ] {
+            assert!(
+                sanitize_probe_domain(invalid).is_none(),
+                "expected {invalid} to be rejected"
+            );
+        }
+    }
 }
