@@ -130,7 +130,9 @@ pub(super) async fn change_activation(
     context: &AuditContext,
 ) -> Result<Value> {
     if revision.expected_revision < 1 || !optional_text(&revision.change_reason, 500) {
-        return Err(ApiError::bad("请提供有效的草稿修订号，变更原因最多 500 字节"));
+        return Err(ApiError::bad(
+            "请提供有效的草稿修订号，变更原因最多 500 字节",
+        ));
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
@@ -462,7 +464,9 @@ pub(super) async fn revoke_issuer(
     context: &AuditContext,
 ) -> Result<Value> {
     if super::https_url(issuer).is_none() || !optional_text(reason, 500) {
-        return Err(ApiError::bad("请填写有效的签发者地址，变更原因最多 500 字节"));
+        return Err(ApiError::bad(
+            "请填写有效的签发者地址，变更原因最多 500 字节",
+        ));
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
