@@ -54,11 +54,27 @@ pub(super) fn invalid_invitation() -> ApiError {
     )
 }
 
+fn invitation_mail(link: &str) -> crate::mail_template::RenderedMailTemplate {
+    crate::mail_template::RenderedMailTemplate {
+        subject: "Cyberspace Mapping 注册邀请".into(),
+        text_body: format!(
+            "您已被邀请注册 Cyberspace Mapping。\n\n请在 15 分钟内点击以下链接完成注册：\n{link}\n\n此链接只能使用一次。若非您本人预期，请忽略此邮件。"
+        ),
+        html_body: format!(
+            "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><style>body{{margin:0;padding:24px;background:#f3f4f6;color:#1f2937;font-family:Arial,sans-serif}}.card{{max-width:600px;margin:0 auto;padding:32px;background:#ffffff;border-radius:12px}}.title{{margin:0 0 16px;color:#111827;font-size:24px}}.detail{{margin:8px 0;color:#4b5563}}.footer{{margin-top:24px;color:#9ca3af;font-size:12px}}</style></head><body><div class=\"card\"><h1 class=\"title\">注册邀请</h1><p>您已被邀请注册 Cyberspace Mapping。</p><p class=\"detail\">请在 15 分钟内点击下方链接完成注册：</p><p><a href=\"{link}\">{link}</a></p><p class=\"footer\">此链接只能使用一次。若非您本人预期，请忽略此邮件。</p></div></body></html>"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn invite(
     pool: &Pool,
     provider: &Provider,
     email: &str,
     expected_revision: i64,
+    send_email: bool,
+    encryption_key: &str,
+    network_proxy: &crate::network_proxy::GlobalProxyState,
     caller: Actor<'_>,
     context: &AuditContext,
 ) -> Result<Value> {
@@ -107,10 +123,58 @@ pub(super) async fn invite(
     )
     .await?;
     tx.commit().await?;
+    drop(client);
+    let link = format!(
+        "{}/login?oidc_registration={id}",
+        active.candidate.settings.web_origin
+    );
+    if send_email
+        && let Err(error) = crate::mail_template::send_rendered_mail(
+            pool,
+            encryption_key,
+            &email,
+            invitation_mail(&link),
+            crate::admin::MailRetryPolicy::Interactive,
+            network_proxy,
+        )
+        .await
+    {
+        tracing::warn!(event = "SsoRegistrationInvitationEmailFailed", error = %error);
+        if let Ok(client) = pool.get().await {
+            let _ = client
+                .execute(
+                    "UPDATE oidc_registration_invitation SET expires_at=NOW() WHERE id=$1",
+                    &[&id],
+                )
+                .await;
+        }
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "email_delivery_failed",
+            "邀请邮件发送失败，请确认已配置 SMTP 邮件服务后重试",
+        ));
+    }
     Ok(json!({
-        "link":format!("{}/login?oidc_registration={id}",active.candidate.settings.web_origin),
-        "expires_in":900,
+        "link": link,
+        "expires_in": 900,
+        "email_sent": send_email,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invitation_mail_contains_link_and_single_use_notice() {
+        let link = "https://console.example.com/login?oidc_registration=fixture";
+        let mail = invitation_mail(link);
+        assert!(mail.subject.contains("注册邀请"));
+        assert!(mail.text_body.contains(link));
+        assert!(mail.text_body.contains("只能使用一次"));
+        assert!(mail.html_body.contains(&format!("href=\"{link}\"")));
+        assert!(mail.html_body.contains("只能使用一次"));
+    }
 }
 
 pub(super) async fn check_invitation(

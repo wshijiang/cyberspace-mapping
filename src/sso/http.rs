@@ -269,6 +269,8 @@ async fn pilot_status(
 struct RegistrationInvitationInput {
     email: String,
     active_revision: i64,
+    #[serde(default)]
+    send_email: bool,
 }
 
 async fn registration_invite(
@@ -277,6 +279,8 @@ async fn registration_invite(
     provider: web::Data<Provider>,
     user: UserBaseI,
     session: UserSession,
+    config: web::Data<ServerConfig>,
+    network_proxy: web::Data<crate::network_proxy::GlobalProxyState>,
     input: web::Json<RegistrationInvitationInput>,
 ) -> HttpResponse {
     response(
@@ -286,6 +290,9 @@ async fn registration_invite(
             &provider,
             &input.email,
             input.active_revision,
+            input.send_email,
+            &config.encrypt_key,
+            &network_proxy,
             Actor::Admin(&user, &session),
             &AuditContext::from_request(&req),
         )

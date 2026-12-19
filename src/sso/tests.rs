@@ -477,6 +477,9 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         &provider,
         "invite@example.invalid",
         3,
+        false,
+        &key,
+        &crate::network_proxy::GlobalProxyState::system(),
         Actor::Admin(&admin, &session),
         &context,
     )
