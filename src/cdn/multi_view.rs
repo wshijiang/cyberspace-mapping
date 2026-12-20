@@ -1,4 +1,5 @@
 //! P2 multi-view DNS (ECS) scheduler and reconciler for domain CDN dispersion detection.
+use super::rebuild::check_bulk_update_response;
 use super::{active_matcher, compute_geo_dispersion, infer_domain_with_dispersion, settings};
 use crate::elasticsearch::ElasticsearchService;
 use crate::maxmind::MaxMindState;
@@ -363,8 +364,18 @@ async fn reconcile_completed(
                     );
                     bulk.push('\n');
                 }
-                if !bulk.is_empty() {
-                    let _ = es.raw_bulk(&bulk).await?;
+                if let Err(error) = es
+                    .raw_bulk(&bulk)
+                    .await
+                    .and_then(|response| check_bulk_update_response(&response, obs_map.len()))
+                {
+                    warn!(
+                        event = "CdnMultiViewTaskReconcileFailed",
+                        scope_id = %scope_id,
+                        task_id = %public_task_id,
+                        %error
+                    );
+                    continue;
                 }
                 info!(
                     event = "CdnMultiViewTaskReconciled",

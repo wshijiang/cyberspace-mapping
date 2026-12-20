@@ -7,7 +7,7 @@ use deadpool_postgres::{GenericClient, Pool, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize)]
@@ -237,7 +237,40 @@ pub(crate) async fn initialize(pool: &Pool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     drop(client);
-    refresh_matcher(pool, true).await?;
+    initialize_matcher(pool).await?;
+    Ok(())
+}
+
+async fn initialize_matcher(pool: &Pool) -> Result<(), String> {
+    let mut client = pool.get().await.map_err(|error| error.to_string())?;
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|error| error.to_string())?;
+    let revision = locked_revision(&tx).await?;
+    let first_upgrade = tx
+        .execute(
+            "UPDATE cdn_matcher_revision SET official_feed_precedence_applied = TRUE \
+             WHERE singleton AND NOT official_feed_precedence_applied",
+            &[],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        != 0;
+    let mut matcher = compile_from_db(&tx, revision).await?;
+    if first_upgrade {
+        // Reconcile materialized evidence written when official feeds were additive.
+        let old = compile_matcher(&tx, revision, false).await?;
+        let selectors = old.changed_selectors(&matcher);
+        if !selectors.is_empty() {
+            let revision = bump_revision(&tx).await?;
+            enqueue_diff_jobs(&tx, revision, selectors).await?;
+            matcher.range_revision = revision;
+            matcher.rule_revision = revision;
+        }
+    }
+    tx.commit().await.map_err(|error| error.to_string())?;
+    install_matcher(Arc::new(matcher));
     Ok(())
 }
 
@@ -284,19 +317,68 @@ pub(crate) async fn refresh_matcher(pool: &Pool, force: bool) -> Result<(), Stri
 }
 
 async fn publish_matcher(tx: Transaction<'_>, old: Arc<CdnMatcher>) -> Result<(), String> {
-    let revision: i64 = tx
-        .query_one("UPDATE cdn_matcher_revision SET revision = revision + 1 WHERE singleton RETURNING revision", &[])
-        .await
-        .map_err(|error| error.to_string())?
-        .get(0);
+    let revision = bump_revision(&tx).await?;
     let new = Arc::new(compile_from_db(&tx, revision).await?);
-    enqueue_diff_jobs(&tx, &old, &new).await?;
+    enqueue_diff_jobs(&tx, revision, old.changed_selectors(&new)).await?;
     tx.commit().await.map_err(|error| error.to_string())?;
     install_matcher(new);
     Ok(())
 }
 
+async fn bump_revision(tx: &Transaction<'_>) -> Result<i64, String> {
+    tx
+        .query_one("UPDATE cdn_matcher_revision SET revision = revision + 1 WHERE singleton RETURNING revision", &[])
+        .await
+        .map(|row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
 async fn compile_from_db(client: &impl GenericClient, revision: i64) -> Result<CdnMatcher, String> {
+    compile_matcher(client, revision, true).await
+}
+
+fn load_dataset_rules(source: &str, content: &[u8], apply_precedence: bool) -> Vec<RuleDef> {
+    let Ok(mut rules) = serde_json::from_slice::<Vec<RuleDef>>(content) else {
+        return Vec::new();
+    };
+    if !apply_precedence {
+        return rules;
+    }
+    for rule in &mut rules {
+        let (snapshot, ipv6) = match (source, rule.id.as_str(), rule.provider.as_str()) {
+            ("cloudflare_ipv4", "cloudflare_ipv4", "cloudflare") => {
+                ("cloudflare-ipv4-official", Some(false))
+            }
+            ("cloudflare_ipv6", "cloudflare_ipv6", "cloudflare") => {
+                ("cloudflare-ipv6-official", Some(true))
+            }
+            ("aws_ip_ranges", "aws-cloudfront-feed", "cloudfront") => {
+                ("cloudfront-ip-snapshot", None)
+            }
+            ("fastly_ips", "fastly-feed", "fastly") => ("fastly-ip-snapshot", None),
+            _ => continue,
+        };
+        if rule.enabled
+            && rule.signal == CdnSignal::IpRange
+            && rule.override_rule_id.is_none()
+            && !rule.values.is_empty()
+            && rule.values.iter().all(|value| {
+                value.parse::<ipnet::IpNet>().is_ok_and(|net| {
+                    ipv6.is_none_or(|expected| matches!(net, ipnet::IpNet::V6(_)) == expected)
+                })
+            })
+        {
+            rule.override_rule_id = Some(snapshot.to_owned());
+        }
+    }
+    rules
+}
+
+async fn compile_matcher(
+    client: &impl GenericClient,
+    revision: i64,
+    apply_precedence: bool,
+) -> Result<CdnMatcher, String> {
     let mut providers: Vec<ProviderDef> = builtin_providers();
     let provider_rows = client
         .query(
@@ -328,16 +410,15 @@ async fn compile_from_db(client: &impl GenericClient, revision: i64) -> Result<C
     // Load active official/uploaded datasets and supersede corresponding builtin IP-range rules.
     let dataset_rows = client
         .query(
-            "SELECT content FROM cdn_dataset WHERE status = 'active' ORDER BY id ASC",
+            "SELECT source, content FROM cdn_dataset WHERE status = 'active' ORDER BY id ASC",
             &[],
         )
         .await
         .map_err(|e| e.to_string())?;
     for row in dataset_rows {
+        let source: String = row.get("source");
         let content: Vec<u8> = row.get("content");
-        if let Ok(dataset_rules) = serde_json::from_slice::<Vec<RuleDef>>(&content) {
-            rules.extend(dataset_rules);
-        }
+        rules.extend(load_dataset_rules(&source, &content, apply_precedence));
     }
 
     // Load custom rules (enabled overrides or additions).
@@ -553,7 +634,7 @@ pub(crate) async fn list_rules(pool: &Pool) -> Result<Vec<CustomRuleRecord>, Str
 
 pub(crate) async fn list_all_rules(pool: &Pool) -> Result<Vec<UnifiedRuleView>, String> {
     let custom_rules = list_rules(pool).await?;
-    let disabled_ids: std::collections::HashSet<String> = custom_rules
+    let mut disabled_ids: HashSet<String> = custom_rules
         .iter()
         .filter(|r| r.enabled)
         .filter_map(|r| r.override_rule_id.as_deref())
@@ -610,39 +691,47 @@ pub(crate) async fn list_all_rules(pool: &Pool) -> Result<Vec<UnifiedRuleView>, 
         )
         .await
         .map_err(|e| e.to_string())?;
+    let mut dataset_rules = Vec::new();
     for row in dataset_rows {
         let ds_source: String = row.get("source");
         let content: Vec<u8> = row.get("content");
-        if let Ok(dataset_rules) = serde_json::from_slice::<Vec<RuleDef>>(&content) {
-            for r in dataset_rules {
-                let disabled_by_override = disabled_ids.contains(&r.id);
-                let kind = provider_map
-                    .get(&r.provider)
-                    .map_or(r.kind.as_str(), |p| p.kind.as_str())
-                    .to_owned();
-                let value_count = r.values.len();
-                out.push(UnifiedRuleView {
-                    id: r.id,
-                    custom_id: None,
-                    provider_id: r.provider,
-                    kind,
-                    signal: r.signal.as_str().to_owned(),
-                    strength: r.strength.as_str().to_owned(),
-                    dedicated: r.dedicated,
-                    values: r.values,
-                    value_count,
-                    source: "official_feed".to_owned(),
-                    override_rule_id: r.override_rule_id,
-                    enabled: r.enabled && !disabled_by_override,
-                    disabled_by_override,
-                    note: if r.note.is_empty() {
-                        format!("dataset:{ds_source}")
-                    } else {
-                        r.note
-                    },
-                });
+        for rule in load_dataset_rules(&ds_source, &content, true) {
+            if rule.enabled
+                && let Some(target) = rule.override_rule_id.as_deref()
+                && !target.trim().is_empty()
+            {
+                disabled_ids.insert(target.trim().to_owned());
             }
+            dataset_rules.push((ds_source.clone(), rule));
         }
+    }
+    for (ds_source, r) in dataset_rules {
+        let disabled_by_override = disabled_ids.contains(&r.id);
+        let kind = provider_map
+            .get(&r.provider)
+            .map_or(r.kind.as_str(), |p| p.kind.as_str())
+            .to_owned();
+        let value_count = r.values.len();
+        out.push(UnifiedRuleView {
+            id: r.id,
+            custom_id: None,
+            provider_id: r.provider,
+            kind,
+            signal: r.signal.as_str().to_owned(),
+            strength: r.strength.as_str().to_owned(),
+            dedicated: r.dedicated,
+            values: r.values,
+            value_count,
+            source: "official_feed".to_owned(),
+            override_rule_id: r.override_rule_id,
+            enabled: r.enabled && !disabled_by_override,
+            disabled_by_override,
+            note: if r.note.is_empty() {
+                format!("dataset:{ds_source}")
+            } else {
+                r.note
+            },
+        });
     }
 
     // 3. Built-in CDN rules (IP ranges, ASN, CNAME, TLS, headers).
@@ -1068,13 +1157,13 @@ pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<bool, String> {
 
 async fn enqueue_diff_jobs(
     client: &impl GenericClient,
-    old_matcher: &CdnMatcher,
-    new_matcher: &CdnMatcher,
+    revision: i64,
+    selectors: BTreeSet<RebuildSelector>,
 ) -> Result<(), String> {
     let mut endpoints = Vec::new();
     let mut domains = Vec::new();
     let mut networks = Vec::new();
-    for selector in old_matcher.changed_selectors(new_matcher) {
+    for selector in selectors {
         match selector {
             RebuildSelector::Ip(cidr) => networks.push(
                 cidr.parse()
@@ -1089,14 +1178,8 @@ async fn enqueue_diff_jobs(
         endpoints.push(selector.clone());
         domains.push(selector);
     }
-    insert_job(
-        client,
-        new_matcher.rule_revision,
-        "current_endpoint",
-        &endpoints,
-    )
-    .await?;
-    insert_job(client, new_matcher.rule_revision, "domain_asset", &domains).await?;
+    insert_job(client, revision, "current_endpoint", &endpoints).await?;
+    insert_job(client, revision, "domain_asset", &domains).await?;
     Ok(())
 }
 
@@ -1113,4 +1196,157 @@ async fn insert_job(
         ).await.map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdn::feeds::{parse_aws_cloudfront, parse_fastly_json, parse_plain_cidrs};
+
+    #[test]
+    fn official_feeds_replace_only_their_own_builtin_ranges() {
+        let rules = parse_plain_cidrs(
+            "173.245.48.0/21\n192.0.2.0/24",
+            "cloudflare_ipv4",
+            "cloudflare",
+            CdnKind::Cdn,
+        )
+        .unwrap();
+        let content = serde_json::to_vec(&rules).unwrap();
+        let compile = |source, apply_precedence| {
+            let mut rules = builtin_rules();
+            rules.extend(load_dataset_rules(source, &content, apply_precedence));
+            CdnMatcher::compile(&builtin_providers(), &rules, 1, 1)
+        };
+        let old = compile("cloudflare_ipv4", false);
+        let new = compile("cloudflare_ipv4", true);
+        let removed = "173.245.56.2".parse().unwrap();
+        assert!(old.match_ip(removed).is_some());
+        assert!(new.match_ip(removed).is_none());
+        assert!(compile("manual_upload", true).match_ip(removed).is_some());
+        assert_eq!(
+            new.match_ip("173.245.48.1".parse().unwrap()).unwrap().id,
+            "cloudflare_ipv4"
+        );
+        assert_eq!(
+            new.match_ip("2400:cb00::1".parse().unwrap()).unwrap().id,
+            "cloudflare-ipv6-official"
+        );
+        assert!(!new.match_asn(13335).is_empty());
+        assert!(
+            old.changed_selectors(&new)
+                .contains(&RebuildSelector::Ip("173.245.48.0/20".into()))
+        );
+        assert!(
+            new.changed_selectors(&compile("cloudflare_ipv4", true))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn existing_fastly_and_cloudfront_feeds_supersede_their_snapshots() {
+        let datasets = [
+            (
+                "fastly_ips",
+                parse_fastly_json(br#"{"addresses":["192.0.2.0/24"]}"#).unwrap(),
+                "23.235.32.1",
+            ),
+            (
+                "aws_ip_ranges",
+                parse_aws_cloudfront(
+                    br#"{"prefixes":[{"ip_prefix":"192.0.2.0/24","service":"CLOUDFRONT"}]}"#,
+                )
+                .unwrap(),
+                "13.32.0.1",
+            ),
+        ];
+        for (source, dataset, removed) in datasets {
+            let removed = removed.parse().unwrap();
+            let content = serde_json::to_vec(&dataset).unwrap();
+            let mut rules = builtin_rules();
+            rules.extend(load_dataset_rules(source, &content, true));
+            let matcher = CdnMatcher::compile(&builtin_providers(), &rules, 1, 1);
+            assert!(CdnMatcher::builtin().match_ip(removed).is_some());
+            assert!(matcher.match_ip(removed).is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CDN_TEST_DATABASE_URL with permission to create a disposable schema"]
+    async fn upgrades_existing_feeds_once_without_a_full_rebuild() {
+        let mut pg: tokio_postgres::Config = std::env::var("CDN_TEST_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let schema = format!("cdn_test_{}", uuid::Uuid::new_v4().simple());
+        pg.options(format!("-c search_path={schema}"));
+        let pool = Pool::builder(deadpool_postgres::Manager::new(pg, tokio_postgres::NoTls))
+            .max_size(4)
+            .build()
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        client
+            .batch_execute(include_str!(
+                "../../source/database/migrate_cdn_identification.sql"
+            ))
+            .await
+            .unwrap();
+        let rules = parse_plain_cidrs(
+            "173.245.48.0/21",
+            "cloudflare_ipv4",
+            "cloudflare",
+            CdnKind::Cdn,
+        )
+        .unwrap();
+        let (dataset, _) = stage_dataset(&pool, "cloudflare_ipv4", &rules, false, 0.5, None)
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE cdn_dataset SET status = 'active' WHERE id = $1",
+                &[&dataset.id],
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            initialize_matcher(&pool).await.unwrap();
+        }
+        let (_, activated) = stage_dataset(&pool, "cloudflare_ipv4", &rules, true, 0.5, None)
+            .await
+            .unwrap();
+        assert!(!activated);
+        let jobs = client
+            .query(
+                "SELECT target, revision, selectors FROM cdn_revision_job ORDER BY target",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 2);
+        let retired_ip: std::net::IpAddr = "173.245.56.1".parse().unwrap();
+        for (job, target) in jobs.iter().zip(["current_endpoint", "domain_asset"]) {
+            assert_eq!(job.get::<_, &str>("target"), target);
+            assert_eq!(job.get::<_, i64>("revision"), 2);
+            let selectors: Vec<RebuildSelector> =
+                serde_json::from_value(job.get("selectors")).unwrap();
+            assert!(
+                selectors
+                    .iter()
+                    .all(|selector| matches!(selector, RebuildSelector::Ip(_)))
+            );
+            assert!(selectors.iter().any(|selector| match selector {
+                RebuildSelector::Ip(cidr) =>
+                    cidr.parse::<ipnet::IpNet>().unwrap().contains(&retired_ip),
+                _ => false,
+            }));
+        }
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
 }

@@ -92,7 +92,12 @@ fn score_inference(
     let mut ip_provider: Option<String> = None;
     for e in &evidence {
         all_signals.insert(e.signal.as_str().to_owned());
-        let bucket = buckets.entry(e.provider.clone()).or_default();
+        let bucket = buckets
+            .entry(e.provider.clone())
+            .or_insert_with(|| ProviderBucket {
+                best_rank: e.signal.tie_break_rank(),
+                ..ProviderBucket::default()
+            });
         bucket.kind = Some(e.kind);
         let entry = bucket.signals.entry(e.signal).or_insert(e.strength);
         if e.strength > *entry {
@@ -739,6 +744,31 @@ mod tests {
     use super::*;
     use crate::web_detection::{Technology, WebEvidence};
     use serde::Deserialize;
+
+    #[test]
+    fn equal_scores_prefer_asn_over_tls_evidence() {
+        let evidence = |provider: &str, signal| CdnEvidence {
+            provider: provider.into(),
+            kind: CdnKind::Cdn,
+            signal,
+            strength: EvidenceStrength::Strong,
+            rule_id: String::new(),
+            field_path: String::new(),
+            excerpt: String::new(),
+        };
+        let result = score_inference(
+            vec![
+                evidence("a-tls", CdnSignal::TlsName),
+                evidence("z-asn", CdnSignal::Asn),
+            ],
+            &BTreeSet::new(),
+            false,
+            &CdnMatcher::builtin(),
+            0,
+        );
+        assert_eq!(result.provider.as_deref(), Some("z-asn"));
+        assert_eq!(result.providers, ["z-asn", "a-tls"]);
+    }
 
     #[derive(Deserialize)]
     struct Fixture {

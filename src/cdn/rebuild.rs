@@ -523,15 +523,17 @@ fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: Value) {
     }
 }
 
-fn check_bulk_update_response(response: &Value, expected: usize) -> Result<(), String> {
+pub(super) fn check_bulk_update_response(response: &Value, expected: usize) -> Result<(), String> {
     let items = response
         .get("items")
         .and_then(Value::as_array)
-        .ok_or_else(|| "CDN rebuild bulk response missing items".to_owned())?;
+        .ok_or_else(|| "CDN bulk update response missing items".to_owned())?;
     let mut failures = Vec::new();
     for item in items {
         let Some(update) = item.get("update") else {
-            failures.push("missing update result".to_owned());
+            if failures.len() < 3 {
+                failures.push("missing update result".to_owned());
+            }
             continue;
         };
         let status = update.get("status").and_then(Value::as_u64);
@@ -560,7 +562,7 @@ fn check_bulk_update_response(response: &Value, expected: usize) -> Result<(), S
     }
     if !failures.is_empty() || items.len() != expected {
         return Err(format!(
-            "CDN rebuild bulk update failed (expected={}, items={}): {}",
+            "CDN bulk update failed (expected={}, items={}): {}",
             expected,
             items.len(),
             failures.join("; ")
@@ -899,6 +901,7 @@ mod tests {
         let blocked = json!({
             "errors": true,
             "items": [
+                {"update": {"status": 200}},
                 {
                     "update": {
                         "status": 429,
@@ -910,8 +913,13 @@ mod tests {
                 }
             ]
         });
-        let err = check_bulk_update_response(&blocked, 1).unwrap_err();
+        let err = check_bulk_update_response(&blocked, 2).unwrap_err();
         assert!(err.contains("429"));
         assert!(err.contains("cluster_block_exception"));
+        assert!(check_bulk_update_response(&ok, 3).is_err());
+        assert!(check_bulk_update_response(
+            &json!({"items": [{"update": {"status": 404, "error": {"type": "index_not_found_exception"}}}]}),
+            1,
+        ).is_err());
     }
 }

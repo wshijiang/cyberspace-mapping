@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS cdn_matcher_revision (
   revision BIGINT NOT NULL
 );
 
+ALTER TABLE cdn_matcher_revision
+  ADD COLUMN IF NOT EXISTS official_feed_precedence_applied BOOLEAN NOT NULL DEFAULT FALSE;
+
 INSERT INTO cdn_matcher_revision (singleton, revision)
 SELECT TRUE, 1 + GREATEST(
   COALESCE((SELECT MAX(id) FROM cdn_dataset), 0),
