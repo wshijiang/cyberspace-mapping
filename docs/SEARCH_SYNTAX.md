@@ -665,9 +665,13 @@ Content-Type: application/json
 ```
 
 `group_by` 必填，可选 `service`（识别服务）、`port`（端口号）、`protocol`（传输协议）、
-`country`（国家／地区代码）、`tech`（技术栈 ID）。端口分组按端口号合并，TCP 和 UDP 端点分别
-计入端点总数。技术栈按 ID 统计使用该技术的端点数。同一端点在每个技术分组中最多计一次，
-可计入多个技术分组。没有已识别技术的端点计入 `missing_count`。
+`country`（国家／地区代码）、`asn`（自治系统编号）、`tech`（技术栈 ID）和
+`cdn_provider`（CDN 厂商）。端口分组按端口号合并，TCP 和 UDP 端点分别计入端点总数。
+技术栈按 ID 统计使用该技术的端点数。同一端点在每个技术分组中最多计一次，可计入多个技术分组。
+没有已识别技术的端点计入 `missing_count`。
+
+用 `cdn.is_cdn = true` 筛选 CDN 端点后，可以按 `asn` 分组。每组可返回 `isp`，取该组匹配
+端点中最常见的非空运营商名称。缺少 ASN 的端点计入 `missing_count`。
 
 ```json
 {
