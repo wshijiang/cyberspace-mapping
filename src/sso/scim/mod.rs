@@ -864,7 +864,7 @@ async fn write_admin_ignored_audit(
     reason_code: &str,
     operation: &str,
 ) -> Result<(), ScimError> {
-    let mut event = AuditEvent::system("user_security", "scim.user_ignored", "ignored")
+    let mut event = AuditEvent::system("user_security", "scim.user_ignored", "denied")
         .resource("user", user_id.to_string());
     event.reason_code = Some(reason_code.to_owned());
     event.metadata = json!({ "operation": operation });
@@ -1367,8 +1367,7 @@ async fn replace_user(
             changes.active = FieldChange::Set(patch::parse_bool(v).map_err(ScimError::bad)?);
         }
         if let Some(v) = obj.get("roles") {
-            changes.roles =
-                FieldChange::Set(access::extract_string_values(v).map_err(ScimError::bad)?);
+            changes.roles = patch::replace_roles(v).map_err(ScimError::bad)?;
         }
         if let Some(v) = obj.get("entitlements") {
             changes.entitlements =

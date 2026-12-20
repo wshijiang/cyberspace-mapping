@@ -2,13 +2,13 @@
 use std::collections::BTreeSet;
 
 use deadpool_postgres::Transaction;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio_postgres::Row;
 
 use super::config::RoleMapping;
 use super::patch::FieldChange;
 use crate::access::{ADMIN, AUDITOR, Permission, Policy, READ_ONLY, USER, apply_scim_access};
-use crate::audit::{self, AuditContext, AuditEvent};
+use crate::audit::AuditContext;
 
 pub(super) fn role_label(role: i32) -> &'static str {
     match role {
@@ -318,13 +318,14 @@ pub(super) async fn reconcile_group_access(
         };
         let current_role: i32 = row.get("role");
         if current_role == ADMIN {
-            let mut event = AuditEvent::system("user_security", "scim.user_ignored", "ignored")
-                .resource("user", user_id.to_string());
-            event.reason_code = Some("scim_admin_access_ignored".to_owned());
-            event.metadata = json!({ "operation": "group_access_sync" });
-            audit::write(tx, audit_ctx, &event)
-                .await
-                .map_err(|_| super::ScimError::unavailable("Failed to write audit log"))?;
+            super::write_admin_ignored_audit(
+                tx,
+                audit_ctx,
+                user_id,
+                "scim_admin_access_ignored",
+                "group_access_sync",
+            )
+            .await?;
             continue;
         }
         let current_policy: Option<Policy> = row

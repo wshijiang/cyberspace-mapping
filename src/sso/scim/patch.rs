@@ -154,13 +154,7 @@ fn apply_object(
                 Some(email) => changes.email = FieldChange::Set(email),
                 None => changes.email = FieldChange::Clear,
             },
-            "roles" => {
-                if op == "remove" {
-                    changes.roles = FieldChange::Clear;
-                } else {
-                    changes.roles = FieldChange::Set(super::access::extract_string_values(val)?);
-                }
-            }
+            "roles" => apply_roles(&mut changes.roles, op, Some(val))?,
             "entitlements" => {
                 if op == "remove" {
                     changes.entitlements = FieldChange::Clear;
@@ -171,6 +165,31 @@ fn apply_object(
             }
             // Ignore unmapped standard SCIM attributes (name, displayName, title, extensions, etc.).
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn replace_roles(value: &Value) -> Result<FieldChange<Vec<String>>, &'static str> {
+    let roles = super::access::extract_string_values(value)?;
+    if roles.is_empty() {
+        Ok(FieldChange::Clear)
+    } else {
+        Ok(FieldChange::Set(roles))
+    }
+}
+
+fn apply_roles(
+    target: &mut FieldChange<Vec<String>>,
+    op: &str,
+    value: Option<&Value>,
+) -> Result<(), &'static str> {
+    if op == "remove" {
+        *target = FieldChange::Clear;
+    } else {
+        let change = replace_roles(value.ok_or("Missing value for roles patch operation")?)?;
+        if op != "add" || change != FieldChange::Clear {
+            *target = change;
         }
     }
     Ok(())
@@ -245,16 +264,7 @@ pub(super) fn parse(body: &[u8]) -> Result<PatchChanges, &'static str> {
                         }
                     }
                 } else if lower == "roles" || lower == "roles.value" {
-                    if op == "remove" {
-                        changes.roles = FieldChange::Clear;
-                    } else {
-                        let val = operation
-                            .value
-                            .as_ref()
-                            .ok_or("Missing value for roles patch operation")?;
-                        changes.roles =
-                            FieldChange::Set(super::access::extract_string_values(val)?);
-                    }
+                    apply_roles(&mut changes.roles, &op, operation.value.as_ref())?;
                 } else if lower == "entitlements" || lower == "entitlements.value" {
                     if op == "remove" {
                         changes.entitlements = FieldChange::Clear;
@@ -326,6 +336,19 @@ mod tests {
             changes.entitlements,
             FieldChange::Set(vec!["read_results".into(), "create_scan".into()])
         );
+    }
+
+    #[test]
+    fn empty_role_replacements_clear_roles_but_empty_additions_do_not() {
+        for operation in [
+            json!({ "op": "replace", "path": "roles", "value": [] }),
+            json!({ "op": "replace", "value": { "roles": [] } }),
+        ] {
+            let payload =
+                json!({ "Operations": [operation, { "op": "add", "path": "roles", "value": [] }] });
+            let changes = parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+            assert_eq!(changes.roles, FieldChange::Clear);
+        }
     }
 
     #[test]

@@ -679,7 +679,14 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
 async fn scim_v2_provisioning_allowlist_and_admin_protection() {
     const PASSWORD: &str = "fixture-password";
     const SECRET: &str = "fixture-client-secret";
-    let key = openssl::base64::encode_block(&[17; 32]);
+    let raw_key = [17; 32];
+    let key = openssl::base64::encode_block(&raw_key);
+    let totp_secret = [39; 20];
+    let (mut encrypted_totp, tag, ciphertext) =
+        crate::identity::encrypt_data(&totp_secret, &raw_key).unwrap();
+    encrypted_totp.extend(tag);
+    encrypted_totp.extend(ciphertext);
+    let encrypted_totp = openssl::base64::encode_block(&encrypted_totp);
     let mut config: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
         .unwrap()
         .parse()
@@ -717,9 +724,9 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
     client
         .execute(
             "INSERT INTO users(id,username,password,role,email,enable_2fa,totp_secret)
-         VALUES(1,'scim-admin',$1,1,'admin@example.invalid',TRUE,'fixture'),
+         VALUES(1,'scim-admin',$1,1,'admin@example.invalid',TRUE,$2),
                (2,'scim-member',$1,2,'member@example.invalid',FALSE,NULL)",
-            &[&password_hash],
+            &[&password_hash, &encrypted_totp],
         )
         .await
         .unwrap();
@@ -842,10 +849,13 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
     .await;
     assert_eq!(no_step_up.status(), StatusCode::FORBIDDEN);
 
+    let totp = crate::account_security::build_totp(&totp_secret, None).unwrap();
     let verified = http_test::call_service(
         &app,
         admin(http_test::TestRequest::post().uri("/api/user/security/verify"))
-            .set_json(json!({"purpose":"sso_configuration", "password":PASSWORD}))
+            .set_json(
+                json!({"purpose":"sso_configuration", "totp":totp.generate_current().to_string()}),
+            )
             .to_request(),
     )
     .await;
@@ -1167,7 +1177,7 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
     assert!(admin_row.get::<_, bool>("kept"));
     let ignored_count: i64 = client
         .query_one(
-            "SELECT COUNT(*) FROM audit_event WHERE action='scim.user_ignored'",
+            "SELECT COUNT(*) FROM audit_event WHERE action='scim.user_ignored' AND outcome='denied'",
             &[],
         )
         .await
@@ -1280,6 +1290,54 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
         .unwrap()
         .get(0);
     assert!(!carol_session_enabled);
+
+    let carol_uri = format!("/api/scim/v2/Users/{carol_id}");
+    for (index, clear_roles) in [
+        http_test::TestRequest::put()
+            .uri(&carol_uri)
+            .set_json(json!({ "roles": [] })),
+        http_test::TestRequest::patch()
+            .uri(&carol_uri)
+            .set_json(json!({
+                "Operations": [{ "op": "replace", "path": "roles", "value": [] }]
+            })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let assign_role = http_test::call_service(
+            &app,
+            scim_req(http_test::TestRequest::put().uri(&carol_uri))
+                .set_json(json!({ "roles": [{ "value": "auditor" }] }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(assign_role.status(), StatusCode::OK);
+        let token = format!("carol-roles-{index}");
+        let csrf_token = format!("carol-roles-csrf-{index}");
+        client.execute(
+            "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful) VALUES($1,$2,$3,TRUE)",
+            &[&carol_id, &token, &csrf_token],
+        ).await.unwrap();
+        let clear_response =
+            http_test::call_service(&app, scim_req(clear_roles).to_request()).await;
+        assert_eq!(clear_response.status(), StatusCode::OK);
+        let user: Value = http_test::read_body_json(clear_response).await;
+        assert_eq!(
+            user["roles"],
+            json!([{ "value": "read_only", "primary": true }])
+        );
+        assert_eq!(
+            user["entitlements"],
+            json!([{ "value": "read_results" }, { "value": "export_results" }])
+        );
+        let session_enabled: bool = client
+            .query_one("SELECT is_enable FROM session WHERE token=$1", &[&token])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(!session_enabled);
+    }
 
     // SCIM Group reconciles non-admin member (bob -> USER) and ignores admin member
     let create_group = http_test::call_service(
