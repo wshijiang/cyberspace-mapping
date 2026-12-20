@@ -20,7 +20,7 @@ pub(crate) struct FixtureState {
     index_generations: BTreeMap<String, usize>,
     pub(super) max_request_line_bytes: Option<usize>,
     pub(super) count_responses: std::collections::VecDeque<Value>,
-    pub(super) search_responses: std::collections::VecDeque<Value>,
+    pub(crate) search_responses: std::collections::VecDeque<Value>,
     pub(super) refresh_responses: std::collections::VecDeque<Value>,
     pub(super) delay_path: Option<String>,
     pub(super) delay_ms: u64,
@@ -241,13 +241,21 @@ fn fixture_response(state: &mut FixtureState, method: &str, path: &str, body: &s
         return json!({"status":"green","timed_out":false});
     }
     if method == "POST" && path.contains("/_pit") {
-        let index = path.trim_start_matches('/').split('/').next().unwrap();
+        let targets = path.trim_start_matches('/').split('/').next().unwrap();
         state.pit_counter += 1;
         let id = format!("pit-{}", state.pit_counter);
         let documents = state
             .documents
             .iter()
-            .filter(|((index_name, _), _)| index_name == index)
+            .filter(|((index_name, _), _)| {
+                targets.split(',').any(|target| {
+                    target
+                        .strip_suffix('*')
+                        .map_or(index_name == target, |prefix| {
+                            index_name.starts_with(prefix)
+                        })
+                })
+            })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<Vec<_>>();
         state.pits.insert(id.clone(), documents);
@@ -451,6 +459,24 @@ fn fixture_response(state: &mut FixtureState, method: &str, path: &str, body: &s
         if let Some(response) = state.search_responses.pop_front() {
             return response;
         }
+        if request.pointer("/aggs/analytics_sources").is_some() {
+            let execution = request
+                .pointer("/query/term/execution_id")
+                .and_then(Value::as_str);
+            let mut groups = BTreeMap::<&str, usize>::new();
+            for ((index, _), document) in &state.documents {
+                if matches_index(index) && document["execution_id"].as_str() == execution {
+                    *groups.entry(index).or_default() += 1;
+                }
+            }
+            let buckets: Vec<_> = groups
+                .into_iter()
+                .map(|(index, count)| json!({"key": index, "doc_count": count}))
+                .collect();
+            return json!({"aggregations": {"analytics_sources": {
+                "buckets": buckets, "sum_other_doc_count": 0
+            }}, "_shards": {"failed": 0}});
+        }
         if let Some(pit_id) = request.pointer("/pit/id").and_then(Value::as_str) {
             let Some(documents) = state.pits.get(pit_id) else {
                 state.pit_not_found = true;
@@ -467,6 +493,10 @@ fn fixture_response(state: &mut FixtureState, method: &str, path: &str, body: &s
                 .iter()
                 .enumerate()
                 .filter(|(position, _)| after.is_none_or(|after| *position as i64 > after))
+                .filter(|(_, (_, document))| {
+                    request.pointer("/query/term/execution_id").and_then(Value::as_str)
+                        .is_none_or(|id| document["execution_id"].as_str() == Some(id))
+                })
                 .take(size)
                 .map(|(position, ((index, id), document))| {
                     json!({"_index": index, "_id": id, "_source": document, "sort": [position]})

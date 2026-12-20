@@ -691,18 +691,52 @@ impl ElasticsearchService {
         Ok(result)
     }
 
-    /// Open a stable view for a bounded, paginated analytics build.
-    pub(crate) async fn open_analytics_pit(&self, indices: &[String]) -> Result<String, String> {
+    /// Discover this execution's raw indices in ES before opening its paging view.
+    pub(crate) async fn open_analytics_pit(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<String>, String> {
         if !self.can_read() {
             return Err("Elasticsearch 扫描事实读路径尚未就绪".to_owned());
         }
-        let target =
-            observation_search_target(&self.inner.config.observation_index_prefix, indices)?;
+        let prefix = &self.inner.config.observation_index_prefix;
+        let scope = format!("{prefix}-*,restored-{prefix}-*");
+        let query = json!({
+            "size": 0, "track_total_hits": false,
+            "query": {"term": {"execution_id": execution_id}},
+            "aggs": {"analytics_sources": {"terms": {"field": "_index", "size": 64}}}
+        });
+        let sources = self
+            .send_json_request(
+                ElasticsearchOperation::ScanQuery,
+                Method::POST,
+                &format!(
+                    "/{scope}/_search?allow_no_indices=true&allow_partial_search_results=false"
+                ),
+                |request| request.json(&query),
+            )
+            .await?;
+        validate_scan_search_response(&sources)?;
+        let Some(target) = analytics_observation_target(prefix, &scope, &sources)? else {
+            self.mark_success();
+            return Ok(None);
+        };
+        let pit_path = |indices: &str| {
+            format!(
+                "/{indices}/_pit?keep_alive=30m&allow_no_indices=true&allow_partial_search_results=false"
+            )
+        };
+        let path = pit_path(&target);
+        let path = if ensure_scan_request_line_fits(&self.inner.config.url, &path).is_err() {
+            pit_path(&scope)
+        } else {
+            path
+        };
         let result = self
             .send_json_request(
                 ElasticsearchOperation::ScanQuery,
                 Method::POST,
-                &format!("/{target}/_pit?keep_alive=30m&allow_partial_search_results=false"),
+                &path,
                 |r| r,
             )
             .await?;
@@ -710,7 +744,7 @@ impl ElasticsearchService {
         result
             .get("id")
             .and_then(Value::as_str)
-            .map(str::to_owned)
+            .map(|id| Some(id.to_owned()))
             .ok_or_else(|| "Elasticsearch 统计 PIT 缺少 id".to_owned())
     }
 
@@ -4313,14 +4347,48 @@ fn scan_observation_index(prefix: &str, observed_at_ms: i64) -> Result<String, S
     Ok(format!("{}-{}", prefix, observed_at.format("%Y.%m")))
 }
 
-fn observation_search_target(prefix: &str, indices: &[String]) -> Result<String, String> {
-    if indices.is_empty() {
-        return Ok(format!("{prefix}-*"));
+fn analytics_observation_target(
+    prefix: &str,
+    scope: &str,
+    response: &Value,
+) -> Result<Option<String>, String> {
+    if response.pointer("/_shards/total").and_then(Value::as_u64) == Some(0) {
+        return Ok(None);
     }
-    Ok(validated_observation_indices(prefix, indices)?
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(","))
+    let sources = &response["aggregations"]["analytics_sources"];
+    let buckets = sources["buckets"]
+        .as_array()
+        .ok_or("Elasticsearch 统计索引响应缺少 buckets")?;
+    let omitted = sources["sum_other_doc_count"]
+        .as_u64()
+        .ok_or("Elasticsearch 统计索引响应缺少未返回的观察数")?;
+    if omitted > 0 {
+        // The source list exceeded the terms limit. Read the whole configured
+        // family in the PIT rather than dropping observations from other indices.
+        return Ok(Some(scope.to_owned()));
+    }
+    let restored_prefix = format!("restored-{prefix}-");
+    let indices = buckets
+        .iter()
+        .map(|bucket| {
+            bucket["key"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("Elasticsearch 统计索引响应缺少索引名")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let logical_names: Vec<_> = indices
+        .iter()
+        .map(|index| {
+            if index.starts_with(&restored_prefix) {
+                index["restored-".len()..].to_owned()
+            } else {
+                index.clone()
+            }
+        })
+        .collect();
+    validated_observation_indices(prefix, &logical_names)?;
+    Ok((!indices.is_empty()).then(|| indices.join(",")))
 }
 
 fn validated_observation_indices<'a>(
@@ -5554,30 +5622,58 @@ mod tests {
     }
 
     #[test]
-    fn observation_search_uses_recorded_indices_and_validates_them() {
-        let indices = vec![
-            "scan-observations-2026.09".to_owned(),
-            "scan-observations-2026.08".to_owned(),
-            "scan-observations-2026.09".to_owned(),
-        ];
+    fn analytics_search_uses_es_raw_sources_including_restored_indices() {
+        use serde_json::json;
+
+        let scope = "scan-observations-*,restored-scan-observations-*";
+        let response = |keys: &[&str], omitted| {
+            json!({
+                "aggregations": {"analytics_sources": {
+                    "buckets": keys.iter().map(|key| json!({"key":key,"doc_count":1})).collect::<Vec<_>>(),
+                    "sum_other_doc_count": omitted
+                }}
+            })
+        };
         assert_eq!(
-            observation_search_target("scan-observations", &indices).unwrap(),
-            "scan-observations-2026.08,scan-observations-2026.09"
-        );
-        assert_eq!(
-            observation_search_target("scan-observations", &[]).unwrap(),
-            "scan-observations-*"
-        );
-        assert!(
-            observation_search_target("scan-observations", &["other-index".to_owned()]).is_err()
-        );
-        assert!(
-            observation_search_target(
+            analytics_observation_target(
                 "scan-observations",
-                &["scan-observations-2026.09/_search".to_owned()]
+                scope,
+                &response(
+                    &[
+                        "scan-observations-2026.08",
+                        "restored-scan-observations-2026.09"
+                    ],
+                    0
+                )
             )
-            .is_err()
+            .unwrap()
+            .as_deref(),
+            Some("scan-observations-2026.08,restored-scan-observations-2026.09")
         );
+        assert_eq!(
+            analytics_observation_target("scan-observations", scope, &response(&[], 0)).unwrap(),
+            None
+        );
+        assert_eq!(
+            analytics_observation_target(
+                "scan-observations",
+                scope,
+                &response(&["scan-observations-2026.08"], 1)
+            )
+            .unwrap()
+            .as_deref(),
+            Some(scope)
+        );
+        for name in [
+            "unrelated-index",
+            "restored-scan-observations-2026.09/_search",
+        ] {
+            assert!(
+                analytics_observation_target("scan-observations", scope, &response(&[name], 0))
+                    .is_err()
+            );
+        }
+        assert!(analytics_observation_target("scan-observations", scope, &json!({})).is_err());
     }
 
     #[test]
@@ -5628,13 +5724,12 @@ mod tests {
     }
     use super::{
         ENSURE_SCAN_MIGRATION_INDEX_SQL, ElasticsearchOperation, ElasticsearchService,
-        ScanBatchContext, SearchSort, bulk_response_is_retryable, bulk_retry_delay,
-        collect_domain_addresses, dns_task_observations_search_body, endpoint_projection_document,
-        index_mapping_update, initialization_retry_delay, new_trace_context,
-        observation_search_target, parse_asn, parse_dns_observation_bulk_result,
-        parse_storage_metrics, replace_domain_filters, scan_batch_payload_checksum,
-        scan_endpoint_index_definition, scan_observation_compatibility_mapping,
-        scan_observation_template,
+        ScanBatchContext, SearchSort, analytics_observation_target, bulk_response_is_retryable,
+        bulk_retry_delay, collect_domain_addresses, dns_task_observations_search_body,
+        endpoint_projection_document, index_mapping_update, initialization_retry_delay,
+        new_trace_context, parse_asn, parse_dns_observation_bulk_result, parse_storage_metrics,
+        replace_domain_filters, scan_batch_payload_checksum, scan_endpoint_index_definition,
+        scan_observation_compatibility_mapping, scan_observation_template,
     };
     use crate::config::ElasticsearchConfig;
     use std::collections::BTreeSet;

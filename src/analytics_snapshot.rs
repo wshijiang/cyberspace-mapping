@@ -39,8 +39,6 @@ struct ExecutionContext {
     task_source: String,
     locked_at: DateTime<Utc>,
     attempts: i32,
-    expected_observations: i64,
-    observation_indices: Vec<String>,
 }
 
 #[cfg(test)]
@@ -238,12 +236,25 @@ async fn reconcile(pool: &Pool) -> Result<(), String> {
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     // Upgrade completed legacy facts through the same bounded, retryable outbox.
-    // If source observations were deleted, keep the legacy facts and report their limitation.
     transaction.execute(
         "UPDATE analytics_outbox o SET status = 'pending', available_at = NOW(), attempts = 0, updated_at = NOW() \
          WHERE o.status = 'completed' AND EXISTS(SELECT 1 FROM analytics_discovery_fact f WHERE f.execution_id = o.execution_id AND f.first_observed_at IS NULL);",
         &[],
     ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
+    // Retry failures from the previous PG count and receipt checks immediately
+    // after upgrading instead of waiting for their existing retry delay.
+    transaction
+        .execute(
+            "UPDATE analytics_outbox SET available_at = NOW(), attempts = 0, updated_at = NOW()
+         WHERE status = 'pending' AND available_at > NOW() AND (
+             last_error LIKE 'Elasticsearch 统计数据尚未完整可见：%'
+             OR last_error LIKE '原始观测不足以恢复旧统计的 UTC 时间%'
+             OR last_error LIKE '扫描批次记录了无效的 Elasticsearch 观察索引：restored-%'
+         );",
+            &[],
+        )
+        .await
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     // 旧版去重上限（新代码不再产生该错误）永久挂起的执行每轮自动重新排队，
     // 升级后无需手动 SQL；只影响 pending+infinity 行，不覆盖运行中的领取。
     let legacy_requeued = transaction
@@ -471,13 +482,23 @@ async fn process_one(
     let result = process_staged_execution(pool, elasticsearch, &context, settings).await;
 
     match result {
-        Ok(()) => {
-            info!(
-                event = "AnalyticsSnapshotExecutionCompleted",
-                execution_id = %context.execution_id,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "扫描分析快照已更新"
-            );
+        Ok(observed_count) => {
+            if observed_count == 0 {
+                info!(
+                    event = "AnalyticsSnapshotExecutionSkipped",
+                    execution_id = %context.execution_id,
+                    execution_database_id = context.database_id,
+                    "Elasticsearch 中没有可统计的观测，已清理该执行的派生统计"
+                );
+            } else {
+                info!(
+                    event = "AnalyticsSnapshotExecutionCompleted",
+                    execution_id = %context.execution_id,
+                    observed_count,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "扫描分析快照已更新"
+                );
+            }
             Ok(true)
         }
         Err(error) => {
@@ -493,8 +514,6 @@ async fn process_one(
                 scanner_id = %context.scanner_id,
                 task_source = %context.task_source,
                 attempt = context.attempts,
-                expected_observations = context.expected_observations,
-                observation_index_count = context.observation_indices.len(),
                 retry_after_ms = retry_after_seconds.saturating_mul(1_000),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "执行统计失败，保留已有统计并安排重试");
@@ -591,8 +610,6 @@ async fn claim_execution(pool: &Pool) -> Result<Option<ExecutionContext>, String
         task_source: row.get("task_source"),
         locked_at: row.get("locked_at"),
         attempts: row.get("attempts"),
-        expected_observations: row.get("expected_observations"),
-        observation_indices: row.get("observation_indices"),
     }))
 }
 
@@ -624,14 +641,7 @@ async fn claim_build_execution(
              ) \
              SELECT e.id, e.execution_id, t.user_id, \
                     COALESCE(e.assigned_scanner_id, e.requested_scanner_id, 'unknown') AS scanner_id, \
-                    t.task_source, claimed.locked_at, claimed.attempts, \
-                    COALESCE(e.result_observation_count, 0) AS expected_observations, \
-                    ARRAY(SELECT DISTINCT ref.index_name \
-                          FROM scan_result_batch batch \
-                          CROSS JOIN LATERAL jsonb_array_elements_text(batch.storage_references) ref(index_name) \
-                          WHERE batch.execution_id = e.id \
-                            AND batch.storage_backend IN ('elasticsearch', 'dual') \
-                          ORDER BY ref.index_name) AS observation_indices \
+                    t.task_source, claimed.locked_at, claimed.attempts \
              FROM claimed JOIN scan_task_execution e ON e.id = claimed.execution_id \
              JOIN scan_task t ON t.id = e.task_id;",
             &[],
@@ -658,14 +668,7 @@ async fn claim_pending_execution(
              ) \
              SELECT e.id, e.execution_id, t.user_id, \
                     COALESCE(e.assigned_scanner_id, e.requested_scanner_id, 'unknown') AS scanner_id, \
-                    t.task_source, claimed.locked_at, claimed.attempts, \
-                    COALESCE(e.result_observation_count, 0) AS expected_observations, \
-                    ARRAY(SELECT DISTINCT ref.index_name \
-                          FROM scan_result_batch batch \
-                          CROSS JOIN LATERAL jsonb_array_elements_text(batch.storage_references) ref(index_name) \
-                          WHERE batch.execution_id = e.id \
-                            AND batch.storage_backend IN ('elasticsearch', 'dual') \
-                          ORDER BY ref.index_name) AS observation_indices \
+                    t.task_source, claimed.locked_at, claimed.attempts \
              FROM claimed JOIN scan_task_execution e ON e.id = claimed.execution_id \
              JOIN scan_task t ON t.id = e.task_id;",
             &[],
@@ -681,7 +684,7 @@ async fn process_staged_execution(
     elasticsearch: &ElasticsearchService,
     context: &ExecutionContext,
     settings: &AnalyticsSnapshotConfig,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let mut client = pool
         .get()
         .await
@@ -699,7 +702,7 @@ async fn process_staged_execution(
     let result = tokio::time::timeout(
         Duration::from_secs(settings.execution_timeout_minutes * 60),
         async {
-            stage_observations(
+            let observed_count = stage_observations(
                 &client,
                 elasticsearch,
                 context,
@@ -707,7 +710,8 @@ async fn process_staged_execution(
                 settings.max_staging_mib,
             )
             .await?;
-            publish_staged_facts(&mut client, context).await
+            publish_staged_facts(&mut client, context).await?;
+            Ok(observed_count)
         },
     )
     .await
@@ -741,7 +745,7 @@ async fn process_staged_execution(
         // Do not return a session with temporary tables or a changed timeout to the pool.
         drop(deadpool_postgres::Client::take(client));
     }
-    result.and(cleanup)
+    result.and_then(|observed_count| cleanup.map(|()| observed_count))
 }
 
 async fn stage_observations(
@@ -750,18 +754,16 @@ async fn stage_observations(
     context: &ExecutionContext,
     pit: &mut Option<String>,
     max_staging_mib: u64,
-) -> Result<(), String> {
-    if context.expected_observations == 0 && context.observation_indices.is_empty() {
-        return Ok(());
+) -> Result<i64, String> {
+    *pit = tokio::time::timeout(
+        PAGE_TIMEOUT,
+        elasticsearch.open_analytics_pit(&context.execution_id),
+    )
+    .await
+    .map_err(|_| "定位统计观测或打开 PIT 超时".to_owned())??;
+    if pit.is_none() {
+        return Ok(0);
     }
-    *pit = Some(
-        tokio::time::timeout(
-            PAGE_TIMEOUT,
-            elasticsearch.open_analytics_pit(&context.observation_indices),
-        )
-        .await
-        .map_err(|_| "打开统计 PIT 超时".to_owned())??,
-    );
     let mut after: Option<Value> = None;
     let mut observed_count = 0_i64;
     loop {
@@ -784,6 +786,9 @@ async fn stage_observations(
             .pointer("/hits/hits")
             .and_then(Value::as_array)
             .ok_or_else(|| "Elasticsearch 扫描统计响应缺少 hits".to_owned())?;
+        if hits.is_empty() {
+            break;
+        }
         let mut endpoints = BTreeMap::<(String, String, String), DateTime<Utc>>::new();
         let mut ips = BTreeMap::<IpAddr, DateTime<Utc>>::new();
         for hit in hits {
@@ -873,13 +878,7 @@ async fn stage_observations(
             break;
         }
     }
-    if observed_count < context.expected_observations {
-        return Err(format!(
-            "Elasticsearch 统计数据尚未完整可见：预期至少 {} 条观察，实际读取 {observed_count} 条",
-            context.expected_observations
-        ));
-    }
-    Ok(())
+    Ok(observed_count)
 }
 
 fn update_first<K: Ord>(values: &mut BTreeMap<K, DateTime<Utc>>, key: K, timestamp: DateTime<Utc>) {
@@ -905,15 +904,6 @@ async fn publish_staged_facts(
     .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
     if tx.query_opt("SELECT execution_id FROM analytics_outbox WHERE execution_id = $1 AND status = 'running' AND locked_at = $2 FOR UPDATE", &[&context.database_id,&context.locked_at]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?.is_none() {
         return Err("扫描统计任务已被重新排队，丢弃过期计算结果".into());
-    }
-    let legacy_count: i64 = tx.query_one("SELECT COUNT(*) FROM analytics_discovery_fact WHERE execution_id = $1 AND first_observed_at IS NULL", &[&context.database_id]).await.map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?.get(0);
-    let new_count: i64 = tx
-        .query_one("SELECT COUNT(*) FROM pg_temp.nm_analytics_ips", &[])
-        .await
-        .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?
-        .get(0);
-    if legacy_count > new_count {
-        return Err("原始观测不足以恢复旧统计的 UTC 时间，保留原有历史事实".into());
     }
     tx.execute(
         "DELETE FROM analytics_distribution_30m WHERE execution_id = $1",
@@ -979,15 +969,6 @@ async fn replace_execution_facts(
         .is_none()
     {
         return Err("扫描统计任务已被重新排队，丢弃过期计算结果".to_owned());
-    }
-    // Older scanners may have no observation counters. An empty/partial retained
-    // source must not replace their existing legacy IP facts with an incomplete set.
-    let legacy_count: i64 = transaction.query_one(
-        "SELECT COUNT(*)::BIGINT AS count FROM analytics_discovery_fact WHERE execution_id = $1 AND first_observed_at IS NULL;",
-        &[&context.database_id],
-    ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?.get("count");
-    if legacy_count > facts.discovery.len() as i64 {
-        return Err("原始观测不足以恢复旧统计的 UTC 时间，保留原有历史事实".into());
     }
     transaction
         .execute(
@@ -1220,7 +1201,6 @@ mod tests {
         client.batch_execute("SET search_path TO pg_temp; \
             CREATE TEMP TABLE scan_task(id INT PRIMARY KEY, user_id INT, task_source TEXT, task_kind TEXT); \
             CREATE TEMP TABLE scan_task_execution(id INT PRIMARY KEY, execution_id TEXT, task_id INT, execution_status TEXT, assigned_scanner_id TEXT, requested_scanner_id TEXT, result_observation_count BIGINT); \
-            CREATE TEMP TABLE scan_result_batch(execution_id INT, storage_backend TEXT, storage_references JSONB); \
             INSERT INTO scan_task VALUES (1, 1, 'manual', 'ip'); \
             INSERT INTO scan_task_execution VALUES (1, 'analytics-real-test', 1, 'succeeded', 'scanner', NULL, 610512);").await.unwrap();
         let schema = include_str!("../source/database/init.sql");
@@ -1233,14 +1213,6 @@ mod tests {
                 "CREATE TABLE IF NOT EXISTS",
                 "CREATE TEMP TABLE IF NOT EXISTS",
             ))
-            .await
-            .unwrap();
-        let index = std::env::var("ANALYTICS_REAL_ES_INDEX").unwrap();
-        client
-            .execute(
-                "INSERT INTO scan_result_batch VALUES (1, 'elasticsearch', $1)",
-                &[&postgres_types::Json(json!([index]))],
-            )
             .await
             .unwrap();
         drop(client);
@@ -1284,14 +1256,9 @@ mod tests {
              CREATE TEMP TABLE scan_task(id INT PRIMARY KEY, user_id INT, task_source TEXT, task_kind TEXT); \
              CREATE TEMP TABLE scan_task_execution(id INT PRIMARY KEY, execution_id TEXT, task_id INT, \
                  execution_status TEXT, assigned_scanner_id TEXT, requested_scanner_id TEXT, result_observation_count BIGINT); \
-             CREATE TEMP TABLE scan_result_batch(execution_id INT, storage_backend TEXT, storage_references JSONB); \
              INSERT INTO scan_task VALUES (1, 1, 'manual', 'ip'); \
              INSERT INTO scan_task_execution VALUES (1, 'one', 1, 'succeeded', 'scanner', NULL, 0), \
-                 (2, 'two', 1, 'succeeded', 'scanner', NULL, 0); \
-             INSERT INTO scan_result_batch VALUES \
-                 (1, 'elasticsearch', '[\"scan-observations-2026.08\", \"scan-observations-2026.09\"]'), \
-                 (1, 'elasticsearch', '[\"scan-observations-2026.09\"]'), \
-                 (1, 'postgres', '[\"ignored\"]');"
+                 (2, 'two', 1, 'succeeded', 'scanner', NULL, 0);"
         ).await.unwrap();
         let schema = include_str!("../source/database/init.sql");
         let start = schema
@@ -1323,13 +1290,6 @@ mod tests {
         reconcile(&pool).await.unwrap();
         let first = claim_execution(&pool).await.unwrap().unwrap();
         assert_eq!(first.database_id, 1);
-        assert_eq!(
-            first.observation_indices,
-            [
-                "scan-observations-2026.08".to_owned(),
-                "scan-observations-2026.09".to_owned()
-            ]
-        );
         assert!(claim_execution(&pool).await.unwrap().is_none());
         let timestamp = Utc.with_ymd_and_hms(2026, 9, 1, 10, 30, 0).unwrap();
         let mut facts = ExecutionFacts::default();
@@ -1543,10 +1503,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["2026-09-01", "2026-09-02"]
         );
-        client.batch_execute("DROP TABLE nm_analytics_endpoints, nm_analytics_ips; INSERT INTO scan_task_execution VALUES (6, 'six', 1, 'succeeded', 'scanner', NULL, 5001); INSERT INTO scan_result_batch VALUES (6, 'elasticsearch', '[\"network-mapping-scan-observations-v1-2026.09\"]');").await.unwrap();
+        client.batch_execute("DROP TABLE nm_analytics_endpoints, nm_analytics_ips;
+            INSERT INTO scan_task_execution VALUES (6, 'six', 1, 'succeeded', 'scanner', NULL, 6000);").await.unwrap();
         drop(client);
         reconcile(&pool).await.unwrap();
-        let mut context = claim_execution(&pool).await.unwrap().unwrap();
+        let context = claim_execution(&pool).await.unwrap().unwrap();
         assert_eq!(context.database_id, 6);
         let fixture = crate::elasticsearch::storage_tests::EsFixture::start();
         let service = fixture.service();
@@ -1565,34 +1526,17 @@ mod tests {
                     document,
                 );
             }
+            state.documents.insert(
+                (
+                    "restored-network-mapping-scan-observations-v1-2026.09".into(),
+                    "restored".into(),
+                ),
+                json!({"execution_id":"six","kind":"service","service":"HTTPS",
+                    "ip_address":"192.0.2.101","port":443,"endpoint_id":"restored",
+                    "observed_at":1_788_266_400_000_i64}),
+            );
         }
-        context.expected_observations = 5002;
-        assert!(
-            process_staged_execution(
-                &pool,
-                &service,
-                &context,
-                &AnalyticsSnapshotConfig::default()
-            )
-            .await
-            .unwrap_err()
-            .contains("尚未完整可见")
-        );
-        let client = pool.get().await.unwrap();
-        assert_eq!(
-            client
-                .query_one(
-                    "SELECT count(*) FROM analytics_distribution_30m WHERE execution_id = 6",
-                    &[]
-                )
-                .await
-                .unwrap()
-                .get::<_, i64>(0),
-            0
-        );
-        drop(client);
-        context.expected_observations = 5001;
-        process_staged_execution(
+        let observed_count = process_staged_execution(
             &pool,
             &service,
             &context,
@@ -1600,9 +1544,10 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(observed_count, 5002);
         let client = pool.get().await.unwrap();
         let row = client.query_one("SELECT sum(endpoint_count)::bigint FROM analytics_distribution_30m WHERE execution_id = 6", &[]).await.unwrap();
-        assert_eq!(row.get::<_, i64>(0), 200);
+        assert_eq!(row.get::<_, i64>(0), 202);
         assert_eq!(
             client
                 .query_one(
@@ -1612,7 +1557,7 @@ mod tests {
                 .await
                 .unwrap()
                 .get::<_, i64>(0),
-            100
+            101
         );
         assert_eq!(
             client
@@ -1627,10 +1572,7 @@ mod tests {
         );
         let first: DateTime<Utc> = client.query_one("SELECT first_observed_at FROM analytics_discovery_fact WHERE execution_id = 6 AND ip_address = '192.0.2.1'::inet", &[]).await.unwrap().get(0);
         assert_eq!(first.timestamp_millis(), 1_788_266_400_000_i64 - 5000);
-        assert_eq!(
-            fixture.state.lock().unwrap().closed_pit_ids,
-            ["pit-3", "pit-6"]
-        );
+        assert_eq!(fixture.state.lock().unwrap().closed_pit_ids, ["pit-3"]);
         drop(client);
 
         // A day rebuild uses both the execution interval and retained observations
@@ -1690,6 +1632,68 @@ mod tests {
                 .unwrap()
                 .get::<_, bool>(0)
         );
+        // Losing all raw observations clears the derived snapshot only after a
+        // successful ES response, even for legacy facts with no UTC timestamp.
+        client.batch_execute(
+            "UPDATE analytics_discovery_fact SET first_observed_at = NULL WHERE execution_id = 6;
+             UPDATE analytics_outbox SET status = 'pending', available_at = NOW() + INTERVAL '1 day',
+                last_error = 'Elasticsearch 统计数据尚未完整可见：预期至少 6000 条观察，实际读取 0 条'
+             WHERE execution_id = 6;"
+        ).await.unwrap();
+        drop(client);
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.documents.clear();
+            state
+                .search_responses
+                .push_back(json!({"timed_out":true,"_shards":{"failed":0}}));
+        }
+        reconcile(&pool).await.unwrap();
+        assert!(
+            process_one(&pool, &service, &AnalyticsSnapshotConfig::default())
+                .await
+                .is_err()
+        );
+        let client = pool.get().await.unwrap();
+        let progress = snapshot_progress(&client).await.unwrap();
+        assert_eq!(progress.remaining, 1);
+        assert_eq!(progress.retrying, 1);
+        assert_eq!(
+            client
+                .query_one(
+                    "SELECT count(*) FROM analytics_discovery_fact WHERE execution_id = 6",
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            101
+        );
+        client
+            .batch_execute(
+                "UPDATE analytics_outbox SET available_at = NOW() WHERE execution_id = 6",
+            )
+            .await
+            .unwrap();
+        drop(client);
+        assert!(
+            process_one(&pool, &service, &AnalyticsSnapshotConfig::default())
+                .await
+                .unwrap()
+        );
+        let client = pool.get().await.unwrap();
+        let progress = snapshot_progress(&client).await.unwrap();
+        assert_eq!(progress.remaining, 0);
+        assert_eq!(progress.retrying, 0);
+        let rows = client
+            .query_one(
+                "SELECT (SELECT count(*) FROM analytics_discovery_fact WHERE execution_id = 6),
+                    (SELECT count(*) FROM analytics_distribution_30m WHERE execution_id = 6)",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!((rows.get::<_, i64>(0), rows.get::<_, i64>(1)), (0, 0));
     }
 
     /// 永久挂起（available_at=infinity）的执行按错误类别自动重新排队，
