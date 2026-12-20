@@ -1044,15 +1044,26 @@ pub(crate) async fn reject_dataset(pool: &Pool, id: i64) -> Result<bool, String>
     Ok(updated > 0)
 }
 
-pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<(), String> {
+pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<bool, String> {
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
     let tx = client.transaction().await.map_err(|e| e.to_string())?;
     let revision = locked_revision(&tx).await?;
     let selectors = [RebuildSelector::All];
+    let pending: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM cdn_revision_job WHERE NOT done AND selectors = $1)",
+            &[&json!(selectors)],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .get(0);
+    if pending {
+        return Ok(false);
+    }
     insert_job(&tx, revision, "current_endpoint", &selectors).await?;
     insert_job(&tx, revision, "domain_asset", &selectors).await?;
     tx.commit().await.map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(true)
 }
 
 async fn enqueue_diff_jobs(

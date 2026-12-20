@@ -5369,6 +5369,8 @@ fn index_mapping_update() -> Value {
             "service_observation_ref": {"type":"object", "enabled":false},
             "os": crate::os_detection::mapping(),
             "web": crate::web_detection::mapping(),
+            "cdn": crate::cdn::mapping(),
+            "asn_number": {"type": "long"},
             "c2_fingerprint": service_fingerprint_mapping(),
             "products": crate::service_products::mapping(),
             "product_identification": {"type":"object", "enabled":false},

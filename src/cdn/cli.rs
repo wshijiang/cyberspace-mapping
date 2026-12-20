@@ -184,8 +184,11 @@ pub(crate) async fn execute(
             other => Err(format!("未知 rules 子命令: {other}")),
         },
         CdnCommand::Rebuild => {
-            store::enqueue_full_rebuild(pool).await?;
-            println!("CDN rebuild jobs enqueued");
+            if store::enqueue_full_rebuild(pool).await? {
+                println!("CDN rebuild jobs enqueued");
+            } else {
+                println!("Full CDN rebuild already queued or running");
+            }
             Ok(())
         }
     }

@@ -51,10 +51,6 @@ pub(crate) async fn run_worker(pool: Pool, es: ElasticsearchService) {
             }
             last_refresh = Some(Instant::now());
         }
-        if !es.enabled() {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            continue;
-        }
         match process_one_tick(&pool, &es).await {
             Ok(true) => tokio::task::yield_now().await,
             Ok(false) => tokio::time::sleep(Duration::from_secs(10)).await,
@@ -70,6 +66,10 @@ pub(crate) async fn process_one_tick(
     pool: &Pool,
     es: &ElasticsearchService,
 ) -> Result<bool, String> {
+    // Storage startup applies additive mappings before making the indices readable.
+    if !es.can_read() {
+        return Ok(false);
+    }
     let Some(job) = claim_job(pool).await? else {
         return Ok(false);
     };
@@ -598,9 +598,10 @@ mod tests {
         assert_eq!(endpoint_update(&source, &matcher, 200), json!({}));
     }
 
-    #[tokio::test]
+    #[actix_web::test]
     #[ignore = "requires disposable CDN_TEST_DATABASE_URL and CDN_TEST_ES_URL"]
     async fn real_rebuild_covers_all_selector_chunks_and_domain_scopes() {
+        use actix_web::{App, HttpMessage, http::StatusCode, test as actix_test, web};
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
             .try_init();
@@ -619,6 +620,10 @@ mod tests {
             .batch_execute(&format!("CREATE SCHEMA {name}"))
             .await
             .unwrap();
+        client
+            .batch_execute(include_str!("../../source/database/init.sql"))
+            .await
+            .unwrap();
         for _ in 0..2 {
             client
                 .batch_execute(include_str!(
@@ -632,8 +637,14 @@ mod tests {
         store::refresh_matcher(&pool, true).await.unwrap();
 
         let url = std::env::var("CDN_TEST_ES_URL").unwrap();
+        let observation_prefix = format!("{name}-observations");
+        let execution_endpoints = format!("{name}-execution");
+        let dns_stream = format!("{name}-dns-observations");
         let es = ElasticsearchService::new(crate::config::ElasticsearchConfig {
+            observation_index_prefix: observation_prefix.clone(),
+            execution_endpoint_index: execution_endpoints.clone(),
             current_endpoint_index: format!("{name}-endpoints"),
+            dns_observation_data_stream: dns_stream.clone(),
             dns_record_index: name.clone(),
             url: url.clone(),
             ..Default::default()
@@ -643,12 +654,25 @@ mod tests {
         let domains = es.domain_asset_index();
         let endpoints = es.current_endpoint_index_name();
         let http = reqwest::Client::new();
-        http.put(format!("{url}/{endpoints}")).json(&json!({"mappings": {"properties": {
-            "ip": {"type":"ip"}, "port":{"type":"integer"}, "endpoint_key":{"type":"keyword"},
-            "scope_type":{"type":"keyword"}, "scope_id":{"type":"integer"}, "asn":{"type":"keyword"},
-            "asn_number":{"type":"long"}, "cdn_input_keys":{"type":"keyword"},
-            "cdn": super::super::mapping(), "data":{"type":"object", "enabled":false}
-        }}})).send().await.unwrap().error_for_status().unwrap();
+        let legacy_mapping = json!({
+            "settings": {"analysis": {"normalizer": {
+                "lowercase_normalizer": {"type": "custom", "filter": ["lowercase"]}
+            }}},
+            "mappings": {"dynamic": "strict", "properties": {
+                "ip": {"type": "ip"}, "port": {"type": "integer"}, "endpoint_key": {"type": "keyword"},
+                "scope_type": {"type": "keyword"}, "scope_id": {"type": "integer"},
+                "asn": {"type": "keyword"}, "data": {"type": "object", "enabled": false}
+            }}
+        });
+        for index in [&endpoints, &execution_endpoints] {
+            http.put(format!("{url}/{index}"))
+                .json(&legacy_mapping)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
 
         let last_ip = "10.90.4.0";
         let mut bulk = String::new();
@@ -708,6 +732,35 @@ mod tests {
         })).unwrap();
         store::create_rule(&pool, &header, 1).await.unwrap();
 
+        let legacy_write = format!(
+            "{}\n{}\n",
+            json!({"update": {"_index": endpoints, "_id": "match"}}),
+            json!({"doc": {"cdn": {"is_cdn": false}}})
+        );
+        let failure = es.raw_bulk(&legacy_write).await.unwrap();
+        assert_eq!(
+            failure["items"][0]["update"]["error"]["type"],
+            "strict_dynamic_mapping_exception"
+        );
+        assert!(!process_one_tick(&pool, &es).await.unwrap());
+        es.validate_scan_cutover(&pool).await.unwrap();
+        for index in [&endpoints, &execution_endpoints] {
+            let mapping: Value = http
+                .get(format!("{url}/{index}/_mapping"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let properties = &mapping[index]["mappings"]["properties"];
+            assert_eq!(properties["cdn"]["properties"]["is_cdn"]["type"], "boolean");
+            assert_eq!(properties["cdn_input_keys"]["type"], "keyword");
+            assert_eq!(properties["asn_number"]["type"], "long");
+        }
+
         let client = pool.get().await.unwrap();
         let pending_jobs =
             || client.query_one("SELECT COUNT(*) FROM cdn_revision_job WHERE NOT done", &[]);
@@ -753,12 +806,79 @@ mod tests {
                 .unwrap()
                 .contains(&json!("asn"))
         );
-        http.delete(format!("{url}/{domains},{endpoints}"))
-            .send()
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .app_data(web::Data::new(es.clone()))
+                .configure(super::super::routes::configure),
+        )
+        .await;
+        let request = |role| {
+            let request = actix_test::TestRequest::post()
+                .uri("/api/cdn/rebuild")
+                .to_request();
+            request.extensions_mut().insert(crate::admin::UserBaseI {
+                id: 1,
+                username: "cdn-fixture".into(),
+                role,
+                email: None,
+                limit_login: false,
+                enable_2fa: false,
+            });
+            request
+        };
+        let denied = actix_test::call_service(&app, request(2)).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+        let (first, second) = tokio::join!(
+            actix_test::call_service(&app, request(1)),
+            actix_test::call_service(&app, request(1))
+        );
+        let mut statuses = [first.status(), second.status()];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::ACCEPTED]);
+        let audit_count: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM audit_event WHERE action = 'cdn.rebuild'",
+                &[],
+            )
             .await
             .unwrap()
-            .error_for_status()
+            .get(0);
+        assert_eq!(audit_count, 1);
+        let rows = client
+            .query(
+                "SELECT target, selectors FROM cdn_revision_job WHERE NOT done ORDER BY target",
+                &[],
+            )
+            .await
             .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, target) in rows.iter().zip(["current_endpoint", "domain_asset"]) {
+            assert_eq!(row.get::<_, &str>("target"), target);
+            assert_eq!(
+                row.get::<_, Value>("selectors"),
+                json!([RebuildSelector::All])
+            );
+        }
+        for _ in 0..2 {
+            assert!(process_one_tick(&pool, &es).await.unwrap());
+        }
+        assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+        for path in [
+            format!("{domains},{endpoints},{execution_endpoints},{name}"),
+            format!("_data_stream/{dns_stream}"),
+            format!("_index_template/{observation_prefix}-template"),
+            format!("_index_template/{dns_stream}-template"),
+        ] {
+            http.delete(format!("{url}/{path}"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
         client
             .batch_execute(&format!("DROP SCHEMA {name} CASCADE"))
             .await

@@ -76,8 +76,35 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/datasets/{id}/reject", web::post().to(reject_dataset))
             .route("/settings", web::get().to(get_settings))
             .route("/settings", web::put().to(put_settings))
+            .route("/rebuild", web::post().to(rebuild))
             .route("/coverage", web::get().to(coverage)),
     );
+}
+
+async fn rebuild(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    es: web::Data<ElasticsearchService>,
+    user: UserBaseI,
+) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
+    if !es.enabled() {
+        return HttpResponse::ServiceUnavailable().json(json!({
+            "success": false,
+            "code": "cdn_rebuild_unavailable",
+            "message": "Elasticsearch 未启用，无法重新识别"
+        }));
+    }
+    match store::enqueue_full_rebuild(&pool).await {
+        Ok(true) => {
+            audit_config(&pool, &req, &user, "cdn.rebuild", "all", json!({})).await;
+            HttpResponse::Accepted().json(json!({"success": true, "data": {"queued": true}}))
+        }
+        Ok(false) => HttpResponse::Ok().json(json!({"success": true, "data": {"queued": false}})),
+        Err(error) => internal_error(error),
+    }
 }
 
 async fn list_providers(pool: web::Data<Pool>, _user: UserBaseI) -> HttpResponse {
