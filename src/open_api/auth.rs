@@ -31,7 +31,7 @@ pub(crate) fn key_id(token: &str) -> Result<Uuid> {
 }
 pub(crate) async fn load(pool: &Pool, id: Uuid) -> Result<(Principal, String, Vec<String>)> {
     let c = pool.get().await?;
-    let row=c.query_opt("SELECT a.id,a.client_id,a.owner_user_id,a.name,a.environment,a.revision,a.policy,k.id AS credential_id,k.secret_hash,k.scopes,k.ip_allowlist,k.expires_at \
+    let row=c.query_opt("SELECT a.id,a.client_id,a.owner_user_id,a.name,a.environment,a.revision,a.policy,k.id AS credential_id,COALESCE(k.secret_hash,'') AS secret_hash,k.auth_kind,k.scopes,k.ip_allowlist,k.expires_at \
         FROM api_credential k JOIN api_client a ON a.id=k.client_id JOIN users u ON u.id=a.owner_user_id \
         CROSS JOIN api_platform_settings s WHERE k.id=$1 AND k.revoked_at IS NULL AND k.expires_at>NOW() \
         AND a.status='active' AND (a.expires_at IS NULL OR a.expires_at>NOW()) AND u.deleted_at IS NULL AND u.disabled_at IS NULL AND NOT u.limit_login AND (u.role=1 OR (u.role=2 AND u.access_policy IS NULL)) AND COALESCE((s.document->>'enabled')::BOOLEAN,FALSE)", &[&id]).await?.ok_or_else(unauthorized)?;
@@ -40,6 +40,7 @@ pub(crate) async fn load(pool: &Pool, id: Uuid) -> Result<(Principal, String, Ve
     policy.validate()?;
     Ok((
         Principal {
+            oauth: row.get::<_, String>("auth_kind") == "oauth",
             client_pk: row.get("id"),
             client_id: row.get("client_id"),
             credential_id: row.get("credential_id"),
@@ -64,20 +65,36 @@ pub(crate) fn source_allowed(ranges: &[String], ip: Option<IpAddr>) -> bool {
                 .any(|n| n.contains(&ip))
         })
 }
-pub(crate) async fn authenticate(req: &HttpRequest, pool: &Pool) -> Result<Principal> {
-    let token = req
-        .headers()
-        .get("Authorization")
+pub(crate) async fn authenticate(
+    req: &HttpRequest,
+    pool: &Pool,
+    accepts_oauth: bool,
+) -> Result<Principal> {
+    let mut values = req.headers().get_all("Authorization");
+    let token = values
+        .next()
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or_else(unauthorized)?;
-    let id = key_id(token)?;
-    let (p, hash, ranges) = load(pool, id).await?;
-    let candidate = super::model::fingerprint(token.as_bytes());
-    if hash.len() != candidate.len() || !openssl::memcmp::eq(hash.as_bytes(), candidate.as_bytes())
-    {
+    if values.next().is_some() {
         return Err(unauthorized());
     }
+    let (p, ranges) = if token.starts_with("nm_api_") {
+        let id = key_id(token)?;
+        let (p, hash, ranges) = load(pool, id).await?;
+        let candidate = super::model::fingerprint(token.as_bytes());
+        if p.oauth
+            || hash.len() != candidate.len()
+            || !openssl::memcmp::eq(hash.as_bytes(), candidate.as_bytes())
+        {
+            return Err(unauthorized());
+        }
+        (p, ranges)
+    } else if accepts_oauth {
+        super::oauth::authenticate(req, pool, token).await?
+    } else {
+        return Err(unauthorized());
+    };
     let ip = crate::client_ip::request_ip(req);
     if !source_allowed(&p.policy.ip_allowlist, ip) || !source_allowed(&ranges, ip) {
         return Err(ApiError::new(
@@ -108,7 +125,7 @@ pub(crate) async fn authenticate(req: &HttpRequest, pool: &Pool) -> Result<Princ
     .await?;
     tx.execute(
         "UPDATE api_credential SET last_used_at=NOW() WHERE id=$1",
-        &[&id],
+        &[&p.credential_id],
     )
     .await?;
     tx.commit().await?;
@@ -156,7 +173,7 @@ pub(crate) async fn log_call(
 ) {
     let operation = async {
         let c = pool.get().await?;
-        c.execute("INSERT INTO api_call_log(request_id,client_id,credential_id,method,route,status,duration_ms,reason_code,source_ip) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",&[&request_id(req),&p.map(|p|p.client_pk),&p.map(|p|p.credential_id),&req.method().as_str(),&route,&(status as i16),&(elapsed.as_millis().min(i64::MAX as u128) as i64),&reason,&crate::client_ip::request_ip(req)]).await?;
+        c.execute("INSERT INTO api_call_log(request_id,client_id,credential_id,method,route,status,duration_ms,reason_code,source_ip,auth_kind) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",&[&request_id(req),&p.map(|p|p.client_pk),&p.map(|p|p.credential_id),&req.method().as_str(),&route,&(status as i16),&(elapsed.as_millis().min(i64::MAX as u128) as i64),&reason,&crate::client_ip::request_ip(req),&p.map(|p|if p.oauth {"oauth"}else{"api_key"})]).await?;
         Ok::<_, ApiError>(())
     };
     if let Err(e) = operation.await {

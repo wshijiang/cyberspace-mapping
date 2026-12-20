@@ -108,6 +108,13 @@ server.encrypt_key
 server.host
 server.max_body_size
 server.port
+sso_trust.ca_certificate_file
+sso_trust.callback_origin
+sso_trust.issuer
+sso_trust.open_api_oauth_audience
+sso_trust.open_api_oauth_enabled
+sso_trust.open_api_oauth_token_url
+sso_trust.web_origin
 templates.templates_directory
 templates.templates_name
 tls.certificate_chain_file

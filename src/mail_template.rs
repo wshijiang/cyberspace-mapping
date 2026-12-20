@@ -952,7 +952,7 @@ pub(crate) async fn get_published_source(
     })
 }
 
-async fn send_rendered_mail(
+pub(crate) async fn send_rendered_mail(
     pool: &Pool,
     encryption_key: &str,
     recipient: &str,

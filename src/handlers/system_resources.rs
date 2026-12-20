@@ -71,8 +71,8 @@ FROM bucket_range b
 LEFT JOIN aggregates a ON a.bucket_start = b.bucket_start
 ORDER BY b.bucket_start;
 "#;
-// Sort only identifiers and timestamps. Load/decode the JSON snapshots only for
-// the winning row of each bucket, keeping wide JSON out of window sort spills.
+// Count and find the latest timestamp using the time index alone. At that exact
+// timestamp, break ties by id and read only the winning snapshot's JSON.
 const DATABASE_HISTORY_SQL: &str = r#"
 WITH bucket_range AS (
     SELECT generate_series(
@@ -80,56 +80,46 @@ WITH bucket_range AS (
         (($2::BIGINT - 1) / $3::BIGINT) * $3::BIGINT,
         $3
     )::BIGINT AS bucket_start
-), ranked AS (
-    SELECT id, (create_time / $3::BIGINT) * $3::BIGINT AS bucket_start,
-        COUNT(*) OVER (
-            PARTITION BY (create_time / $3::BIGINT) * $3::BIGINT
-        )::BIGINT AS sample_count,
-        ROW_NUMBER() OVER (
-            PARTITION BY (create_time / $3::BIGINT) * $3::BIGINT
-            ORDER BY create_time DESC, id DESC
-        ) AS sample_rank
-    FROM system_status
-    WHERE create_time >= $1 AND create_time < $2
-), snapshots AS MATERIALIZED (
-    SELECT ranked.bucket_start, ranked.sample_count,
-        CASE WHEN db_postgresql->>'db_library_size' ~ '^[0-9]+$'
-             THEN (db_postgresql->>'db_library_size')::BIGINT END AS database_size,
-        CASE WHEN db_postgresql->>'db_conn' ~ '^[0-9]+$'
-             THEN (db_postgresql->>'db_conn')::BIGINT END AS connection_count,
-        CASE WHEN jsonb_typeof(db_postgresql->'db_table_size') = 'object'
-             THEN db_postgresql->'db_table_size'
-             ELSE '{}'::JSONB END AS tables,
-        CASE WHEN jsonb_typeof(db_elasticsearch->'enabled') = 'boolean'
-             THEN (db_elasticsearch->>'enabled')::BOOLEAN ELSE FALSE END AS elasticsearch_enabled,
-        CASE WHEN jsonb_typeof(db_elasticsearch->'available') = 'boolean'
-             THEN (db_elasticsearch->>'available')::BOOLEAN ELSE FALSE END AS elasticsearch_available,
-        CASE WHEN db_elasticsearch->>'primary_size' ~ '^[0-9]+$'
-             THEN (db_elasticsearch->>'primary_size')::BIGINT END AS elasticsearch_primary_size,
-        CASE WHEN db_elasticsearch->>'replica_size' ~ '^[0-9]+$'
-             THEN (db_elasticsearch->>'replica_size')::BIGINT END AS elasticsearch_replica_size,
-        CASE WHEN db_elasticsearch->>'total_size' ~ '^[0-9]+$'
-             THEN (db_elasticsearch->>'total_size')::BIGINT END AS elasticsearch_total_size,
-        CASE WHEN jsonb_typeof(db_elasticsearch->'indices') = 'object'
-             THEN db_elasticsearch->'indices'
-             ELSE '{}'::JSONB END AS elasticsearch_indices
-    FROM ranked
-    JOIN system_status s ON s.id = ranked.id
-    WHERE ranked.sample_rank = 1
 )
-SELECT b.bucket_start,
-       COALESCE(r.sample_count, 0)::BIGINT AS sample_count,
-       r.database_size,
-       r.connection_count,
-       COALESCE(r.tables, '{}'::JSONB) AS tables,
-       COALESCE(r.elasticsearch_enabled, FALSE) AS elasticsearch_enabled,
-       COALESCE(r.elasticsearch_available, FALSE) AS elasticsearch_available,
-       r.elasticsearch_primary_size,
-       r.elasticsearch_replica_size,
-       r.elasticsearch_total_size,
-       COALESCE(r.elasticsearch_indices, '{}'::JSONB) AS elasticsearch_indices
+SELECT b.bucket_start, samples.sample_count,
+    CASE WHEN db_postgresql->>'db_library_size' ~ '^[0-9]+$'
+         THEN (db_postgresql->>'db_library_size')::BIGINT END AS database_size,
+    CASE WHEN db_postgresql->>'db_conn' ~ '^[0-9]+$'
+         THEN (db_postgresql->>'db_conn')::BIGINT END AS connection_count,
+    CASE WHEN jsonb_typeof(db_postgresql->'db_table_size') = 'object'
+         THEN db_postgresql->'db_table_size'
+         ELSE '{}'::JSONB END AS tables,
+    CASE WHEN jsonb_typeof(db_elasticsearch->'enabled') = 'boolean'
+         THEN (db_elasticsearch->>'enabled')::BOOLEAN ELSE FALSE END AS elasticsearch_enabled,
+    CASE WHEN jsonb_typeof(db_elasticsearch->'available') = 'boolean'
+         THEN (db_elasticsearch->>'available')::BOOLEAN ELSE FALSE END AS elasticsearch_available,
+    CASE WHEN db_elasticsearch->>'primary_size' ~ '^[0-9]+$'
+         THEN (db_elasticsearch->>'primary_size')::BIGINT END AS elasticsearch_primary_size,
+    CASE WHEN db_elasticsearch->>'replica_size' ~ '^[0-9]+$'
+         THEN (db_elasticsearch->>'replica_size')::BIGINT END AS elasticsearch_replica_size,
+    CASE WHEN db_elasticsearch->>'total_size' ~ '^[0-9]+$'
+         THEN (db_elasticsearch->>'total_size')::BIGINT END AS elasticsearch_total_size,
+    CASE WHEN jsonb_typeof(db_elasticsearch->'indices') = 'object'
+         THEN db_elasticsearch->'indices'
+         ELSE '{}'::JSONB END AS elasticsearch_indices
 FROM bucket_range b
-LEFT JOIN snapshots r ON r.bucket_start = b.bucket_start
+CROSS JOIN LATERAL (
+    SELECT COUNT(*) AS sample_count, MAX(create_time) AS latest_at
+    FROM system_status
+    -- Integer division truncates toward zero. Zero's bucket spans both sides.
+    WHERE create_time >= GREATEST($1, CASE WHEN b.bucket_start <= 0
+        THEN b.bucket_start - $3 + 1 ELSE b.bucket_start END)
+      AND create_time < LEAST($2, CASE WHEN b.bucket_start < 0
+        THEN b.bucket_start + 1 ELSE b.bucket_start + $3 END)
+) samples
+LEFT JOIN LATERAL (
+    SELECT db_postgresql, db_elasticsearch
+    FROM system_status
+    WHERE create_time = samples.latest_at
+    -- The cast keeps LIMIT from preferring a backward primary-key scan.
+    ORDER BY id::BIGINT DESC
+    LIMIT 1
+) s ON TRUE
 ORDER BY b.bucket_start;
 "#;
 
@@ -910,15 +900,26 @@ mod tests {
         assert!(DATABASE_HISTORY_SQL.contains("FROM system_status"));
     }
 
-    #[tokio::test]
+    #[actix_web::test]
     #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
     async fn history_queries_preserve_buckets_metrics_and_latest_snapshot() {
+        use super::get_database_size_history;
+        use crate::admin::UserBaseI;
+        use actix_web::{App, HttpMessage, test, web};
+        use deadpool_postgres::Pool;
+
         let config: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
             .expect("disposable PG URL")
             .parse()
             .unwrap();
-        let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
-        let connection_task = tokio::spawn(async move { connection.await.unwrap() });
+        let pool = Pool::builder(deadpool_postgres::Manager::new(
+            config,
+            tokio_postgres::NoTls,
+        ))
+        .max_size(1)
+        .build()
+        .unwrap();
+        let client = pool.get().await.unwrap();
         // Session-local table: no application tables or schemas are changed.
         client
             .batch_execute(
@@ -928,6 +929,7 @@ mod tests {
                     cpu JSONB, ram JSONB, disk JSONB,
                     db_postgresql JSONB, db_elasticsearch JSONB
                 );
+                CREATE INDEX ON system_status(create_time);
                 INSERT INTO system_status (create_time, cpu, ram, disk, db_postgresql)
                 VALUES
                     (100, '{"cpu_usage":99}', NULL, NULL, NULL),
@@ -941,6 +943,7 @@ mod tests {
                      '{"disk_total_usage":1,"disk_total_space":0}', '{"db_library_size":"invalid","db_table_size":[]}'),
                     (139, '{"cpu_usage":"invalid"}', NULL, NULL, NULL),
                     (140, '{"cpu_usage":99}', NULL, NULL, NULL);
+                INSERT INTO system_status (create_time) VALUES (-11), (-10), (-9), (0), (9), (10);
                 UPDATE system_status SET db_elasticsearch =
                     '{"enabled":true,"available":true,"primary_size":40,"replica_size":10,"total_size":50,"indices":{"assets":{"primary":40,"replica":10,"total":50}}}'
                     WHERE create_time = 139;
@@ -1020,8 +1023,41 @@ mod tests {
                     .all(|row| row.get::<_, i64>("sample_count") == 0)
             );
         }
+        let across_epoch = client
+            .query(DATABASE_HISTORY_SQL, &[&-10_i64, &10_i64, &10_i64])
+            .await
+            .unwrap();
+        assert_eq!(across_epoch.len(), 2);
+        assert_eq!(across_epoch[0].get::<_, i64>("bucket_start"), -10);
+        assert_eq!(across_epoch[0].get::<_, i64>("sample_count"), 1);
+        assert_eq!(across_epoch[1].get::<_, i64>("bucket_start"), 0);
+        assert_eq!(across_epoch[1].get::<_, i64>("sample_count"), 3);
+
         drop(client);
-        connection_task.await.unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool))
+                .service(get_database_size_history),
+        )
+        .await;
+        let request = test::TestRequest::get()
+            .uri(concat!(
+                "/api/data/database-size-history?granularity=10s",
+                "&start_at=1970-01-01T00:01:41Z&end_at=1970-01-01T00:02:20Z"
+            ))
+            .to_request();
+        request.extensions_mut().insert(UserBaseI {
+            id: 1,
+            username: "fixture".into(),
+            role: crate::access::ADMIN,
+            email: None,
+            limit_login: false,
+            enable_2fa: false,
+        });
+        let response: serde_json::Value = test::call_and_read_body_json(&app, request).await;
+        assert_eq!(response["meta"]["point_count"], 4);
+        assert_eq!(response["data"]["points"][0]["database_size"], 300);
+        assert_eq!(response["data"]["points"][1]["sample_count"], 0);
     }
 
     #[test]

@@ -68,7 +68,7 @@ impl Permission {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Policy {
     pub permissions: Vec<Permission>,
@@ -417,6 +417,8 @@ impl Access {
                     | "/api/userinfo/get"
                     | "/api/totp/get"
                     | "/api/user/security/login-ip-allowlist"
+                    | "/api/user/security/verification-methods"
+                    | crate::sso::browser::INVITATION_START
                     | "/api/version"
                     | "/api/user/login-records"
                     | "/api/system/preferences"
@@ -430,9 +432,12 @@ impl Access {
                 path,
                 "/api/totp/verify"
                     | "/api/totp/bind"
+                    | crate::sso::browser::INVITATION_START
+                    | crate::sso::browser::LOGOUT
                     | "/api/user/password/update"
                     | "/api/userinfo/update"
                     | "/api/user/security/verify"
+                    | "/api/user/security/verification-email"
             ))
             || (*method == Method::PUT && path == "/api/user/security/login-ip-allowlist")
         {
@@ -617,6 +622,70 @@ pub(crate) async fn update(
     write_audit(&tx, context, &event).await?;
     tx.commit().await?;
     Ok(after)
+}
+
+/// Applies SCIM-driven role and permission changes within an existing transaction.
+/// Administrators (`role = 1`) are never modified, and callers cannot escalate to `ADMIN`.
+pub(crate) async fn apply_scim_access(
+    tx: &deadpool_postgres::Transaction<'_>,
+    user_id: i32,
+    new_role: i32,
+    mut policy: Policy,
+    reason: &str,
+    context: &AuditContext,
+) -> Result<Option<Access>, UpdateError> {
+    if !matches!(new_role, USER | READ_ONLY | AUDITOR) {
+        return Err(UpdateError::Invalid("SCIM 权限同步不允许授予管理员角色"));
+    }
+    policy.validate(new_role).map_err(UpdateError::Invalid)?;
+    let row = tx
+        .query_opt(
+            "SELECT role, access_version, access_policy FROM users
+             WHERE id=$1 AND role IN (2,3,4) AND deleted_at IS NULL FOR UPDATE",
+            &[&user_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let before = Access::from_row(&row)?;
+    if before.role == new_role && before.policy.as_ref() == Some(&policy) {
+        return Ok(None);
+    }
+    policy.validate_scanners(tx).await?;
+    let policy_value = serde_json::to_value(&policy)?;
+    let after = Access::from_row(
+        &tx.query_one(
+            "UPDATE users SET role=$2, access_policy=$3, access_version=access_version+1, update_at=NOW()
+             WHERE id=$1 RETURNING role, access_version, access_policy",
+            &[&user_id, &new_role, &policy_value],
+        )
+        .await?,
+    )?;
+    tx.execute(
+        "DELETE FROM api_console_grant WHERE user_id=$1",
+        &[&user_id],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE api_credential SET revoked_at=NOW()
+         WHERE revoked_at IS NULL AND client_id IN (SELECT id FROM api_client WHERE owner_user_id=$1)",
+        &[&user_id],
+    )
+    .await?;
+    if before.role != after.role {
+        tx.execute(
+            "UPDATE session SET is_enable=FALSE, deleted_at=NOW(), deletion_reason='access_role_changed'
+             WHERE user_id=$1 AND is_enable AND deleted_at IS NULL",
+            &[&user_id],
+        )
+        .await?;
+    }
+    let mut event = AuditEvent::system("user_security", "scim.user_access_update", "success")
+        .resource("user", user_id.to_string());
+    event.changes = Some(json!({"before":before,"after":after,"reason":reason}));
+    write_audit(tx, context, &event).await?;
+    Ok(Some(after))
 }
 
 pub(crate) async fn ensure_scan_authorized<C: GenericClient + Sync>(
@@ -1064,6 +1133,10 @@ mod tests {
             .batch_execute(include_str!("../source/database/migrate_open_api.sql"))
             .await
             .unwrap();
+        client
+            .batch_execute(crate::sso::LOGIN_SCHEMA)
+            .await
+            .unwrap();
         let scanner = Uuid::now_v7();
         client.batch_execute("INSERT INTO users(id,username,password,role) VALUES (1,'admin','unused',1),(2,'owner','unused',2),(3,'reader','unused',3);").await.unwrap();
         client.execute("INSERT INTO scanner_info(scanner_id,name,create_user,is_enable,dispatch_scope) VALUES($1,'test',1,true,'shared')", &[&scanner.to_string()]).await.unwrap();
@@ -1173,8 +1246,10 @@ mod tests {
             .unwrap();
         client
             .batch_execute(
-                "INSERT INTO session(user_id,token,csrf_token,totp_verify_successful)
-             VALUES (1,'admin-session','test-csrf',true),(3,'reader-session','reader-csrf',true)",
+                "INSERT INTO oidc_identity(user_id,issuer,subject) VALUES(1,'https://fixture.example.test','administrator');
+             INSERT INTO session(user_id,token,csrf_token,totp_verify_successful,oidc_identity_id)
+             VALUES (1,'admin-session','test-csrf',true,(SELECT id FROM oidc_identity WHERE user_id=1)),
+                    (3,'reader-session','reader-csrf',true,NULL)",
             )
             .await
             .unwrap();

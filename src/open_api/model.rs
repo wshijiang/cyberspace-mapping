@@ -278,6 +278,7 @@ impl Policy {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Principal {
+    pub oauth: bool,
     pub client_pk: i32,
     pub client_id: Uuid,
     pub credential_id: Uuid,

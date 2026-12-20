@@ -292,9 +292,19 @@ pub async fn init_database_table(
         .await?;
     transaction
         .batch_execute(include_str!(
+            "../../source/database/migrate_open_api_oauth.sql"
+        ))
+        .await?;
+    transaction
+        .batch_execute(include_str!(
             "../../source/database/migrate_account_security.sql"
         ))
         .await?;
+    transaction
+        .batch_execute(include_str!("../../source/database/migrate_sso.sql"))
+        .await?;
+    transaction.batch_execute(crate::sso::LOGIN_SCHEMA).await?;
+    transaction.batch_execute(crate::sso::SCIM_SCHEMA).await?;
     transaction
         .batch_execute(include_str!(
             "../../source/database/migrate_notifications.sql"

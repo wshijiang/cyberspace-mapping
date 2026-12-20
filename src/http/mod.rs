@@ -60,6 +60,8 @@ fn reports(cfg: &mut web::ServiceConfig) {
 
 fn identity(cfg: &mut web::ServiceConfig) {
     cfg.configure(crate::human_verification::configure);
+    cfg.configure(crate::sso::http::configure);
+    cfg.configure(crate::sso::browser::configure);
     cfg.service(
         web::resource("/api/login")
             .app_data(web::JsonConfig::default().limit(crate::human_verification::LOGIN_BODY_LIMIT))
@@ -84,6 +86,8 @@ fn identity(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::user::verify_totp_h);
     cfg.service(handlers::user::bind_twofa_h);
     cfg.service(handlers::user::verify_account_action);
+    cfg.service(handlers::user::verification_methods);
+    cfg.service(handlers::user::send_verification_email);
     cfg.service(handlers::user::get_user_info_h);
     cfg.service(handlers::user::update_user_info_h);
     cfg.service(handlers::user::change_password_h);

@@ -33,6 +33,52 @@ use crate::{
 };
 use uuid::Uuid;
 
+pub(crate) fn session_cookies(
+    req: &HttpRequest,
+    session: &str,
+    csrf: &str,
+    ttl: i32,
+) -> (Cookie<'static>, Cookie<'static>) {
+    let cookies = Cookie::build("session", session.to_owned())
+        .path("/")
+        .http_only(true)
+        .secure(crate::tls::request_uses_https(req))
+        .max_age(cookie::time::Duration::seconds(i64::from(ttl)))
+        .same_site(cookie::SameSite::Strict)
+        .finish();
+    let cookie_csrf_token = Cookie::build("csrf_token", csrf.to_owned())
+        .path("/")
+        .secure(crate::tls::request_uses_https(req))
+        .max_age(cookie::time::Duration::seconds(i64::from(ttl)))
+        .same_site(cookie::SameSite::Strict)
+        .finish();
+
+    (cookies, cookie_csrf_token)
+}
+
+pub(crate) async fn oidc_logout(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    session: UserSession,
+    user: UserBaseI,
+) -> HttpResponse {
+    if log_out(&session.session, &pool, "logout", Some(user.id))
+        .await
+        .is_err()
+    {
+        return HttpResponse::ServiceUnavailable().finish();
+    }
+    let mut event = AuditEvent::user("authentication", "auth.logout", "success", &user);
+    event.response_status = Some(200);
+    write_standalone(&pool, &AuditContext::from_request(&req), &event).await;
+    let (session_cookie, csrf_cookie) = expired_auth_cookies(&req, "", "");
+    HttpResponse::NoContent()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .cookie(session_cookie)
+        .cookie(csrf_cookie)
+        .finish()
+}
+
 fn expired_auth_cookies(
     req: &HttpRequest,
     session: &str,
@@ -58,7 +104,7 @@ fn request_source_ip(req: &HttpRequest) -> String {
     get_conn_ip(req)
 }
 
-fn queue_login_notification(
+pub(crate) fn queue_login_notification(
     pool: deadpool_postgres::Pool,
     encryption_key: String,
     user_id: i32,
@@ -213,6 +259,7 @@ pub(crate) async fn user_login_h(
         login_result.user_id,
         &receiveinfo.username,
         "password",
+        None,
     )
     .await
     {
@@ -252,23 +299,8 @@ pub(crate) async fn user_login_h(
             .json(json!({"success": false, "message": "登录状态保存失败，请重试"}));
     }
 
-    let cookies = Cookie::build("session", &t_session)
-        .path("/")
-        .http_only(true)
-        .secure(crate::tls::request_uses_https(&req))
-        .max_age(cookie::time::Duration::seconds(i64::from(
-            session_ttl_seconds,
-        )))
-        .same_site(cookie::SameSite::Strict)
-        .finish();
-    let cookie_csrf_token = Cookie::build("csrf_token", &csrf_token)
-        .path("/")
-        .secure(crate::tls::request_uses_https(&req))
-        .max_age(cookie::time::Duration::seconds(i64::from(
-            session_ttl_seconds,
-        )))
-        .same_site(cookie::SameSite::Strict)
-        .finish();
+    let (cookies, cookie_csrf_token) =
+        session_cookies(&req, &t_session, &csrf_token, session_ttl_seconds);
 
     let total_es = total_start.elapsed();
     let login_function = start.elapsed();
@@ -396,6 +428,51 @@ async fn verify_account_action(
     )
     .await
     .map(|()| json!({"verified":true,"expires_in":300}));
+    crate::open_api::response(&req, result)
+}
+
+#[get("/api/user/security/verification-methods")]
+async fn verification_methods(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Query<EmailVerificationRequest>,
+) -> HttpResponse {
+    crate::open_api::response(
+        &req,
+        account_security::verification_methods(&pool, user.id, &session.session, input.purpose)
+            .await
+            .map(|methods| json!(methods)),
+    )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmailVerificationRequest {
+    purpose: Option<Purpose>,
+}
+
+#[post("/api/user/security/verification-email")]
+async fn send_verification_email(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    config: web::Data<ServerConfig>,
+    network_proxy: web::Data<crate::network_proxy::GlobalProxyState>,
+    input: web::Json<EmailVerificationRequest>,
+) -> HttpResponse {
+    let result = account_security::email::send_code(
+        &pool,
+        &user,
+        &session.session,
+        input.purpose,
+        &config.encrypt_key,
+        &network_proxy,
+    )
+    .await
+    .map(|()| json!({"expires_in":300,"resend_in":60}));
     crate::open_api::response(&req, result)
 }
 
@@ -559,6 +636,14 @@ async fn verify_totp_h(
         };
     }
 
+    let auth_method =
+        match account_security::session_is_oidc(database_conn, user_base_i.id, &session.session)
+            .await
+        {
+            Ok(true) => "oidc_totp",
+            Ok(false) => "password_totp",
+            Err(error) => return crate::open_api::response(&req, Err(error)),
+        };
     let source_ip = request_ip(&req);
     match load_login_allowlist(database_conn, user_base_i.id).await {
         Ok(allowlist) if !login_ip_is_allowed(&allowlist, source_ip) => {
@@ -567,7 +652,7 @@ async fn verify_totp_h(
                 Some(&user_base_i),
                 &user_base_i.username,
                 "ip_not_allowlisted",
-                "password_totp",
+                auth_method,
             );
             event.response_status = Some(403);
             write_standalone(database_conn, &AuditContext::from_request(&req), &event).await;
@@ -644,7 +729,8 @@ async fn verify_totp_h(
                 &AuditContext::from_request(&req),
                 user_base_i.id,
                 &user_base_i.username,
-                "password_totp",
+                auth_method,
+                (auth_method == "oidc_totp").then_some(session.session.as_str()),
             )
             .await
             {
@@ -707,7 +793,7 @@ async fn verify_totp_h(
                 Some(&user_base_i),
                 &user_base_i.username,
                 "totp_login_code_mismatch",
-                "password_totp",
+                auth_method,
             );
             write_standalone(
                 database_conn,
@@ -918,7 +1004,7 @@ async fn change_password_h(
     };
     let row = match transaction
         .query_opt(
-            "SELECT password FROM users WHERE id = $1 AND role IN (1, 2, 3, 4) FOR UPDATE;",
+            "SELECT password,sso_only FROM users WHERE id = $1 AND role IN (1, 2, 3, 4) FOR UPDATE;",
             &[&user_base_i.id],
         )
         .await
@@ -943,6 +1029,10 @@ async fn change_password_h(
             "message": "未找到当前用户"
         }));
     };
+    if row.get::<_, bool>("sso_only") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success":false,"message":"企业账户不允许修改本地密码"}));
+    }
     let password_hash: String = row.get("password");
     if !verify_password(current_password, &password_hash) {
         return HttpResponse::BadRequest().json(json!({

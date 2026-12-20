@@ -126,6 +126,7 @@ pub(crate) struct SessionAuthentication {
     pub(crate) user: UserBaseI,
     pub(crate) csrf_token: String,
     pub(crate) access: crate::access::Access,
+    pub(crate) totp_pending: bool,
 }
 
 pub(crate) enum SessionCheck {
@@ -134,10 +135,25 @@ pub(crate) enum SessionCheck {
 }
 
 pub struct SessionInfo<'a> {
-    session: String,
-    create_time: i64,
-    ttl: i32,
+    pub(crate) session: String,
+    pub(crate) create_time: i64,
+    pub(crate) ttl: i32,
     username: &'a str,
+}
+
+pub(crate) fn create_session_material(
+    ttl: i32,
+    username: &str,
+) -> Result<(SessionInfo<'_>, String), openssl::error::ErrorStack> {
+    let session = SessionInfo {
+        session: Uuid::new_v4().to_string(),
+        create_time: get_unix_epoch_ms(),
+        ttl,
+        username,
+    };
+    let mut bytes = [0; 32];
+    openssl::rand::rand_bytes(&mut bytes)?;
+    Ok((session, base64::encode_block(&bytes)))
 }
 
 impl LoginToken {
@@ -148,16 +164,8 @@ impl LoginToken {
         u_name: &'a str,
         enable_2fa: bool,
     ) -> Result<(SessionInfo<'a>, String), Box<dyn std::error::Error>> {
-        let session = SessionInfo {
-            session: Uuid::new_v4().to_string(),
-            create_time: get_unix_epoch_ms(),
-            ttl,
-            username: u_name,
-        };
-
-        let mut tmp_csrf_token_buffer: [u8; 32] = [0; 32];
-        let csrf_token_base64 = match openssl::rand::rand_bytes(&mut tmp_csrf_token_buffer) {
-            Ok(_) => base64::encode_block(&tmp_csrf_token_buffer),
+        let (session, csrf_token_base64) = match create_session_material(ttl, u_name) {
+            Ok(material) => material,
             Err(e) => {
                 error!(
                     event = "GenerateCSRFTokenError",
@@ -343,6 +351,7 @@ impl LoginToken {
             },
             csrf_token: row.get("csrf_token"),
             access: crate::access::Access::from_row(&row)?,
+            totp_pending: !row.get::<_, bool>("totp_verify_successful"),
         }))
     }
 

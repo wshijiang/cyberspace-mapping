@@ -26,6 +26,7 @@ pub struct AuditQuery {
     end: Option<DateTime<Utc>>,
     page: Option<i64>,
     page_size: Option<i64>,
+    include_total: Option<bool>,
     before_at: Option<DateTime<Utc>>,
     before_id: Option<i64>,
 }
@@ -172,7 +173,7 @@ pub(crate) async fn list_audit_events(
     };
 
     let (page, page_size) = pagination(query.page, query.page_size);
-    let offset = (page - 1) * page_size;
+    let offset = (page - 1).saturating_mul(page_size);
     let client = match pool.get().await {
         Ok(client) => client,
         Err(error_value) => {
@@ -186,14 +187,20 @@ pub(crate) async fn list_audit_events(
         }
     };
     let (filter_sql, filter_params) = audit_filter(&query, &categories);
-    let count_sql = format!("SELECT COUNT(*) FROM audit_event{filter_sql}");
-    let total: i64 = match client.query_one(&count_sql, &filter_params).await {
-        Ok(row) => row.get(0),
-        Err(error_value) => {
-            error_logs_error(&req, "AuditQueryError", "database_operation", &error_value);
-            return HttpResponse::InternalServerError().finish();
+    let include_total = query.include_total.unwrap_or(true);
+    let total: Option<i64> = if include_total {
+        let count_sql = format!("SELECT COUNT(*) FROM audit_event{filter_sql}");
+        match client.query_one(&count_sql, &filter_params).await {
+            Ok(row) => Some(row.get(0)),
+            Err(error_value) => {
+                error_logs_error(&req, "AuditQueryError", "database_operation", &error_value);
+                return HttpResponse::InternalServerError().finish();
+            }
         }
+    } else {
+        None
     };
+    let limit = page_size + i64::from(!include_total);
     let list_sql = format!(
         "SELECT event_id, occurred_at, category, action, outcome, severity, actor_type, actor_id, \
          actor_name, resource_type, resource_id, request_id, source_ip, user_agent, \
@@ -204,7 +211,7 @@ pub(crate) async fn list_audit_events(
         filter_params.len() + 2,
     );
     let mut params = filter_params;
-    params.push(&page_size);
+    params.push(&limit);
     params.push(&offset);
     let rows = match client.query(&list_sql, &params).await {
         Ok(rows) => rows,
@@ -213,8 +220,13 @@ pub(crate) async fn list_audit_events(
             return HttpResponse::InternalServerError().finish();
         }
     };
+    let mut pagination = json!({"page": page, "page_size": page_size, "total": total});
+    if !include_total {
+        pagination["has_more"] = json!(rows.len() > page_size as usize);
+    }
     let items: Vec<AuditEventResponse> = rows
         .into_iter()
+        .take(page_size as usize)
         .map(|row| event_from_row(row, user.role != crate::access::ADMIN))
         .collect();
 
@@ -235,7 +247,7 @@ pub(crate) async fn list_audit_events(
     HttpResponse::Ok().json(json!({
         "success": true,
         "items": items,
-        "pagination": {"page": page, "page_size": page_size, "total": total}
+        "pagination": pagination
     }))
 }
 
@@ -453,6 +465,7 @@ mod tests {
             end: None,
             page: None,
             page_size: None,
+            include_total: None,
             before_at: None,
             before_id: None,
         }
@@ -504,6 +517,103 @@ mod tests {
     fn pagination_bounds_are_stable() {
         assert_eq!(pagination(Some(-1), Some(500)), (1, 100));
         assert_eq!(pagination(None, None), (1, 25));
+    }
+
+    #[actix_web::test]
+    #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+    async fn audit_list_supports_pagination_without_counting() {
+        use actix_web::{App, HttpMessage, test};
+        use deadpool_postgres::Manager;
+        use tokio_postgres::NoTls;
+
+        let mut config: tokio_postgres::Config = std::env::var("STORAGE_TEST_DATABASE_URL")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let schema = format!("audit_pagination_{}", Uuid::new_v4().simple());
+        config.options(format!("-c search_path={schema}"));
+        let pool = super::Pool::builder(Manager::new(config, NoTls))
+            .build()
+            .unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        client
+            .batch_execute(include_str!("../../source/database/init.sql"))
+            .await
+            .unwrap();
+        client
+            .batch_execute(
+                "INSERT INTO audit_event (event_id, occurred_at, category, action, outcome, actor_type)
+                 SELECT gen_random_uuid(), '2026-01-01',
+                        CASE WHEN n <= 4 THEN 'task' ELSE 'audit' END,
+                        'fixture.' || n, 'success', 'system'
+                 FROM generate_series(1, 5) AS n",
+            )
+            .await
+            .unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(super::web::Data::new(pool.clone()))
+                .service(super::list_audit_events),
+        )
+        .await;
+        for (params, expected_total, expected_has_more, expected_actions) in [
+            (
+                "",
+                super::json!(4),
+                super::Value::Null,
+                vec!["fixture.4", "fixture.3"],
+            ),
+            (
+                "&include_total=false",
+                super::Value::Null,
+                super::json!(true),
+                vec!["fixture.4", "fixture.3"],
+            ),
+            (
+                "&include_total=false&page=2",
+                super::Value::Null,
+                super::json!(false),
+                vec!["fixture.2", "fixture.1"],
+            ),
+            (
+                "&include_total=false&page=3",
+                super::Value::Null,
+                super::json!(false),
+                vec![],
+            ),
+        ] {
+            let request = test::TestRequest::get()
+                .uri(&format!(
+                    "/api/audit/events?category=task&page_size=2{params}"
+                ))
+                .to_request();
+            request.extensions_mut().insert(super::UserBaseI {
+                id: 1,
+                username: "fixture".into(),
+                role: crate::access::ADMIN,
+                email: None,
+                limit_login: false,
+                enable_2fa: false,
+            });
+            let response: super::Value = test::call_and_read_body_json(&app, request).await;
+            assert_eq!(response["pagination"]["total"], expected_total);
+            assert_eq!(response["pagination"]["has_more"], expected_has_more);
+            let actions: Vec<_> = response["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["action"].as_str().unwrap())
+                .collect();
+            assert_eq!(actions, expected_actions);
+        }
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
     }
 
     #[test]

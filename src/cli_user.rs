@@ -32,8 +32,12 @@ pub(crate) async fn execute(
     data_import: &crate::data_import::DataImportConfig,
     data_export: &crate::data_export::DataExportConfig,
     frontend: (&crate::frontend_deployment::Overrides, &'static str),
+    sso_trust: &crate::sso::provider::TrustConfig,
 ) -> CliResult {
     match command {
+        ServerCommand::Sso { command } => {
+            crate::sso::cli::execute(pool, command, encrypt_key, sso_trust).await
+        }
         ServerCommand::Frontend { command } => {
             crate::frontend_deployment::execute(pool, command, frontend.0, frontend.1)
                 .await

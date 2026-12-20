@@ -125,6 +125,20 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 
 数组使用 JSON 编码：`NM__HUMAN_VERIFICATION__ACTIONS='["login"]'`。密钥文件输入例如 `NM__HUMAN_VERIFICATION__TURNSTILE__SECRET_KEY_FILE=/run/secrets/turnstile_secret`，需先只读挂载且不得同时提供直接值。
 
+### 企业单点登录（SSO）
+
+默认关闭；控制台启用 SSO 配置后使用以下受信任部署配置。配置步骤见[企业单点登录](SSO.md)。
+
+| 环境变量 | 类型 | 容器默认值 | 作用与约束 |
+| --- | --- | --- | --- |
+| `NM__SSO_TRUST__ISSUER` | 字符串 | 未设置 | 允许的企业身份提供方签发者 HTTPS 地址；须与 IdP Discovery 的 issuer 完全一致 |
+| `NM__SSO_TRUST__WEB_ORIGIN` | 字符串 | 未设置 | 允许的控制台前端 HTTPS 来源；登录完成后跳回此来源 |
+| `NM__SSO_TRUST__CALLBACK_ORIGIN` | 字符串 | 未设置 | 对外公开 API 的 HTTPS 来源；其 `/api/auth/oidc/callback` 须与草稿回调地址一致 |
+| `NM__SSO_TRUST__CA_CERTIFICATE_FILE` | 路径字符串 | 未设置 | 自建 IdP 私有 CA 的容器内 PEM 路径；信任系统 CA 时留空 |
+| `NM__SSO_TRUST__OPEN_API_OAUTH_ENABLED` | 布尔值 | `false` | 是否启用开放平台 OAuth 机器令牌校验 |
+| `NM__SSO_TRUST__OPEN_API_OAUTH_AUDIENCE` | 字符串 | 未设置 | 开放平台 OAuth 令牌期望的 `aud` 受众值；启用时必填 |
+| `NM__SSO_TRUST__OPEN_API_OAUTH_TOKEN_URL` | 字符串 | 未设置 | 开放平台 OAuth 令牌端点 HTTPS URL；须与 `ISSUER` 同源且启用时必填 |
+
 ### PostgreSQL
 
 | 环境变量 | 类型 | 容器默认值 | 作用与约束 |

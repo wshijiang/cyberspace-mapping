@@ -85,6 +85,10 @@ TOML/env 只初始化缺失记录；保存后的数据库记录优先。Secret �
 
 每次新的登录页、公开配置和密码登录都读取数据库权威版本，各实例按版本复用已校验的验证器，不需要轮询或重启。读库失败、记录丢失或配置无效时拒绝新的登录，不回退到旧的关闭策略。已开始的请求使用该请求取得的配置，已登录会话沿用原规则。完整字段、CSP 和停用步骤见[登录人机验证](HUMAN_VERIFICATION.md)。
 
+## 单点登录草稿
+
+管理员可在「设置 → 单点登录」或使用 `sso` CLI 维护 OIDC 客户端草稿。草稿和修订保存在 `runtime_configuration` 和 `runtime_configuration_revision`，独立加密的客户端密钥保存在 `sso_client_secret`。当前生效修订为空。配置字段、CLI 示例和 API 见 [企业单点登录](SSO.md)。
+
 ## 扫描器运行配置
 
 扫描器运行参数是另一套独立配置，按扫描器保存到 `scanner_runtime_configuration` 及其修订表，不属于上面的全局 namespace：

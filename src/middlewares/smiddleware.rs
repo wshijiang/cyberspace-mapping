@@ -116,6 +116,8 @@ where
         let public = path == "/api/login"
             || frontend_config_request
             || scanner_api_request
+            || crate::sso::browser::public_request(req.method(), &path)
+            || crate::sso::scim::is_request(&path)
             || crate::human_verification::is_public_request(req.method(), &path);
         let legacy_dashboard = path.starts_with("/dashboard")
             && req
@@ -189,7 +191,9 @@ where
                 pool: g_pool.clone(),
             };
 
-            let require_totp = path != "/api/totp/verify" && !scanner_api_request;
+            let require_totp = path != "/api/totp/verify"
+                && path != crate::frontend_deployment::SESSION_PATH
+                && !scanner_api_request;
 
             match login_t.check_token(&session, require_totp).await {
                 Ok(SessionCheck::Valid(authentication)) => {
@@ -220,6 +224,12 @@ where
                         return Ok(req.into_response(resp).map_into_right_body());
                     }
                     req.extensions_mut().insert(access);
+                    if path == crate::frontend_deployment::SESSION_PATH {
+                        req.extensions_mut()
+                            .insert(crate::frontend_deployment::TotpPending(
+                                authentication.totp_pending,
+                            ));
+                    }
                     // 将操作者写入最外层 wrap_fn 预置的槽位，供请求日志采集（request_log）。
                     // 槽位仅在采集开启且未被跳过的请求上存在；匿名/被拒绝请求保持 NULL。
                     if let Some(slot) = req.extensions().get::<RequestActor>() {

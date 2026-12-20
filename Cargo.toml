@@ -80,6 +80,7 @@ tempfile = "3.27.0"
 malevich = "1.25.0"
 psl = "2.1.278"
 psl-types = "2.0.11"
+openidconnect = { version = "4.0.1", default-features = false }
 
 [features]
 default = []
