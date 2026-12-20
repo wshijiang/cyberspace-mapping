@@ -259,6 +259,7 @@ pub(crate) async fn user_login_h(
         login_result.user_id,
         &receiveinfo.username,
         "password",
+        None,
     )
     .await
     {
@@ -729,6 +730,7 @@ async fn verify_totp_h(
                 user_base_i.id,
                 &user_base_i.username,
                 auth_method,
+                (auth_method == "oidc_totp").then_some(session.session.as_str()),
             )
             .await
             {

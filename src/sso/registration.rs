@@ -15,6 +15,7 @@ pub(super) struct Account {
     pub identity_id: i64,
     pub username: String,
     pub totp: bool,
+    pub sso_only: bool,
 }
 
 pub(super) async fn linked_account(
@@ -23,7 +24,7 @@ pub(super) async fn linked_account(
     subject: &str,
 ) -> Result<Option<Account>> {
     let row = tx.query_opt(
-        "SELECT u.id,u.username,COALESCE(u.enable_2fa,FALSE) AS enable_2fa,i.id AS identity_id
+        "SELECT u.id,u.username,u.sso_only,COALESCE(u.enable_2fa,FALSE) AS enable_2fa,i.id AS identity_id
          FROM oidc_identity i JOIN users u ON u.id=i.user_id
          WHERE i.issuer=$1 AND i.subject=$2 AND i.revoked_at IS NULL
            AND u.role BETWEEN 1 AND 4 AND NOT u.limit_login AND u.disabled_at IS NULL AND u.deleted_at IS NULL
@@ -35,6 +36,7 @@ pub(super) async fn linked_account(
         identity_id: row.get("identity_id"),
         username: row.get("username"),
         totp: row.get("enable_2fa"),
+        sso_only: row.get("sso_only"),
     }))
 }
 
@@ -84,10 +86,10 @@ pub(super) async fn invite(
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
+    lifecycle::config_lock(&tx).await?;
     let (actor, mut event) =
         lifecycle::actor(&tx, caller, "config.sso.registration_invite").await?;
     let actor = actor.ok_or_else(ApiError::forbidden)?;
-    lifecycle::config_lock(&tx).await?;
     let active = lifecycle::active(&tx)
         .await?
         .ok_or_else(|| ApiError::bad("请先启用 SSO"))?;
@@ -232,9 +234,9 @@ pub(super) async fn provision(
     let policy = serde_json::to_value(Policy::for_new_user(READ_ONLY))
         .map_err(|_| ApiError::unavailable())?;
     let id: i32 = tx.query_opt(
-        "INSERT INTO users(username,email,password,role,sso_only,access_policy,login_error_count)
-         VALUES($1,$2,'1',$3,TRUE,$4,0) ON CONFLICT(username) DO NOTHING RETURNING id",
-        &[&identity.username,&email,&READ_ONLY,&policy],
+        "INSERT INTO users(username,email,password,role,sso_only,access_policy,login_error_count,oidc_email_issued_at)
+         VALUES($1,$2,'1',$3,TRUE,$4,0,$5) ON CONFLICT(username) DO NOTHING RETURNING id",
+        &[&identity.username,&email,&READ_ONLY,&policy,&identity.issued_at],
     ).await?.ok_or_else(conflict)?.get(0);
     let identity_id = tx
         .query_one(
@@ -254,5 +256,6 @@ pub(super) async fn provision(
         identity_id,
         username: identity.username.clone(),
         totp: false,
+        sso_only: true,
     })
 }

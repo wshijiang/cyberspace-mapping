@@ -11,6 +11,27 @@ const SETTINGS: &str = r#"{
     "session_ttl_seconds": 28800
 }"#;
 
+async fn pending_login(
+    pool: &Pool,
+    key: &str,
+    registration_invitation: Option<uuid::Uuid>,
+) -> browser::Pending {
+    let client = pool.get().await.unwrap();
+    let active = lifecycle::active(&client).await.unwrap().unwrap();
+    let state = uuid::Uuid::new_v4().to_string();
+    let proof = "fixture-browser-proof";
+    let (nonce, tag, encrypted) =
+        crate::identity::encrypt_data(&[b'a'; 43], &encryption_key(key).unwrap()).unwrap();
+    client.execute(
+        "INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,generation,nonce,encrypted_verifier,return_path,registration_invitation_id)
+         VALUES($1,$2,$3,$4,'fixture-nonce',$5,'/',$6)",
+        &[&openssl::sha::sha256(state.as_bytes()).to_vec(), &openssl::sha::sha256(proof.as_bytes()).to_vec(),
+          &active.candidate.revision, &active.generation, &[nonce, tag, encrypted].concat(), &registration_invitation],
+    ).await.unwrap();
+    drop(client);
+    browser::consume(pool, key, &state, proof).await.unwrap()
+}
+
 #[test]
 fn accepts_exact_https_endpoints_and_rejects_ambiguous_urls() {
     let settings: Settings = serde_json::from_str(SETTINGS).unwrap();
@@ -474,6 +495,86 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     assert_eq!(user.get::<_, &str>("password"), "1");
     assert_eq!(user.get::<_, i32>("role"), crate::access::READ_ONLY);
     assert!(user.get::<_, bool>("sso_only"));
+
+    let login_request = http_test::TestRequest::default().to_http_request();
+    let claim = |subject: &str, email: Option<&str>, issued_at: i64| provider::Identity {
+        subject: subject.into(),
+        username: "directory-user".into(),
+        email: email.map(str::to_owned),
+        sid: None,
+        auth_time: None,
+        issued_at,
+    };
+    for (claimed_email, issued_at, expected) in [
+        (None, 1, "provisioned@example.invalid"),
+        (
+            Some("updated@example.invalid"),
+            4,
+            "updated@example.invalid",
+        ),
+        (None, 5, "updated@example.invalid"),
+        (Some("older@example.invalid"), 3, "updated@example.invalid"),
+    ] {
+        let pending = pending_login(&pool, &key, None).await;
+        browser::make_session(
+            &pool,
+            &pending,
+            claim("99999", claimed_email, issued_at),
+            &login_request,
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .query_one("SELECT email FROM users WHERE id=$1", &[&account.id])
+                .await
+                .unwrap()
+                .get::<_, &str>(0),
+            expected
+        );
+    }
+    browser::complete_invitation(
+        &pool,
+        &bind_pending,
+        bind_id,
+        claim("member-sub", Some("local@example.invalid"), 6),
+        &context,
+    )
+    .await
+    .unwrap();
+    for (subject, email, user_id, expected) in [
+        (
+            "member-sub",
+            "directory@example.invalid",
+            2,
+            "local@example.invalid",
+        ),
+        (
+            "99999",
+            "LOCAL@example.invalid",
+            account.id,
+            "updated@example.invalid",
+        ),
+    ] {
+        browser::make_session(
+            &pool,
+            &pending_login(&pool, &key, None).await,
+            claim(subject, Some(email), 6),
+            &login_request,
+            &context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .query_one("SELECT email FROM users WHERE id=$1", &[&user_id])
+                .await
+                .unwrap()
+                .get::<_, &str>(0),
+            expected
+        );
+    }
     client
         .execute(
             "UPDATE users SET password=$1,enable_2fa=TRUE,totp_secret='fixture' WHERE id=$2",
@@ -507,11 +608,82 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         json!(methods),
         json!({"password":false,"totp":false,"email":true,"default_method":"email","password_change_allowed":false})
     );
+    let secret = [41; 20];
+    let (nonce, tag, ciphertext_totp) =
+        crate::identity::encrypt_data(&secret, &encryption_key(&key).unwrap()).unwrap();
+    let totp_secret = openssl::base64::encode_block(&[nonce, tag, ciphertext_totp].concat());
+    client
+        .execute(
+            "UPDATE users SET totp_secret=$1 WHERE id=$2",
+            &[&totp_secret, &account.id],
+        )
+        .await
+        .unwrap();
+    let login = browser::make_session(
+        &pool,
+        &pending_login(&pool, &key, None).await,
+        claim("99999", Some("after-totp@example.invalid"), 7),
+        &login_request,
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .query_one("SELECT email FROM users WHERE id=$1", &[&account.id])
+            .await
+            .unwrap()
+            .get::<_, &str>(0),
+        "updated@example.invalid"
+    );
+    let submit_totp = |code: &str| {
+        http_test::TestRequest::post()
+            .uri("/api/totp/verify")
+            .cookie(Cookie::new("session", login.session.clone()))
+            .insert_header(("X-CSRF-Token", login.csrf.as_str()))
+            .set_json(json!({"token":code}))
+            .to_request()
+    };
+    let rejected = http_test::call_service(&app, submit_totp("invalid")).await;
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        client
+            .query_one("SELECT email FROM users WHERE id=$1", &[&account.id])
+            .await
+            .unwrap()
+            .get::<_, &str>(0),
+        "updated@example.invalid"
+    );
+    let current_code = crate::account_security::build_totp(&secret, None)
+        .unwrap()
+        .generate_current()
+        .to_string();
+    let accepted = http_test::call_service(&app, submit_totp(&current_code)).await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let refreshed = client
+        .query_one(
+            "SELECT u.email, s.oidc_pending_email, s.totp_verify_successful FROM users u
+         JOIN session s ON s.user_id=u.id WHERE s.token=$1",
+            &[&login.session],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed.get::<_, &str>("email"),
+        "after-totp@example.invalid"
+    );
+    assert!(
+        refreshed
+            .get::<_, Option<String>>("oidc_pending_email")
+            .is_none()
+    );
+    assert!(refreshed.get::<_, bool>("totp_verify_successful"));
     let tx = client.transaction().await.unwrap();
     lifecycle::config_lock(&tx).await.unwrap();
     let mut identity = identity;
     identity.subject = "different".into();
     identity.username = "different".into();
+    identity.email = Some("after-totp@example.invalid".into());
     assert_eq!(
         registration::provision(
             &tx,
@@ -557,6 +729,15 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         .unwrap()
         .unwrap()
         .generation;
+    let missing_email = browser::make_session(
+        &pool,
+        &pending_login(&pool, &key, Some(id)).await,
+        claim("new-user", None, 8),
+        &login_request,
+        &context,
+    )
+    .await;
+    assert_eq!(missing_email.err().unwrap().code, "oidc_email_required");
     registration::check_invitation(&client, id, generation)
         .await
         .unwrap();
@@ -1117,9 +1298,18 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
     let updated: Value = http_test::read_body_json(patch_resp).await;
     assert_eq!(updated["userName"], "bob.updated");
     assert_eq!(updated["emails"][0]["value"], "bob.new@example.invalid");
+    let scim_email_issued_at: i64 = client
+        .query_one(
+            "SELECT oidc_email_issued_at FROM users WHERE id=$1",
+            &[&bob_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(scim_email_issued_at > 0);
 
     // Admin user PUT/PATCH syncs profile (username & email), while ignoring deactivation, role/access changes, and DELETE
-    let admin_put = http_test::call_service(
+    let admin_patch_request = http_test::call_service(
         &app,
         scim_req(http_test::TestRequest::put().uri("/api/scim/v2/Users/1"))
             .insert_header(("Content-Type", "application/scim+json"))
@@ -1133,8 +1323,29 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
                 .to_string(),
             )
             .to_request(),
-    )
-    .await;
+    );
+    let login_request = http_test::TestRequest::default().to_http_request();
+    let pending = pending_login(&pool, &key, None).await;
+    let admin_login = browser::make_session(
+        &pool,
+        &pending,
+        provider::Identity {
+            subject: "admin-sub".into(),
+            username: "scim-admin".into(),
+            email: None,
+            sid: None,
+            auth_time: None,
+            issued_at: chrono::Utc::now().timestamp(),
+        },
+        &login_request,
+        &context,
+    );
+    let (admin_put, admin_login) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(admin_patch_request, admin_login)
+    })
+    .await
+    .expect("concurrent SCIM profile sync and OIDC login should finish");
+    assert!(admin_login.is_ok());
     assert_eq!(admin_put.status(), StatusCode::OK);
     let admin_patch = http_test::call_service(
         &app,

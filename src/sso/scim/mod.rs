@@ -1177,10 +1177,13 @@ async fn apply_user_update(
                  SET username = $1,
                      email = $2,
                      disabled_at = CASE WHEN $3 THEN NULL ELSE COALESCE(disabled_at, NOW()) END,
+                     oidc_email_issued_at = CASE WHEN $5 AND sso_only THEN
+                         GREATEST(oidc_email_issued_at, FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::BIGINT)
+                         ELSE oidc_email_issued_at END,
                      update_at = NOW()
                  WHERE id = $4
                  RETURNING update_at",
-                &[&new_username, &new_email, &new_active, &user.id],
+                &[&new_username, &new_email, &new_active, &user.id, &email_changed],
             )
             .await
             .map_err(|error| {
@@ -1567,6 +1570,7 @@ pub(super) async fn claim_unlinked_account(
             identity_id,
             username,
             totp,
+            sso_only: true,
         }))
     } else {
         let exists: bool = tx

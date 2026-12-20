@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use actix_web::{HttpRequest, HttpResponse, Responder, get, web};
 use chrono::{DateTime, Utc};
-use deadpool_postgres::Pool;
+use deadpool_postgres::{Pool, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_postgres::types::ToSql;
@@ -109,9 +109,28 @@ pub(crate) async fn record_completed_login(
     user_id: i32,
     username: &str,
     auth_method: &str,
+    pending_oidc_session: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
+    if let Some(token) = pending_oidc_session {
+        crate::sso::refresh_pending_login_email(&transaction, context, user_id, token)
+            .await
+            .map_err(|error| std::io::Error::other(error.code))?;
+    }
+    record_completed_login_in_transaction(&transaction, context, user_id, username, auth_method)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn record_completed_login_in_transaction(
+    transaction: &Transaction<'_>,
+    context: &AuditContext,
+    user_id: i32,
+    username: &str,
+    auth_method: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let occurred_at = get_unix_epoch_ms();
     let source_ip: Option<IpAddr> = context.source_ip;
     let updated = transaction
@@ -134,8 +153,7 @@ pub(crate) async fn record_completed_login(
     event.actor_name = Some(username.to_owned());
     event.response_status = Some(200);
     event.metadata = json!({"auth_method": auth_method});
-    write_audit(&transaction, context, &event).await?;
-    transaction.commit().await?;
+    write_audit(transaction, context, &event).await?;
     Ok(())
 }
 

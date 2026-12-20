@@ -17,12 +17,15 @@ CREATE TABLE IF NOT EXISTS oidc_identity (
 CREATE UNIQUE INDEX IF NOT EXISTS oidc_identity_user_issuer_active
     ON oidc_identity(user_id, issuer) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS users_oidc_email_lookup ON users(lower(email)) WHERE email IS NOT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS oidc_email_issued_at BIGINT;
 
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_identity_id BIGINT REFERENCES oidc_identity(id);
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_sid TEXT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_client_id TEXT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_auth_time BIGINT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_return_path TEXT;
+ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_pending_email TEXT;
+ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_pending_email_issued_at BIGINT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS oidc_link_verified_until TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS oidc_active_session_identity ON session(oidc_identity_id, oidc_sid)
     WHERE is_enable AND oidc_identity_id IS NOT NULL;

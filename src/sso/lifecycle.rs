@@ -87,6 +87,7 @@ pub(super) async fn secret(
     String::from_utf8(plain).map_err(|_| ApiError::unavailable())
 }
 
+/// Acquire the SSO configuration lock before locking users or sessions in the same transaction.
 pub(super) async fn config_lock(tx: &Transaction<'_>) -> Result<(i64, Value)> {
     let row = tx
         .query_one(
@@ -141,8 +142,8 @@ pub(super) async fn change_activation(
         Activation::Rollback(_) => "config.sso.rollback",
         Activation::Disable => "config.sso.disable",
     };
-    let (user_id, mut event) = actor(&tx, caller, event_name).await?;
     let (current, document) = config_lock(&tx).await?;
+    let (user_id, mut event) = actor(&tx, caller, event_name).await?;
     if current != revision.expected_revision {
         return Err(super::conflict());
     }
@@ -245,8 +246,8 @@ pub(super) async fn invitation(
     } else {
         "config.sso.invite"
     };
-    let (_, mut event) = actor(&tx, caller, action).await?;
     config_lock(&tx).await?;
+    let (_, mut event) = actor(&tx, caller, action).await?;
     let row = tx.query_opt("SELECT id FROM users WHERE id=$1 AND role BETWEEN 1 AND 4 AND NOT limit_login AND deleted_at IS NULL AND disabled_at IS NULL", &[&user_id]).await?;
     if row.is_none() {
         return Err(ApiError::missing());
@@ -373,6 +374,7 @@ pub(super) async fn unbind(
 ) -> Result<Value> {
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
+    config_lock(&tx).await?;
     let (_, mut event) = actor(&tx, caller, "config.sso.unbind").await?;
     tx.query_opt(
         "SELECT id FROM users WHERE id=$1 AND role BETWEEN 1 AND 4 FOR UPDATE",
@@ -380,7 +382,6 @@ pub(super) async fn unbind(
     )
     .await?
     .ok_or_else(ApiError::missing)?;
-    config_lock(&tx).await?;
     tx.execute(
         "UPDATE oidc_invitation SET expires_at=NOW() WHERE user_id=$1 AND purpose='bind' AND completed_at IS NULL",
         &[&user_id],
@@ -422,8 +423,8 @@ pub(super) async fn retire_secret(
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
-    let (id, mut event) = actor(&tx, caller, "config.sso.secret_retire").await?;
     let (revision, document) = config_lock(&tx).await?;
+    let (id, mut event) = actor(&tx, caller, "config.sso.secret_retire").await?;
     if revision != edit.expected_revision {
         return Err(super::conflict());
     }
@@ -470,8 +471,8 @@ pub(super) async fn revoke_issuer(
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
-    let (_, mut event) = actor(&tx, caller, "config.sso.sessions_revoke").await?;
     config_lock(&tx).await?;
+    let (_, mut event) = actor(&tx, caller, "config.sso.sessions_revoke").await?;
     if active(&tx)
         .await?
         .is_some_and(|value| value.candidate.settings.issuer == issuer)

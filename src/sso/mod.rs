@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::{UserBaseI, UserSession};
-use crate::audit::{self, AuditContext, AuditEvent};
+use crate::audit::{self, AuditContext};
 use crate::open_api::{ApiError, Result};
 use crate::runtime_config::{PersistError, persist_in_transaction};
 
 pub(crate) mod browser;
 pub(crate) mod cli;
+mod email;
 pub(crate) mod http;
 mod lifecycle;
 pub(crate) mod logout;
@@ -20,6 +21,8 @@ pub(crate) mod scim;
 
 pub(crate) const LOGIN_SCHEMA: &str = include_str!("../../source/database/migrate_sso_login.sql");
 pub(crate) const SCIM_SCHEMA: &str = include_str!("../../source/database/migrate_sso_scim.sql");
+
+pub(crate) use email::refresh_pending_login_email;
 
 const NAMESPACE: &str = "sso";
 const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
@@ -276,29 +279,12 @@ async fn save(
     }
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
-    let (user_id, mut event) = match actor {
-        Actor::Admin(user, session) => {
-            crate::account_security::require_sso_admin(&tx, user.id, &session.session).await?;
-            (
-                Some(user.id),
-                AuditEvent::user("configuration", "config.sso.update", "success", user),
-            )
-        }
-        Actor::Cli => (
-            None,
-            AuditEvent::system("configuration", "config.sso.update", "success"),
-        ),
-    };
-    let row = tx
-        .query_one(
-            "SELECT document, revision FROM runtime_configuration WHERE namespace = $1 FOR UPDATE",
-            &[&NAMESPACE],
-        )
-        .await?;
-    if row.get::<_, i64>("revision") != revision.expected_revision {
+    let (current, document) = lifecycle::config_lock(&tx).await?;
+    let (user_id, mut event) = lifecycle::actor(&tx, actor, "config.sso.update").await?;
+    if current != revision.expected_revision {
         return Err(conflict());
     }
-    let mut draft = decode(row.get("document"))?;
+    let mut draft = decode(document)?;
     let previous_secret_version = draft.secret_version;
     match change {
         Change::Settings(settings) => {

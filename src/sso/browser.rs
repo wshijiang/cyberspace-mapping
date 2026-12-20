@@ -221,6 +221,9 @@ async fn invited_start(
         limited(&pool, &req).await?;
         let mut connection = pool.get().await?;
         let local_tx = connection.transaction().await?;
+        if input.id.is_none() {
+            lifecycle::config_lock(&local_tx).await?;
+        }
         let local_session = account_security::lock_oidc_verification(
             &local_tx,
             user.id,
@@ -237,7 +240,6 @@ async fn invited_start(
             ).await?.ok_or_else(denied)?;
             (id, lifecycle::candidate(&local_tx, row.get(0)).await?, row.get::<_, &str>(1) == TRIAL)
         } else {
-            lifecycle::config_lock(&local_tx).await?;
             let active = lifecycle::active(&local_tx).await?.ok_or_else(ApiError::missing)?;
             provider.check(&active.candidate.settings)?;
             if lifecycle::bound_identity(&local_tx, user.id, &active.candidate.settings.issuer).await?.is_some() {
@@ -303,6 +305,7 @@ pub(super) async fn pilot_start(
         limited(&pool, &req).await?;
         let mut client = pool.get().await?;
         let tx = client.transaction().await?;
+        let (revision, _) = lifecycle::config_lock(&tx).await?;
         let local_session = account_security::lock_oidc_verification(
             &tx,
             user.id,
@@ -311,7 +314,6 @@ pub(super) async fn pilot_start(
             true,
         )
         .await?;
-        let (revision, _) = lifecycle::config_lock(&tx).await?;
         if matches!(input.action, PilotAction::Bind) && input.revision != revision {
             return Err(super::conflict());
         }
@@ -590,6 +592,7 @@ pub(super) async fn complete_invitation(
 ) -> Result<String> {
     let mut client = pool.get().await?;
     let tx = client.transaction().await?;
+    lifecycle::config_lock(&tx).await?;
     let row = tx
         .query_opt(
             "SELECT i.user_id FROM oidc_invitation i JOIN users u ON u.id=i.user_id
@@ -605,7 +608,6 @@ pub(super) async fn complete_invitation(
          AND totp_verify_successful AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000 FOR UPDATE",
         &[&pending.local_session,&user_id],
     ).await?.is_none() { return Err(denied()); }
-    lifecycle::config_lock(&tx).await?;
     let row = tx
         .query_opt(
             "UPDATE oidc_invitation SET completed_at=NOW()
@@ -666,16 +668,16 @@ pub(super) async fn complete_invitation(
     Ok(purpose)
 }
 
-struct LocalLogin {
-    session: String,
-    csrf: String,
+pub(super) struct LocalLogin {
+    pub(super) session: String,
+    pub(super) csrf: String,
     ttl: i32,
     totp: bool,
     user_id: i32,
     username: String,
 }
 
-async fn make_session(
+pub(super) async fn make_session(
     pool: &Pool,
     pending: &Pending,
     identity: Identity,
@@ -687,7 +689,6 @@ async fn make_session(
     let issuer = &pending.candidate.settings.issuer;
     let client_id = &pending.candidate.settings.client_id;
     super::logout::check_login(&tx, issuer, client_id, &identity).await?;
-    let account = registration::linked_account(&tx, issuer, &identity.subject).await?;
     lifecycle::config_lock(&tx).await?;
     let active = lifecycle::active(&tx).await?.ok_or_else(denied)?;
     if Some(active.generation) != pending.generation
@@ -695,6 +696,7 @@ async fn make_session(
     {
         return Err(denied());
     }
+    let account = registration::linked_account(&tx, issuer, &identity.subject).await?;
     let account = if let Some(invitation) = pending.registration_invitation {
         if account.is_some() {
             return Err(registration::invalid_invitation());
@@ -750,6 +752,8 @@ async fn make_session(
         .min(pending.candidate.settings.session_ttl_seconds as i32);
     let username = account.username;
     let totp = account.totp;
+    let verified_email = identity.email.as_deref().filter(|_| account.sso_only);
+    let pending_email = verified_email.filter(|_| totp);
     let (session, csrf) = crate::login::create_session_material(ttl, &username)
         .map_err(|_| ApiError::unavailable())?;
     insert_session(
@@ -762,6 +766,7 @@ async fn make_session(
         client_id,
         totp,
         &pending.return_path,
+        pending_email,
     )
     .await?;
     let mut event = AuditEvent::anonymous("authentication", "auth.oidc", "success")
@@ -770,19 +775,17 @@ async fn make_session(
     event.actor_id = Some(user_id.to_string());
     event.metadata = json!({"revision":pending.candidate.revision,"totp_required":totp});
     audit::write(&tx, context, &event).await?;
-    tx.commit().await?;
-    drop(client);
-    if !totp
-        && crate::handlers::login_record::record_completed_login(
-            pool, context, user_id, &username, "oidc",
+    if !totp {
+        if let Some(email) = verified_email {
+            super::email::refresh(&tx, context, user_id, email, identity.issued_at).await?;
+        }
+        crate::handlers::login_record::record_completed_login_in_transaction(
+            &tx, context, user_id, &username, "oidc",
         )
         .await
-        .is_err()
-    {
-        let _ =
-            crate::identity::log_out(&session.session, pool, "login_rollback", Some(user_id)).await;
-        return Err(ApiError::unavailable());
+        .map_err(|_| ApiError::unavailable())?;
     }
+    tx.commit().await?;
     Ok(LocalLogin {
         session: session.session,
         csrf,
@@ -804,11 +807,13 @@ async fn insert_session(
     client_id: &str,
     totp: bool,
     return_path: &str,
+    pending_email: Option<&str>,
 ) -> Result<()> {
+    let pending_email_issued_at = pending_email.map(|_| identity.issued_at);
     tx.execute(
-        "INSERT INTO session(user_id,token,csrf_token,ttl,totp_verify_successful,create_time,oidc_identity_id,oidc_sid,oidc_auth_time,oidc_return_path,oidc_client_id)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-        &[&user_id,&session.session,&csrf,&session.ttl,&!totp,&session.create_time,&identity_id,&identity.sid,&identity.auth_time,&return_path,&client_id],
+        "INSERT INTO session(user_id,token,csrf_token,ttl,totp_verify_successful,create_time,oidc_identity_id,oidc_sid,oidc_auth_time,oidc_return_path,oidc_client_id,oidc_pending_email,oidc_pending_email_issued_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+        &[&user_id,&session.session,&csrf,&session.ttl,&!totp,&session.create_time,&identity_id,&identity.sid,&identity.auth_time,&return_path,&client_id,&pending_email,&pending_email_issued_at],
     ).await?;
     Ok(())
 }
