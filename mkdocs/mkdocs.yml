@@ -85,6 +85,7 @@ nav:
       - 证书透明度域名发现: DOMAIN_DISCOVERY.md
       - 资产端口状态与历史: ASSET_PORT_HISTORY.md
       - 扫描器任务恢复协议: scanner-recovery.md
+      - CDN 识别功能文档: CDN_IDENTIFICATION_DOCS.md
   - 存储与性能:
       - Elasticsearch 存储: ELASTICSEARCH.md
       - 扫描性能与慢 SQL 调查: SCANNER_PERFORMANCE.md
