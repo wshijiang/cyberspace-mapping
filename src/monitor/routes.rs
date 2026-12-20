@@ -56,6 +56,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ),
     ("GET /api/analysis/discovery-heatmap", "读取资产发现热力图"),
     ("GET /api/analysis/distribution", "读取扫描结果分布"),
+    ("POST /api/analysis/recalculate", "重新计算分析统计"),
     ("GET /api/analysis/statistics/catalog", "读取统计分析配置"),
     ("POST /api/analysis/statistics/query", "生成统计分析"),
     ("POST /api/analysis/statistics/details", "读取统计明细"),

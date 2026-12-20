@@ -14,6 +14,7 @@ pub mod mail_template;
 pub mod network;
 pub mod open_source;
 pub mod operations;
+pub(crate) mod recalculate_analytics;
 pub mod report_mail_assets;
 pub mod reports;
 pub mod requests;

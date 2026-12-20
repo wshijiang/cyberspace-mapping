@@ -264,7 +264,7 @@ async fn reconcile(pool: &Pool) -> Result<(), String> {
     {
         transaction
             .execute(
-                "UPDATE analytics_snapshot_build SET started_at = NOW(), completed_at = NULL \
+                "UPDATE analytics_snapshot_build SET started_at = NOW(), completed_at = NULL, advance_watermark = TRUE \
          WHERE singleton;",
                 &[],
             )
@@ -301,14 +301,91 @@ async fn publish_build(transaction: &deadpool_postgres::Transaction<'_>) -> Resu
              UPDATE analytics_snapshot_build SET completed_at = NOW() \
              WHERE completed_at IS NULL \
              AND NOT EXISTS (SELECT 1 FROM analytics_snapshot_build_execution) \
-             RETURNING started_at \
+             RETURNING started_at, advance_watermark \
+         ), manual AS ( \
+             UPDATE analytics_recalculation SET snapshot_completed_at = clock_timestamp() \
+             FROM finished WHERE snapshot_build_started_at = finished.started_at \
          ) INSERT INTO analytics_watermark(watermark_key, data_as_of, updated_at) \
-           SELECT 'scan_analysis', started_at, NOW() FROM finished \
+           SELECT 'scan_analysis', started_at, NOW() FROM finished WHERE advance_watermark \
            ON CONFLICT (watermark_key) DO UPDATE \
            SET data_as_of = GREATEST(analytics_watermark.data_as_of, EXCLUDED.data_as_of), updated_at = NOW();",
         &[],
     ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     Ok(())
+}
+
+/// Queue overlapping executions as a unit so per-execution deduplication is preserved.
+/// The caller holds the build lock and joins the existing cohort, if any.
+pub(crate) async fn queue_recalculation(
+    tx: &deadpool_postgres::Transaction<'_>,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+    advance_watermark: bool,
+) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
+    let start_ms = start_at.map(|value| value.timestamp_millis());
+    let end_ms = end_at.map(|value| value.timestamp_millis());
+    let selected: bool = tx
+        .query_one(
+            "WITH candidates AS (
+             SELECT e.id FROM scan_task_execution e
+             WHERE e.execution_status = 'succeeded' AND (
+                 $1::BIGINT IS NULL OR (
+                     e.task_end_time >= $1 AND COALESCE(e.task_start_time, e.task_end_time) < $2
+                 )
+             )
+             UNION
+             SELECT execution_id FROM analytics_distribution_30m
+             WHERE $3::TIMESTAMPTZ IS NOT NULL AND bucket_start >= date_bin(
+                 '30 minutes', $3, TIMESTAMPTZ '1970-01-01 00:00:00+00'
+             ) AND bucket_start < $4
+             UNION
+             SELECT execution_id FROM analytics_discovery_fact
+             WHERE first_observed_at >= $3 AND first_observed_at < $4
+             UNION
+             SELECT execution_id FROM analytics_discovery_fact
+             WHERE first_observed_at IS NULL AND day_start BETWEEN
+                 ($3 AT TIME ZONE 'Asia/Shanghai')::DATE AND
+                 (($4 - INTERVAL '1 microsecond') AT TIME ZONE 'Asia/Shanghai')::DATE
+         ), queued AS (
+             INSERT INTO analytics_outbox (execution_id, status, available_at)
+             SELECT e.id, 'pending', NOW() FROM candidates c
+             JOIN scan_task_execution e ON e.id = c.id
+             JOIN scan_task t ON t.id = e.task_id
+             WHERE e.execution_status = 'succeeded' AND t.task_kind = 'ip'
+             ORDER BY e.id
+             ON CONFLICT (execution_id) DO UPDATE SET status = 'pending', available_at = NOW(),
+                attempts = 0, locked_at = NULL, heartbeat_at = NULL, completed_at = NULL,
+                last_error = NULL, updated_at = NOW()
+             WHERE analytics_outbox.status <> 'running'
+             RETURNING execution_id
+         ), work AS (
+             SELECT execution_id FROM queued
+             UNION ALL
+             SELECT o.execution_id FROM candidates c
+             JOIN analytics_outbox o ON o.execution_id = c.id AND o.status = 'running'
+         ), added AS (
+             INSERT INTO analytics_snapshot_build_execution(execution_id)
+             SELECT execution_id FROM work ON CONFLICT DO NOTHING
+         )
+         SELECT EXISTS (SELECT FROM work)",
+            &[&start_ms, &end_ms, &start_at, &end_at],
+        )
+        .await?
+        .get(0);
+    if !selected {
+        return Ok(None);
+    }
+    let row = tx
+        .query_one(
+            "UPDATE analytics_snapshot_build
+         SET started_at = CASE WHEN completed_at IS NULL THEN started_at ELSE clock_timestamp() END,
+             advance_watermark = $1 OR (completed_at IS NULL AND advance_watermark),
+             completed_at = NULL
+         RETURNING started_at",
+            &[&advance_watermark],
+        )
+        .await?;
+    Ok(Some(row.get(0)))
 }
 
 /// Rebuilds all completed IP-scan executions. The operation only replaces compact analytics
@@ -329,31 +406,17 @@ pub async fn rebuild_all(
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     transaction
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&WORKER_LOCK_KEY])
+        .await
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
+    transaction
         .query_one(
             "SELECT singleton FROM analytics_snapshot_build FOR UPDATE;",
             &[],
         )
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-    transaction
-        .execute(
-            "INSERT INTO analytics_outbox (execution_id, status, available_at) \
-             SELECT e.id, 'pending', NOW() FROM scan_task_execution e \
-             JOIN scan_task t ON t.id = e.task_id \
-             WHERE e.execution_status = 'succeeded' AND t.task_kind = 'ip' \
-             ON CONFLICT (execution_id) DO UPDATE SET status = 'pending', available_at = NOW(), \
-                locked_at = NULL, completed_at = NULL, last_error = NULL, updated_at = NOW();",
-            &[],
-        )
-        .await
-        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-    transaction
-        .batch_execute(
-            "DELETE FROM analytics_snapshot_build_execution; \
-         UPDATE analytics_snapshot_build SET started_at = NOW(), completed_at = NULL; \
-         INSERT INTO analytics_snapshot_build_execution(execution_id) \
-         SELECT execution_id FROM analytics_outbox WHERE status <> 'completed';",
-        )
+    queue_recalculation(&transaction, None, None, true)
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     publish_build(&transaction).await?;
@@ -465,11 +528,9 @@ async fn claim_execution(pool: &Pool) -> Result<Option<ExecutionContext>, String
         .transaction()
         .await
         .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
-    let locked = transaction
-        .query_one("SELECT pg_try_advisory_xact_lock($1);", &[&WORKER_LOCK_KEY])
+    let locked = try_lock_claims(&transaction)
         .await
-        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?
-        .get::<_, bool>(0);
+        .map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     if !locked {
         transaction
             .commit()
@@ -533,6 +594,15 @@ async fn claim_execution(pool: &Pool) -> Result<Option<ExecutionContext>, String
         expected_observations: row.get("expected_observations"),
         observation_indices: row.get("observation_indices"),
     }))
+}
+
+pub(crate) async fn try_lock_claims(
+    tx: &deadpool_postgres::Transaction<'_>,
+) -> Result<bool, tokio_postgres::Error> {
+    Ok(tx
+        .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&WORKER_LOCK_KEY])
+        .await?
+        .get(0))
 }
 
 async fn claim_build_execution(
@@ -1557,8 +1627,69 @@ mod tests {
         );
         let first: DateTime<Utc> = client.query_one("SELECT first_observed_at FROM analytics_discovery_fact WHERE execution_id = 6 AND ip_address = '192.0.2.1'::inet", &[]).await.unwrap().get(0);
         assert_eq!(first.timestamp_millis(), 1_788_266_400_000_i64 - 5000);
-        let state = fixture.state.lock().unwrap();
-        assert_eq!(state.closed_pit_ids, ["pit-3", "pit-6"]);
+        assert_eq!(
+            fixture.state.lock().unwrap().closed_pit_ids,
+            ["pit-3", "pit-6"]
+        );
+        drop(client);
+
+        // A day rebuild uses both the execution interval and retained observations
+        // (for example, historical observations imported by a later execution).
+        let mut client = pool.get().await.unwrap();
+        client.batch_execute(
+            "ALTER TABLE scan_task_execution ADD COLUMN task_start_time BIGINT, ADD COLUMN task_end_time BIGINT;
+             UPDATE scan_task_execution SET task_start_time = 1788310800000, task_end_time = 1788314400000
+               WHERE id = 4;
+             INSERT INTO analytics_distribution_30m VALUES
+               (5, '2026-09-02T00:00:00Z', 1, 'scanner', 'manual', 'port', '443', 1);"
+        ).await.unwrap();
+        let before = snapshot_progress(&client).await.unwrap().data_as_of;
+        let range_start = Utc.with_ymd_and_hms(2026, 9, 2, 0, 0, 0).unwrap();
+        let range_end = range_start + chrono::Duration::days(1);
+        let tx = client.transaction().await.unwrap();
+        let build = queue_recalculation(&tx, Some(range_start), Some(range_end), false)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.execute(
+            "INSERT INTO analytics_recalculation VALUES
+             (clock_timestamp(), tstzrange($1, $2, '[)'), $3, NULL)",
+            &[&range_start, &range_end, &build],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let members: Vec<i32> = client
+            .query(
+                "SELECT execution_id FROM analytics_snapshot_build_execution ORDER BY 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(members, [4, 5]);
+        drop(client);
+        for id in [4, 5] {
+            let execution = claim_execution(&pool).await.unwrap().unwrap();
+            assert_eq!(execution.database_id, id);
+            replace_execution_facts(&pool, &execution, ExecutionFacts::default())
+                .await
+                .unwrap();
+        }
+        let client = pool.get().await.unwrap();
+        assert_eq!(snapshot_progress(&client).await.unwrap().data_as_of, before);
+        assert!(
+            client
+                .query_one(
+                    "SELECT snapshot_completed_at IS NOT NULL FROM analytics_recalculation",
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
     }
 
     /// 永久挂起（available_at=infinity）的执行按错误类别自动重新排队，

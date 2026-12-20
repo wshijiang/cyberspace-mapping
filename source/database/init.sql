@@ -383,10 +383,19 @@ CREATE TABLE IF NOT EXISTS analytics_watermark (
 CREATE TABLE IF NOT EXISTS analytics_snapshot_build (
     singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
     started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    completed_at TIMESTAMPTZ
+    completed_at TIMESTAMPTZ,
+    advance_watermark BOOLEAN NOT NULL DEFAULT TRUE
 );
+ALTER TABLE analytics_snapshot_build ADD COLUMN IF NOT EXISTS advance_watermark BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE TABLE IF NOT EXISTS analytics_snapshot_build_execution (
     execution_id INT PRIMARY KEY REFERENCES analytics_outbox(execution_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS analytics_recalculation (
+    requested_at TIMESTAMPTZ PRIMARY KEY,
+    affected_period TSTZRANGE NOT NULL,
+    snapshot_build_started_at TIMESTAMPTZ,
+    snapshot_completed_at TIMESTAMPTZ
 );
 
 -- 表 session 用于存储cookie，其中包括在有效期内的和有效期外的

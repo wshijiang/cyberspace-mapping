@@ -346,19 +346,37 @@ impl StatisticsService {
         }
     }
     pub async fn refresh(&self, pool: &deadpool_postgres::Pool) -> Result<(), String> {
+        self.refresh_for_query(pool, None, false).await.map(|_| ())
+    }
+    pub async fn refresh_for_query(
+        &self,
+        pool: &deadpool_postgres::Pool,
+        range: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+        snapshot: bool,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
         let client = tokio::time::timeout(Duration::from_secs(2), pool.get())
             .await
             .map_err(|_| "配置连接超时")?
             .map_err(|e| e.to_string())?;
+        let (start_at, end_at) =
+            range.map_or((None, None), |(start, end)| (Some(start), Some(end)));
         let row = client
             .query_one(
-                "SELECT document, revision FROM runtime_configuration WHERE namespace=$1",
-                &[&NAMESPACE],
+                "SELECT document, revision, CASE WHEN $2::TIMESTAMPTZ IS NOT NULL THEN (
+                    SELECT MAX(CASE WHEN $4 THEN COALESCE(snapshot_completed_at, requested_at)
+                               ELSE requested_at END)
+                    FROM analytics_recalculation
+                    WHERE affected_period && tstzrange($2, $3, '[)')
+                    AND (requested_at >= NOW() - INTERVAL '25 hours'
+                         OR ($4 AND snapshot_completed_at >= NOW() - INTERVAL '25 hours'))
+                 ) END AS recalculated_at
+                 FROM runtime_configuration WHERE namespace=$1",
+                &[&NAMESPACE, &start_at, &end_at, &snapshot],
             )
             .await
             .map_err(|e| e.to_string())?;
         self.apply(parse_config(row.get("document"))?, row.get("revision"));
-        Ok(())
+        Ok(row.get("recalculated_at"))
     }
     pub fn max_groups(&self) -> usize {
         self.lock().config.max_groups

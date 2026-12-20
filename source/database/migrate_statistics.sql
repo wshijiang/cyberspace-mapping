@@ -4,3 +4,10 @@ CREATE TABLE IF NOT EXISTS statistics_instance (
     status JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS analytics_recalculation (
+    requested_at TIMESTAMPTZ PRIMARY KEY,
+    affected_period TSTZRANGE NOT NULL,
+    snapshot_build_started_at TIMESTAMPTZ,
+    snapshot_completed_at TIMESTAMPTZ
+);

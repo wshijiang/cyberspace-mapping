@@ -1,1 +1,2 @@
 ALTER TABLE analytics_outbox ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
+ALTER TABLE analytics_snapshot_build ADD COLUMN IF NOT EXISTS advance_watermark BOOLEAN NOT NULL DEFAULT TRUE;

@@ -219,16 +219,16 @@ pub(crate) async fn query(
         return HttpResponse::Conflict()
             .json(json!({"success":false,"message":"系统时区已改变，请重新生成统计"}));
     }
-    if let Err(error) = service.refresh(&pool).await {
-        tracing::warn!(event = "StatisticsConfigurationReadFailed", request_id = %crate::logs::write::request_id(&req), error_message = %error);
-        return error_response(
-            &req,
-            Failure("statistics_config_unavailable", "统计配置暂不可用"),
-            &body.data_type,
-            Some(&body.group_by),
-        );
-    }
-    let max_groups = service.max_groups();
+    let previous = if body.comparison.is_some() {
+        match previous_filters(&filters) {
+            Ok(previous) => Some(previous),
+            Err(failure) => {
+                return error_response(&req, failure, &body.data_type, Some(&body.group_by));
+            }
+        }
+    } else {
+        None
+    };
     let settings = config.get().await;
     let is_scan = matches!(body.data_type.as_str(), "discovery" | "port" | "service");
     let snapshot = is_scan && settings.value.mode.reads_snapshot();
@@ -239,9 +239,29 @@ pub(crate) async fn query(
     } else {
         "retained_history"
     };
+    let cache_start = previous
+        .as_ref()
+        .map_or(filters.start_at, |previous| previous.start_at);
+    let recalculated_at = match service
+        .refresh_for_query(&pool, Some((cache_start, filters.end_at)), snapshot)
+        .await
+    {
+        Ok(revision) => revision,
+        Err(error) => {
+            tracing::warn!(event = "StatisticsConfigurationReadFailed", request_id = %crate::logs::write::request_id(&req), error_message = %error);
+            return error_response(
+                &req,
+                Failure("statistics_config_unavailable", "统计配置暂不可用"),
+                &body.data_type,
+                Some(&body.group_by),
+            );
+        }
+    };
+    let max_groups = service.max_groups();
     let key=json!({"user":user.id,"role":user.role,"type":body.data_type,"group":body.group_by,"metrics":body.metrics,
         "comparison":body.comparison,"start":filters.start_at,"end":filters.end_at,"timezone":filters.timezone,
-        "scanner":filters.scanner_id,"source":filters.task_source,"mode":mode,"mode_revision":settings.revision,"max_groups":max_groups,"version":2}).to_string();
+        "scanner":filters.scanner_id,"source":filters.task_source,"mode":mode,"mode_revision":settings.revision,
+        "recalculated_at":recalculated_at,"max_groups":max_groups,"version":2}).to_string();
     let pagination = (
         body.page,
         body.page_size,
@@ -261,8 +281,7 @@ pub(crate) async fn query(
         let output=async {
         let mut buckets=0;
         let mut value=compute(&body,&filters,cluster_slot.client()?,&elasticsearch,&user,snapshot,deadline,&mut buckets,max_groups).await?;
-        if body.comparison.is_some() {
-            let previous=previous_filters(&filters)?;
+        if let Some(previous) = previous {
             let other=compute(&body,&previous,cluster_slot.client()?,&elasticsearch,&user,snapshot,deadline,&mut buckets,max_groups).await?;
             value["comparison"]=json!({"period":"previous","data":other["data"],"meta":other["meta"],"basis":"retained_data",
                 "note":"基于保留数据的前一等长日历周期；历史完整性未确认，差异不代表资产新增。"});
