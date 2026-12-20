@@ -1,12 +1,13 @@
 //! PostgreSQL persistence for CDN providers, datasets, custom rules, and rebuild jobs.
 use super::install_matcher;
-use super::matcher::{CdnMatcher, builtin_providers, builtin_rules};
-use super::model::{BUILTIN_REVISION, CdnKind, CdnSignal, EvidenceStrength, ProviderDef, RuleDef};
+use super::matcher::{CdnMatcher, RebuildSelector, builtin_providers, builtin_rules};
+use super::model::{CdnKind, CdnSignal, EvidenceStrength, ProviderDef, RuleDef};
 use chrono::{DateTime, Utc};
-use deadpool_postgres::{GenericClient, Pool};
+use deadpool_postgres::{GenericClient, Pool, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize)]
@@ -63,6 +64,7 @@ pub(crate) struct CustomRuleInput {
     pub strength: String,
     #[serde(default)]
     pub dedicated: bool,
+    #[serde(default)]
     pub value: String,
     #[serde(default)]
     pub override_rule_id: Option<String>,
@@ -70,6 +72,25 @@ pub(crate) struct CustomRuleInput {
     pub enabled: bool,
     #[serde(default)]
     pub note: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CustomRuleBatch {
+    #[serde(flatten)]
+    pub rule: CustomRuleInput,
+    pub values: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CustomRuleBatchResult {
+    pub created: Vec<CustomRuleRecord>,
+    pub failed: Vec<RuleBatchFailure>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RuleBatchFailure {
+    value: String,
+    message: String,
 }
 
 fn default_true() -> bool {
@@ -215,12 +236,67 @@ pub(crate) async fn initialize(pool: &Pool) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
     }
-    let matcher = compile_from_db(&client).await?;
-    install_matcher(Arc::new(matcher));
+    drop(client);
+    refresh_matcher(pool, true).await?;
     Ok(())
 }
 
-pub(crate) async fn compile_from_db(client: &impl GenericClient) -> Result<CdnMatcher, String> {
+async fn locked_revision(tx: &Transaction<'_>) -> Result<i64, String> {
+    tx.query_one(
+        "SELECT revision FROM cdn_matcher_revision WHERE singleton FOR UPDATE",
+        &[],
+    )
+    .await
+    .map(|row| row.get(0))
+    .map_err(|error| error.to_string())
+}
+
+async fn matcher_before_write(tx: &Transaction<'_>) -> Result<Arc<CdnMatcher>, String> {
+    let revision = locked_revision(tx).await?;
+    let active = super::active_matcher();
+    if revision == active.rule_revision {
+        return Ok(active);
+    }
+    Ok(Arc::new(compile_from_db(tx, revision).await?))
+}
+
+pub(crate) async fn refresh_matcher(pool: &Pool, force: bool) -> Result<(), String> {
+    let mut client = pool.get().await.map_err(|error| error.to_string())?;
+    let revision: i64 = client
+        .query_one(
+            "SELECT revision FROM cdn_matcher_revision WHERE singleton",
+            &[],
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .get(0);
+    if force || revision > super::active_matcher().rule_revision {
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| error.to_string())?;
+        let revision = locked_revision(&tx).await?;
+        let matcher = compile_from_db(&tx, revision).await?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        install_matcher(Arc::new(matcher));
+    }
+    Ok(())
+}
+
+async fn publish_matcher(tx: Transaction<'_>, old: Arc<CdnMatcher>) -> Result<(), String> {
+    let revision: i64 = tx
+        .query_one("UPDATE cdn_matcher_revision SET revision = revision + 1 WHERE singleton RETURNING revision", &[])
+        .await
+        .map_err(|error| error.to_string())?
+        .get(0);
+    let new = Arc::new(compile_from_db(&tx, revision).await?);
+    enqueue_diff_jobs(&tx, &old, &new).await?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    install_matcher(new);
+    Ok(())
+}
+
+async fn compile_from_db(client: &impl GenericClient, revision: i64) -> Result<CdnMatcher, String> {
     let mut providers: Vec<ProviderDef> = builtin_providers();
     let provider_rows = client
         .query(
@@ -252,15 +328,12 @@ pub(crate) async fn compile_from_db(client: &impl GenericClient) -> Result<CdnMa
     // Load active official/uploaded datasets and supersede corresponding builtin IP-range rules.
     let dataset_rows = client
         .query(
-            "SELECT id, source, content FROM cdn_dataset WHERE status = 'active' ORDER BY id ASC",
+            "SELECT content FROM cdn_dataset WHERE status = 'active' ORDER BY id ASC",
             &[],
         )
         .await
         .map_err(|e| e.to_string())?;
-    let mut range_revision = BUILTIN_REVISION;
     for row in dataset_rows {
-        let id: i64 = row.get("id");
-        range_revision = range_revision.max(BUILTIN_REVISION + id);
         let content: Vec<u8> = row.get("content");
         if let Ok(dataset_rules) = serde_json::from_slice::<Vec<RuleDef>>(&content) {
             rules.extend(dataset_rules);
@@ -278,10 +351,8 @@ pub(crate) async fn compile_from_db(client: &impl GenericClient) -> Result<CdnMa
         )
         .await
         .map_err(|e| e.to_string())?;
-    let mut rule_revision = BUILTIN_REVISION;
     for row in custom_rows {
         let id: i64 = row.get("id");
-        rule_revision = rule_revision.max(BUILTIN_REVISION + id);
         let kind_str: String = row.get("kind");
         let sig_str: String = row.get("signal");
         let str_str: String = row.get("strength");
@@ -313,12 +384,9 @@ pub(crate) async fn compile_from_db(client: &impl GenericClient) -> Result<CdnMa
         });
     }
 
-    Ok(CdnMatcher::compile(
-        &providers,
-        &rules,
-        range_revision,
-        rule_revision,
-    ))
+    tokio::task::spawn_blocking(move || CdnMatcher::compile(&providers, &rules, revision, revision))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn list_providers(pool: &Pool) -> Result<Vec<ProviderDef>, String> {
@@ -352,8 +420,10 @@ pub(crate) async fn create_provider(
 ) -> Result<ProviderDef, String> {
     let id = validate_provider_id(&input.id)?;
     let (name, kind) = validate_provider_fields(&input.name, &input.kind)?;
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let row = client
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
         .query_one(
             "INSERT INTO cdn_provider (id, name, kind, builtin, self_operated, enabled) \
              VALUES ($1, $2, $3, FALSE, $4, $5) \
@@ -376,8 +446,7 @@ pub(crate) async fn create_provider(
                 e.to_string()
             }
         })?;
-    let new_matcher = Arc::new(compile_from_db(&client).await?);
-    install_matcher(new_matcher);
+    publish_matcher(tx, old_matcher).await?;
     Ok(ProviderDef {
         id: row.get("id"),
         name: row.get("name"),
@@ -395,9 +464,10 @@ pub(crate) async fn update_provider(
 ) -> Result<Option<ProviderDef>, String> {
     let id = raw_id.trim().to_ascii_lowercase();
     let (name, kind) = validate_provider_fields(&input.name, &input.kind)?;
-    let old_matcher = super::active_matcher();
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let row = client
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
         .query_opt(
             "UPDATE cdn_provider \
              SET name = $2, kind = $3, self_operated = $4, enabled = $5, updated_at = NOW() \
@@ -416,9 +486,7 @@ pub(crate) async fn update_provider(
     let Some(row) = row else {
         return Ok(None);
     };
-    let new_matcher = Arc::new(compile_from_db(&client).await?);
-    enqueue_diff_jobs(&client, &old_matcher, &new_matcher).await?;
-    install_matcher(new_matcher);
+    publish_matcher(tx, old_matcher).await?;
     Ok(Some(ProviderDef {
         id: row.get("id"),
         name: row.get("name"),
@@ -431,9 +499,10 @@ pub(crate) async fn update_provider(
 
 pub(crate) async fn delete_provider(pool: &Pool, raw_id: &str) -> Result<bool, String> {
     let id = raw_id.trim().to_ascii_lowercase();
-    let old_matcher = super::active_matcher();
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let existing = client
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let existing = tx
         .query_opt("SELECT builtin FROM cdn_provider WHERE id = $1", &[&id])
         .await
         .map_err(|e| e.to_string())?;
@@ -444,7 +513,7 @@ pub(crate) async fn delete_provider(pool: &Pool, raw_id: &str) -> Result<bool, S
     if builtin {
         return Err("内置厂商不可删除，可将其停用".into());
     }
-    let rule_count: i64 = client
+    let rule_count: i64 = tx
         .query_one(
             "SELECT COUNT(*) FROM cdn_custom_rule WHERE provider_id = $1",
             &[&id],
@@ -457,16 +526,14 @@ pub(crate) async fn delete_provider(pool: &Pool, raw_id: &str) -> Result<bool, S
             "该厂商仍关联 {rule_count} 条自定义规则，请先删除关联规则"
         ));
     }
-    let deleted = client
+    let deleted = tx
         .execute("DELETE FROM cdn_provider WHERE id = $1", &[&id])
         .await
         .map_err(|e| e.to_string())?;
     if deleted == 0 {
         return Ok(false);
     }
-    let new_matcher = Arc::new(compile_from_db(&client).await?);
-    enqueue_diff_jobs(&client, &old_matcher, &new_matcher).await?;
-    install_matcher(new_matcher);
+    publish_matcher(tx, old_matcher).await?;
     Ok(true)
 }
 
@@ -485,7 +552,6 @@ pub(crate) async fn list_rules(pool: &Pool) -> Result<Vec<CustomRuleRecord>, Str
 }
 
 pub(crate) async fn list_all_rules(pool: &Pool) -> Result<Vec<UnifiedRuleView>, String> {
-    let client = pool.get().await.map_err(|e| e.to_string())?;
     let custom_rules = list_rules(pool).await?;
     let disabled_ids: std::collections::HashSet<String> = custom_rules
         .iter()
@@ -536,6 +602,7 @@ pub(crate) async fn list_all_rules(pool: &Pool) -> Result<Vec<UnifiedRuleView>, 
     }
 
     // 2. Active official / uploaded dataset rules.
+    let client = pool.get().await.map_err(|e| e.to_string())?;
     let dataset_rows = client
         .query(
             "SELECT source, content FROM cdn_dataset WHERE status = 'active' ORDER BY id DESC",
@@ -658,9 +725,10 @@ pub(crate) async fn create_rule(
     user_id: i32,
 ) -> Result<CustomRuleRecord, String> {
     input.validate()?;
-    let old_matcher = super::active_matcher();
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let row = client
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
         .query_one(
             "INSERT INTO cdn_custom_rule \
              (provider_id, signal, strength, dedicated, value, override_rule_id, enabled, note, created_by) \
@@ -681,10 +749,91 @@ pub(crate) async fn create_rule(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let new_matcher = Arc::new(compile_from_db(&client).await?);
-    enqueue_diff_jobs(&client, &old_matcher, &new_matcher).await?;
-    install_matcher(new_matcher);
+    publish_matcher(tx, old_matcher).await?;
     Ok(row_to_rule(row))
+}
+
+pub(crate) async fn create_rule_batch(
+    pool: &Pool,
+    batch: CustomRuleBatch,
+    user_id: i32,
+) -> Result<CustomRuleBatchResult, String> {
+    let CustomRuleBatch { mut rule, values } = batch;
+    if values.is_empty() || values.len() > 500 {
+        return Err("每批需包含 1 到 500 条规则".into());
+    }
+    if !matches!(
+        CdnSignal::parse(&rule.signal),
+        Some(CdnSignal::IpRange | CdnSignal::Asn)
+    ) {
+        return Err("仅支持批量添加 IP 网段或 ASN 规则".into());
+    }
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    let mut result = CustomRuleBatchResult {
+        created: Vec::new(),
+        failed: Vec::new(),
+    };
+    for value in values {
+        let value = value.trim();
+        if !seen.insert(value.to_owned()) {
+            continue;
+        }
+        value.clone_into(&mut rule.value);
+        // An empty value is only meaningful for the single-rule override API.
+        match rule.validate().and_then(|()| {
+            if value.is_empty() {
+                Err("value 不能为空".into())
+            } else {
+                Ok(())
+            }
+        }) {
+            Ok(()) => valid.push(value.to_owned()),
+            Err(message) => result.failed.push(RuleBatchFailure {
+                value: value.to_owned(),
+                message,
+            }),
+        }
+    }
+    if valid.is_empty() {
+        return Ok(result);
+    }
+
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old = matcher_before_write(&tx).await?;
+    let rows = tx.query(
+        "INSERT INTO cdn_custom_rule \
+           (provider_id, signal, strength, dedicated, value, override_rule_id, enabled, note, created_by) \
+         SELECT $1, $2, $3, $4, value, $6, $7, $8, $9 FROM unnest($5::text[]) WITH ORDINALITY AS input(value, pos) \
+         ORDER BY pos ON CONFLICT (provider_id, signal, value) DO NOTHING \
+         RETURNING id, provider_id, signal, strength, dedicated, value, override_rule_id, \
+                   enabled, note, created_by, created_at, updated_at",
+        &[
+            &rule.provider_id.trim(), &rule.signal.trim().to_ascii_lowercase(),
+            &rule.strength.trim().to_ascii_lowercase(), &rule.dedicated, &valid,
+            &rule.override_rule_id, &rule.enabled, &rule.note, &user_id,
+        ],
+    ).await.map_err(|error| error.to_string())?;
+    result.created = rows.into_iter().map(row_to_rule).collect();
+    let inserted: HashSet<&str> = result
+        .created
+        .iter()
+        .map(|record| record.value.as_str())
+        .collect();
+    result.failed.extend(
+        valid
+            .into_iter()
+            .filter(|value| !inserted.contains(value.as_str()))
+            .map(|value| RuleBatchFailure {
+                value,
+                message: "规则已存在".to_owned(),
+            }),
+    );
+    if !result.created.is_empty() {
+        publish_matcher(tx, old).await?;
+    }
+    Ok(result)
 }
 
 pub(crate) async fn update_rule(
@@ -693,9 +842,10 @@ pub(crate) async fn update_rule(
     input: &CustomRuleInput,
 ) -> Result<Option<CustomRuleRecord>, String> {
     input.validate()?;
-    let old_matcher = super::active_matcher();
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let row = client
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let row = tx
         .query_opt(
             "UPDATE cdn_custom_rule SET provider_id = $2, signal = $3, strength = $4, \
              dedicated = $5, value = $6, override_rule_id = $7, enabled = $8, note = $9, \
@@ -719,25 +869,22 @@ pub(crate) async fn update_rule(
     let Some(row) = row else {
         return Ok(None);
     };
-    let new_matcher = Arc::new(compile_from_db(&client).await?);
-    enqueue_diff_jobs(&client, &old_matcher, &new_matcher).await?;
-    install_matcher(new_matcher);
+    publish_matcher(tx, old_matcher).await?;
     Ok(Some(row_to_rule(row)))
 }
 
 pub(crate) async fn delete_rule(pool: &Pool, id: i64) -> Result<bool, String> {
-    let old_matcher = super::active_matcher();
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let count = client
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
+    let count = tx
         .execute("DELETE FROM cdn_custom_rule WHERE id = $1", &[&id])
         .await
         .map_err(|e| e.to_string())?;
     if count == 0 {
         return Ok(false);
     }
-    let new_matcher = Arc::new(compile_from_db(&client).await?);
-    enqueue_diff_jobs(&client, &old_matcher, &new_matcher).await?;
-    install_matcher(new_matcher);
+    publish_matcher(tx, old_matcher).await?;
     Ok(true)
 }
 
@@ -752,20 +899,7 @@ pub(crate) async fn list_datasets(pool: &Pool) -> Result<Vec<DatasetSummary>, St
         )
         .await
         .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .map(|row| DatasetSummary {
-            id: row.get("id"),
-            source: row.get("source"),
-            status: row.get("status"),
-            sha256: row.get("sha256"),
-            entry_count: row.get("entry_count"),
-            diff_summary: row.get("diff_summary"),
-            fetched_at: row.get("fetched_at"),
-            activated_at: row.get("activated_at"),
-            activated_by: row.get("activated_by"),
-        })
-        .collect())
+    Ok(rows.into_iter().map(row_to_dataset).collect())
 }
 
 pub(crate) async fn stage_dataset(
@@ -785,14 +919,20 @@ pub(crate) async fn stage_dataset(
         .min(i32::MAX as usize) as i32;
 
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
-    let prev: Option<i32> = client
+    let active = client
         .query_opt(
-            "SELECT entry_count FROM cdn_dataset WHERE source = $1 AND status = 'active'",
+            "SELECT id, source, status, sha256, entry_count, diff_summary, fetched_at, activated_at, activated_by \
+             FROM cdn_dataset WHERE source = $1 AND status = 'active'",
             &[&source],
         )
         .await
-        .map_err(|e| e.to_string())?
-        .map(|r| r.get(0));
+        .map_err(|error| error.to_string())?
+        .map(row_to_dataset);
+    if auto_activate && let Some(active) = active.as_ref().filter(|active| active.sha256 == sha256)
+    {
+        return Ok((active.clone(), false));
+    }
+    let prev = active.map(|active| active.entry_count);
 
     let change_ratio = prev.and_then(|old| {
         if old > 0 {
@@ -821,11 +961,9 @@ pub(crate) async fn stage_dataset(
         .map_err(|e| e.to_string())?;
 
     let dataset_id: i64 = row.get("id");
-    let mut activated = false;
     if auto_activate && within_ratio {
         drop(client);
         activate_dataset(pool, dataset_id, actor_user_id).await?;
-        activated = true;
         client = pool.get().await.map_err(|e| e.to_string())?;
         let updated = client
             .query_one(
@@ -835,36 +973,24 @@ pub(crate) async fn stage_dataset(
             )
             .await
             .map_err(|e| e.to_string())?;
-        return Ok((
-            DatasetSummary {
-                id: updated.get("id"),
-                source: updated.get("source"),
-                status: updated.get("status"),
-                sha256: updated.get("sha256"),
-                entry_count: updated.get("entry_count"),
-                diff_summary: updated.get("diff_summary"),
-                fetched_at: updated.get("fetched_at"),
-                activated_at: updated.get("activated_at"),
-                activated_by: updated.get("activated_by"),
-            },
-            activated,
-        ));
+        return Ok((row_to_dataset(updated), true));
     }
 
-    Ok((
-        DatasetSummary {
-            id: dataset_id,
-            source: row.get("source"),
-            status: row.get("status"),
-            sha256: row.get("sha256"),
-            entry_count: row.get("entry_count"),
-            diff_summary: row.get("diff_summary"),
-            fetched_at: row.get("fetched_at"),
-            activated_at: row.get("activated_at"),
-            activated_by: row.get("activated_by"),
-        },
-        activated,
-    ))
+    Ok((row_to_dataset(row), false))
+}
+
+fn row_to_dataset(row: tokio_postgres::Row) -> DatasetSummary {
+    DatasetSummary {
+        id: row.get("id"),
+        source: row.get("source"),
+        status: row.get("status"),
+        sha256: row.get("sha256"),
+        entry_count: row.get("entry_count"),
+        diff_summary: row.get("diff_summary"),
+        fetched_at: row.get("fetched_at"),
+        activated_at: row.get("activated_at"),
+        activated_by: row.get("activated_by"),
+    }
 }
 
 pub(crate) async fn activate_dataset(
@@ -872,9 +998,9 @@ pub(crate) async fn activate_dataset(
     id: i64,
     actor_user_id: Option<i32>,
 ) -> Result<(), String> {
-    let old_matcher = super::active_matcher();
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
     let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let old_matcher = matcher_before_write(&tx).await?;
     let Some(row) = tx
         .query_opt(
             "SELECT source, status FROM cdn_dataset WHERE id = $1 FOR UPDATE",
@@ -902,10 +1028,7 @@ pub(crate) async fn activate_dataset(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let new_matcher = Arc::new(compile_from_db(&tx).await?);
-    enqueue_diff_jobs(&tx, &old_matcher, &new_matcher).await?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    install_matcher(new_matcher);
+    publish_matcher(tx, old_matcher).await?;
     Ok(())
 }
 
@@ -922,24 +1045,13 @@ pub(crate) async fn reject_dataset(pool: &Pool, id: i64) -> Result<bool, String>
 }
 
 pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<(), String> {
-    let client = pool.get().await.map_err(|e| e.to_string())?;
-    let matcher = super::active_matcher();
-    let all_v4: Vec<String> = matcher
-        .dedicated_cidrs_v4()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let cidrs = json!(all_v4);
-    for target in ["current_endpoint", "domain_asset"] {
-        client
-            .execute(
-                "INSERT INTO cdn_revision_job (kind, revision, changed_cidrs, target) \
-                 VALUES ('range', $1, $2, $3)",
-                &[&matcher.range_revision, &cidrs, &target],
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let mut client = pool.get().await.map_err(|e| e.to_string())?;
+    let tx = client.transaction().await.map_err(|e| e.to_string())?;
+    let revision = locked_revision(&tx).await?;
+    let selectors = [RebuildSelector::All];
+    insert_job(&tx, revision, "current_endpoint", &selectors).await?;
+    insert_job(&tx, revision, "domain_asset", &selectors).await?;
+    tx.commit().await.map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -948,33 +1060,46 @@ async fn enqueue_diff_jobs(
     old_matcher: &CdnMatcher,
     new_matcher: &CdnMatcher,
 ) -> Result<(), String> {
-    let changed_cidrs = old_matcher.diff_cidrs(new_matcher);
-    if !changed_cidrs.is_empty() {
-        let payload = json!(changed_cidrs);
-        for target in ["current_endpoint", "domain_asset"] {
-            client
-                .execute(
-                    "INSERT INTO cdn_revision_job (kind, revision, changed_cidrs, target) \
-                     VALUES ('range', $1, $2, $3)",
-                    &[&new_matcher.range_revision, &payload, &target],
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+    let mut endpoints = Vec::new();
+    let mut domains = Vec::new();
+    let mut networks = Vec::new();
+    for selector in old_matcher.changed_selectors(new_matcher) {
+        match selector {
+            RebuildSelector::Ip(cidr) => networks.push(
+                cidr.parse()
+                    .map_err(|error| format!("invalid compiled CDN CIDR {cidr}: {error}"))?,
+            ),
+            RebuildSelector::Cname(_) => domains.push(selector),
+            _ => endpoints.push(selector),
         }
     }
-    let changed_suffixes = old_matcher.diff_suffixes(new_matcher);
-    if !changed_suffixes.is_empty() {
-        let payload = json!(changed_suffixes);
-        for target in ["current_endpoint", "domain_asset"] {
-            client
-                .execute(
-                    "INSERT INTO cdn_revision_job (kind, revision, changed_suffixes, target) \
-                     VALUES ('rule', $1, $2, $3)",
-                    &[&new_matcher.rule_revision, &payload, &target],
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+    for network in ipnet::IpNet::aggregate(&networks) {
+        let selector = RebuildSelector::Ip(network.to_string());
+        endpoints.push(selector.clone());
+        domains.push(selector);
+    }
+    insert_job(
+        client,
+        new_matcher.rule_revision,
+        "current_endpoint",
+        &endpoints,
+    )
+    .await?;
+    insert_job(client, new_matcher.rule_revision, "domain_asset", &domains).await?;
+    Ok(())
+}
+
+async fn insert_job(
+    client: &impl GenericClient,
+    revision: i64,
+    target: &str,
+    selectors: &[RebuildSelector],
+) -> Result<(), String> {
+    if !selectors.is_empty() {
+        client.execute(
+            "INSERT INTO cdn_revision_job (kind, revision, target, selectors) VALUES ('rule', $1, $2, $3)",
+            &[&revision, &target, &json!(selectors)],
+        ).await.map_err(|error| error.to_string())?;
     }
     Ok(())
 }

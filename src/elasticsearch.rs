@@ -1062,6 +1062,23 @@ impl ElasticsearchService {
         .await
     }
 
+    pub(crate) async fn cdn_rebuild_search(
+        &self,
+        index: &str,
+        body: &Value,
+    ) -> Result<Value, String> {
+        let result = self
+            .send_json_request(
+                ElasticsearchOperation::AssetSearch,
+                Method::POST,
+                &format!("/{index}/_search?allow_partial_search_results=false"),
+                |request| request.json(body),
+            )
+            .await?;
+        validate_scan_search_response(&result)?;
+        Ok(result)
+    }
+
     pub(crate) async fn raw_bulk(&self, body: &str) -> Result<Value, String> {
         self.send_bulk_with_retry(
             &format!(
@@ -4799,6 +4816,7 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "import_policy": {"type": "keyword"},
                 "asn": {"type": "keyword", "normalizer": "lowercase_normalizer"},
                 "asn_number": {"type": "long"},
+                "cdn_input_keys": {"type": "keyword", "ignore_above": 512},
                 "isp": {"type": "wildcard"},
                 "as_org": {"type": "wildcard"},
                 "country_code": {"type": "keyword", "normalizer": "lowercase_normalizer"},
@@ -4900,7 +4918,11 @@ fn endpoint_projection_document(
         .expect("observed_at was validated")
         .to_rfc3339();
     let asn = observation.get("asn").cloned().unwrap_or(Value::Null);
-    let asn_number = asn.as_str().and_then(parse_asn);
+    let asn_number = asn
+        .as_str()
+        .and_then(crate::cdn::parse_asn_number)
+        .map(i64::from)
+        .or_else(|| asn.as_str().and_then(parse_asn));
     let tags = observation
         .get("tags")
         .and_then(Value::as_array)
@@ -4971,13 +4993,14 @@ fn endpoint_projection_document(
         })
         .unwrap_or_default();
     let http_headers = crate::cdn::extract_http_headers(observation.get("data"));
+    let tls_default_cert = crate::cdn::extract_tls_default_cert(observation.get("data"));
     let cdn_inference = crate::cdn::infer_endpoint(
         &crate::cdn::EndpointInput {
             ip: ip.as_str().and_then(|s| s.parse().ok()),
             asn: asn.as_str(),
             tls_names: &tls_names,
             tls_issuer: observation.get("tls_issuer").and_then(Value::as_str),
-            tls_default_cert: crate::cdn::extract_tls_default_cert(observation.get("data")),
+            tls_default_cert,
             http_headers: &http_headers,
             web: web_parsed.as_ref(),
             ip_reverse_hint: None,
@@ -5031,6 +5054,7 @@ fn endpoint_projection_document(
         "os": observation.get("os").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| if is_service { json!(crate::os_detection::OsInference::pending(observed_at_ms)) } else { Value::Null }),
         "web": web_value,
         "cdn": cdn_inference,
+        "cdn_input_keys": crate::cdn::endpoint_input_keys(&http_headers, tls_default_cert),
         "products": product_detection.as_ref().map(|value| &value.products).cloned().unwrap_or_default(),
         "product_identification": product_detection.as_ref().map(|value| &value.product_identification),
         "product_rules_stamp":product_detection.as_ref().and_then(|p|p.product_identification.ruleset_sha256.as_ref().map(|sha|format!("{}:{}:{}",p.product_identification.evaluator_revision,p.product_identification.ruleset_revision,sha))),
@@ -5227,6 +5251,7 @@ fn append_projection_update(
                 }
             } else {
                 ctx._source.putAll(params.doc);
+                ctx._source.cdn_input_keys = params.doc.cdn_input_keys;
                 if (!preferLocalService || (firstSeenMs != null && firstSeenMs < params.doc.first_seen_ms)) {
                     ctx._source.first_seen = firstSeen;
                     ctx._source.first_seen_ms = firstSeenMs;
@@ -5365,6 +5390,7 @@ fn index_mapping_update() -> Value {
             "tls_not_after": {"type": "date"},
             "tls_fingerprint_sha256": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 128},
             "tls_self_signed": {"type": "boolean"},
+            "cdn_input_keys": {"type": "keyword", "ignore_above": 512},
             "tags": {"properties": tag_mapping_properties()}
         }
     });

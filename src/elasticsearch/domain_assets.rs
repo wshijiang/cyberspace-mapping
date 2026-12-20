@@ -46,14 +46,14 @@ const RESOLVE_SCRIPT: &str = r#"
         if (params.resolved) {
             if (s.status != 'excluded') { s.status = 'resolved'; }
             s.unresolved_streak = 0; s.last_resolved_at = params.now;
-            s.addresses = params.addresses; s.cname = params.cname;
+            s.addresses = params.addresses; s.cname = params.cname; s.cdn_cname_reversed = params.cdn_cname_reversed;
             s.in_authorized_network = params.authorized;
             if (params.cdn != null) { s.cdn = params.cdn; }
             s.cdn_fronting = params.cdn_fronting != null ? params.cdn_fronting : 'none';
             if (params.authorized && s.next_scan_at == null) { s.next_scan_at = params.now; }
         } else {
             s.unresolved_streak = s.unresolved_streak == null ? 1 : s.unresolved_streak + 1;
-            s.addresses = new ArrayList(); s.cname = null; s.in_authorized_network = false;
+            s.addresses = new ArrayList(); s.cname = null; s.cdn_cname_reversed = null; s.in_authorized_network = false;
             if (params.cdn != null) { s.cdn = params.cdn; }
             s.cdn_fronting = 'none';
             if (s.unresolved_streak >= 3 && s.status != 'excluded') { s.status = 'unresolved'; }
@@ -88,6 +88,7 @@ fn mapping() -> Value {
             "last_checked_at": {"type": "date"}, "last_resolved_at": {"type": "date"},
             "last_scanned_at": {"type": "date"}, "unresolved_streak": {"type": "short"},
             "addresses": {"type": "ip"}, "cname": {"type": "keyword"},
+            "cdn_cname_reversed": {"type": "keyword"},
             "in_authorized_network": {"type": "boolean"},
             "cdn": crate::cdn::mapping(),
             "cdn_fronting": {"type": "keyword"},
@@ -244,7 +245,9 @@ impl ElasticsearchService {
                     &json!({"script": {"lang": "painless", "source": format!("{RESOLVE_SCRIPT}{CONFIDENCE}"), "params": {
                         "now": now, "next_resolve_at": next_resolve_at, "completed": completed,
                         "resolved": item.resolved(), "addresses": item.addresses.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        "cname": item.cname, "authorized": item.authorized, "weights": weights,
+                        "cname": item.cname,
+                        "cdn_cname_reversed": item.cname.as_deref().map(crate::cdn::reversed_cdn_name),
+                        "authorized": item.authorized, "weights": weights,
                         "cdn": item.cdn, "cdn_fronting": item.cdn_fronting,
                     }}}),
                 );

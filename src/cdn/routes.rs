@@ -1,5 +1,5 @@
 //! HTTP management API under `/api/cdn/*`.
-use super::store::{self, CustomRuleInput, ProviderInput, ProviderUpdateInput};
+use super::store::{self, CustomRuleBatch, CustomRuleInput, ProviderInput, ProviderUpdateInput};
 use super::{EndpointInput, active_matcher, feeds, infer_domain, infer_endpoint, settings};
 use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent};
@@ -66,6 +66,7 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/rules", web::get().to(list_rules))
             .route("/rules/all", web::get().to(list_all_rules))
             .route("/rules", web::post().to(create_rule))
+            .route("/rules/batch", web::post().to(create_rule_batch))
             .route("/rules/{id}", web::put().to(update_rule))
             .route("/rules/{id}", web::delete().to(delete_rule))
             .route("/datasets", web::get().to(list_datasets))
@@ -330,6 +331,41 @@ async fn create_rule(
             HttpResponse::Created().json(json!({"success": true, "data": record}))
         }
         Err(e) => bad_request(e),
+    }
+}
+
+async fn create_rule_batch(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    body: web::Json<CustomRuleBatch>,
+) -> HttpResponse {
+    if let Err(resp) = admin(&user) {
+        return resp;
+    }
+    let batch = body.into_inner();
+    let provider = batch.rule.provider_id.trim().to_owned();
+    let signal = batch.rule.signal.trim().to_owned();
+    match store::create_rule_batch(&pool, batch, user.id).await {
+        Ok(result) => {
+            if !result.created.is_empty() {
+                let ids: Vec<i64> = result.created.iter().map(|record| record.id).collect();
+                audit_config(
+                    &pool,
+                    &req,
+                    &user,
+                    "cdn_rule.create_batch",
+                    &provider,
+                    json!({
+                        "provider_id": provider, "signal": signal, "rule_ids": ids,
+                        "created": result.created.len(), "failed": result.failed.len()
+                    }),
+                )
+                .await;
+            }
+            HttpResponse::Ok().json(json!({"success": true, "data": result}))
+        }
+        Err(error) => bad_request(error),
     }
 }
 

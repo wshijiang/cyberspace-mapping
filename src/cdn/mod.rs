@@ -16,7 +16,9 @@ pub(crate) use infer::{
     infer_domain, infer_domain_with_dispersion, infer_endpoint,
 };
 pub(crate) use matcher::CdnMatcher;
+pub(crate) use matcher::{parse_asn_number, reversed_cdn_name};
 pub(crate) use model::{CdnInference, mapping};
+pub(crate) use rebuild::endpoint_input_keys;
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -26,7 +28,7 @@ fn slot() -> &'static RwLock<Arc<CdnMatcher>> {
     ACTIVE_MATCHER.get_or_init(|| RwLock::new(Arc::new(CdnMatcher::builtin())))
 }
 
-/// Returns a lock-free cloned handle to the currently active immutable matcher snapshot.
+/// Clones the immutable matcher so classification can run outside the lock.
 pub(crate) fn active_matcher() -> Arc<CdnMatcher> {
     match slot().read() {
         Ok(guard) => Arc::clone(&guard),
@@ -37,8 +39,8 @@ pub(crate) fn active_matcher() -> Arc<CdnMatcher> {
 /// Atomically swaps in a freshly compiled matcher snapshot.
 #[allow(dead_code)]
 pub(crate) fn install_matcher(matcher: Arc<CdnMatcher>) {
-    match slot().write() {
-        Ok(mut guard) => *guard = matcher,
-        Err(poisoned) => *poisoned.into_inner() = matcher,
+    let mut guard = slot().write().unwrap_or_else(|error| error.into_inner());
+    if matcher.rule_revision >= guard.rule_revision {
+        *guard = matcher;
     }
 }

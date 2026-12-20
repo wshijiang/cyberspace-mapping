@@ -579,6 +579,7 @@ async fn save_scanner_results_inner(
     let mut observation_rows = Vec::with_capacity(normalized_observations.len());
     let mut ip_intel_cache = HashMap::new();
     let fallback_observed_at = task_start_time.unwrap_or_else(get_unix_epoch_ms);
+    let cdn_matcher = crate::cdn::active_matcher();
     for observation in &normalized_observations {
         let (ip_address, ip_network, parsed_ip) = scan_observation_addresses(&observation.ip)
             .map_err(|source_error| SaveScannerResultsError::InvalidIp {
@@ -668,7 +669,7 @@ async fn save_scanner_results_inner(
                 ip_reverse_hint: None,
                 evaluated_at: observed_at,
             },
-            &crate::cdn::active_matcher(),
+            &cdn_matcher,
         );
         observation_rows.push(serde_json::json!({
             "observation_key": observation_key,

@@ -57,3 +57,22 @@ CREATE TABLE IF NOT EXISTS cdn_revision_job (
 
 CREATE INDEX IF NOT EXISTS cdn_revision_job_pending
   ON cdn_revision_job(done, id) WHERE done = FALSE;
+
+ALTER TABLE cdn_revision_job
+  ADD COLUMN IF NOT EXISTS selectors JSONB,
+  ADD COLUMN IF NOT EXISTS last_claimed_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS cdn_revision_job_pending_order
+  ON cdn_revision_job((COALESCE(last_claimed_at, created_at)), id) WHERE done = FALSE;
+
+CREATE TABLE IF NOT EXISTS cdn_matcher_revision (
+  singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+  revision BIGINT NOT NULL
+);
+
+INSERT INTO cdn_matcher_revision (singleton, revision)
+SELECT TRUE, 1 + GREATEST(
+  COALESCE((SELECT MAX(id) FROM cdn_dataset), 0),
+  COALESCE((SELECT MAX(id) FROM cdn_custom_rule), 0)
+)
+ON CONFLICT (singleton) DO NOTHING;

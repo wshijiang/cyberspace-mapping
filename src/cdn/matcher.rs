@@ -1,11 +1,11 @@
 //! Immutable, lock-free CDN rule matcher built from builtin + dataset + custom rules.
 use super::model::{BUILTIN_REVISION, CdnKind, CdnSignal, EvidenceStrength, ProviderDef, RuleDef};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CompiledRuleMeta {
     pub id: String,
     pub provider: String,
@@ -36,6 +36,21 @@ struct HeaderRulePattern {
     rule_idx: usize,
 }
 
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RebuildSelector {
+    Ip(String),
+    Cname(String),
+    Asn(u32),
+    Header(String),
+    TlsName,
+    TlsIssuer,
+    Web,
+    All,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CdnMatcher {
     pub(crate) range_revision: i64,
@@ -51,10 +66,11 @@ pub(crate) struct CdnMatcher {
     tls_name_wildcards: Vec<WildcardPattern>,
     tls_issuer_patterns: Vec<(Box<str>, usize)>,
     header_rules: Vec<HeaderRulePattern>,
+    exact_headers: HashMap<Box<str>, Vec<usize>>,
+    wildcard_headers: Vec<usize>,
     dedicated_cidrs_v4: Vec<Ipv4Net>,
     dedicated_cidrs_v6: Vec<Ipv6Net>,
-    all_cidrs: BTreeSet<String>,
-    all_suffixes: BTreeSet<String>,
+    rebuild_rules: HashMap<(CdnSignal, String), Vec<usize>>,
     shared_roots: BTreeSet<String>,
 }
 
@@ -84,32 +100,7 @@ where
     let one = T::from(1u8);
     raw.sort_unstable_by_key(|r| (r.start, r.end));
 
-    // Build elementary intervals from event points.
-    // To avoid T::MAX overflow, track `active` ranges by sweep index.
-    let mut segs: Vec<RangeSeg<T>> = Vec::new();
-    let mut points: Vec<T> = Vec::with_capacity(raw.len() * 2);
-    for r in raw.iter() {
-        points.push(r.start);
-        if let Some(next) = r.end.checked_add_one_fallback(one) {
-            points.push(next);
-        }
-    }
-    points.sort_unstable();
-    points.dedup();
-
-    let winner_for = |a: &RawRange<T>, b: &RawRange<T>| -> bool {
-        (a.dedicated, a.prefix_len, a.rule_idx) > (b.dedicated, b.prefix_len, b.rule_idx)
-    };
-
-    // Fast path when ranges do not overlap at all.
-    let mut overlaps = false;
-    for pair in raw.windows(2) {
-        if pair[0].end >= pair[1].start {
-            overlaps = true;
-            break;
-        }
-    }
-    if !overlaps {
+    if !raw.windows(2).any(|pair| pair[0].end >= pair[1].start) {
         return raw
             .iter()
             .map(|r| RangeSeg {
@@ -120,15 +111,21 @@ where
             .collect();
     }
 
-    // Active sweep across unique sorted starts (plus end+1 where representable).
-    // Include max_end as an explicit guard point for the final point.
+    let mut points = Vec::with_capacity(raw.len() * 2);
     let mut max_end = raw[0].end;
-    for r in raw.iter().skip(1) {
-        if r.end > max_end {
-            max_end = r.end;
+    for range in raw.iter() {
+        points.push(range.start);
+        if let Some(next) = range.end.checked_add_one_fallback(one) {
+            points.push(next);
         }
+        max_end = max_end.max(range.end);
     }
-    let mut active: Vec<usize> = Vec::new();
+    points.sort_unstable();
+    points.dedup();
+
+    // An expired interval only needs to be removed when it reaches the top.
+    let mut segs: Vec<RangeSeg<T>> = Vec::new();
+    let mut active = BinaryHeap::new();
     let mut idx = 0usize;
     for (pi, &pt) in points.iter().enumerate() {
         let seg_end = if pi + 1 < points.len() {
@@ -140,20 +137,14 @@ where
             continue;
         }
         while idx < raw.len() && raw[idx].start <= pt {
-            active.push(idx);
+            let range = &raw[idx];
+            active.push((range.dedicated, range.prefix_len, range.rule_idx, idx));
             idx += 1;
         }
-        active.retain(|&ai| raw[ai].end >= pt);
-        if let Some(&best) = active.iter().max_by(|&&a, &&b| {
-            if winner_for(&raw[a], &raw[b]) {
-                std::cmp::Ordering::Greater
-            } else if winner_for(&raw[b], &raw[a]) {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        }) {
-            let rule_idx = raw[best].rule_idx;
+        while active.peek().is_some_and(|&(_, _, _, i)| raw[i].end < pt) {
+            active.pop();
+        }
+        if let Some(&(_, _, rule_idx, _)) = active.peek() {
             if let Some(last) = segs.last_mut()
                 && last.rule_idx == rule_idx
                 && last.end.checked_add_one_fallback(one) == Some(pt)
@@ -187,41 +178,57 @@ impl CheckedAddOne for u128 {
     }
 }
 
-fn normalize_domain(raw: &str) -> String {
+pub(crate) fn normalize_domain(raw: &str) -> String {
     raw.trim()
         .trim_end_matches('.')
         .trim_start_matches("*.")
         .to_ascii_lowercase()
 }
 
+pub(crate) fn reversed_cdn_name(raw: &str) -> String {
+    let normalized = normalize_domain(raw);
+    let mut reversed = String::with_capacity(normalized.len() + 1);
+    for label in normalized.rsplit('.') {
+        reversed.push_str(label);
+        reversed.push('.');
+    }
+    reversed
+}
+
 /// Case-sensitive glob matching (`*` matches 0+ chars, `?` matches 1 char).
 /// Callers normalize both pattern and text to lowercase for case-insensitive matching.
 pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
+    let mut remaining_pattern = pattern;
+    let mut remaining_text = text;
+    let mut last_star = None;
+    while let Some(character) = remaining_text.chars().next() {
+        match remaining_pattern.chars().next() {
+            Some('?') => {
+                remaining_pattern = &remaining_pattern[1..];
+                remaining_text = &remaining_text[character.len_utf8()..];
+            }
+            Some(expected) if expected == character => {
+                remaining_pattern = &remaining_pattern[expected.len_utf8()..];
+                remaining_text = &remaining_text[character.len_utf8()..];
+            }
+            Some('*') => {
+                remaining_pattern = &remaining_pattern[1..];
+                last_star = Some((remaining_pattern, remaining_text));
+            }
+            _ => {
+                let Some((after_star, consumed)) = last_star.as_mut() else {
+                    return false;
+                };
+                let Some(next) = consumed.chars().next() else {
+                    return false;
+                };
+                *consumed = &consumed[next.len_utf8()..];
+                remaining_pattern = after_star;
+                remaining_text = consumed;
+            }
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    remaining_pattern.bytes().all(|byte| byte == b'*')
 }
 
 pub(crate) fn parse_header_rule(raw: &str) -> Option<(Box<str>, Option<Box<str>>)> {
@@ -374,10 +381,11 @@ impl CdnMatcher {
         let mut tls_name_wildcards: Vec<WildcardPattern> = Vec::new();
         let mut tls_issuer_patterns: Vec<(Box<str>, usize)> = Vec::new();
         let mut header_rules: Vec<HeaderRulePattern> = Vec::new();
+        let mut exact_headers: HashMap<Box<str>, Vec<usize>> = HashMap::new();
+        let mut wildcard_headers = Vec::new();
         let mut dedicated_cidrs_v4: Vec<Ipv4Net> = Vec::new();
         let mut dedicated_cidrs_v6: Vec<Ipv6Net> = Vec::new();
-        let mut all_cidrs: BTreeSet<String> = BTreeSet::new();
-        let mut all_suffixes: BTreeSet<String> = BTreeSet::new();
+        let mut rebuild_rules: HashMap<(CdnSignal, String), Vec<usize>> = HashMap::new();
         let mut shared_roots: BTreeSet<String> = BTreeSet::new();
 
         for rule in rules_list {
@@ -403,6 +411,12 @@ impl CdnMatcher {
                 dedicated: rule.dedicated,
                 self_operated,
             });
+            let mut register = |value| {
+                rebuild_rules
+                    .entry((rule.signal, value))
+                    .or_default()
+                    .push(rule_idx);
+            };
 
             match rule.signal {
                 CdnSignal::IpRange => {
@@ -410,7 +424,7 @@ impl CdnMatcher {
                         let Ok(net) = IpNet::from_str(val.trim()) else {
                             continue;
                         };
-                        all_cidrs.insert(net.trunc().to_string());
+                        register(net.trunc().to_string());
                         match net.trunc() {
                             IpNet::V4(v4) => {
                                 raw_v4.push(RawRange {
@@ -448,6 +462,7 @@ impl CdnMatcher {
                             .unwrap_or(val.trim());
                         if let Ok(num) = digits.parse::<u32>() {
                             asn_map.entry(num).or_default().push(rule_idx);
+                            register(num.to_string());
                         }
                     }
                 }
@@ -457,7 +472,7 @@ impl CdnMatcher {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        all_suffixes.insert(trimmed.clone());
+                        register(trimmed.clone());
                         if kind.is_edge()
                             && !self_operated
                             && let Some(root) = registrable_root_if_static(&trimmed)
@@ -487,7 +502,7 @@ impl CdnMatcher {
                         if trimmed.is_empty() {
                             continue;
                         }
-                        all_suffixes.insert(trimmed.clone());
+                        register(trimmed.clone());
                         if kind.is_edge()
                             && !self_operated
                             && let Some(root) = registrable_root_if_static(&trimmed)
@@ -515,6 +530,7 @@ impl CdnMatcher {
                     for val in &rule.values {
                         let lower = val.trim().to_ascii_lowercase();
                         if !lower.is_empty() {
+                            register(lower.clone());
                             tls_issuer_patterns.push((lower.into_boxed_str(), rule_idx));
                         }
                     }
@@ -522,6 +538,15 @@ impl CdnMatcher {
                 CdnSignal::Header => {
                     for val in &rule.values {
                         if let Some((name_pattern, value_pattern)) = parse_header_rule(val) {
+                            register(val.trim().to_ascii_lowercase());
+                            if name_pattern.contains(['*', '?']) {
+                                wildcard_headers.push(header_rules.len());
+                            } else {
+                                exact_headers
+                                    .entry(name_pattern.clone())
+                                    .or_default()
+                                    .push(header_rules.len());
+                            }
                             header_rules.push(HeaderRulePattern {
                                 name_pattern,
                                 value_pattern,
@@ -553,10 +578,11 @@ impl CdnMatcher {
             tls_name_wildcards,
             tls_issuer_patterns,
             header_rules,
+            exact_headers,
+            wildcard_headers,
             dedicated_cidrs_v4,
             dedicated_cidrs_v6,
-            all_cidrs,
-            all_suffixes,
+            rebuild_rules,
             shared_roots,
         }
     }
@@ -643,23 +669,37 @@ impl CdnMatcher {
         if name_lower.is_empty() {
             return Vec::new();
         }
-        let value_lower = value.trim().to_ascii_lowercase();
-        let mut hits = Vec::new();
-        let mut seen = HashSet::new();
-        for pat in &self.header_rules {
-            if !glob_matches(pat.name_pattern.as_ref(), &name_lower) {
-                continue;
-            }
-            if let Some(vp) = &pat.value_pattern
-                && !glob_matches(vp.as_ref(), &value_lower)
-            {
-                continue;
-            }
-            if seen.insert(pat.rule_idx) {
-                hits.push(&self.rules[pat.rule_idx]);
+        let mut value_lower = None;
+        let mut matching_rules = Vec::new();
+        let exact = self
+            .exact_headers
+            .get(name_lower.as_str())
+            .into_iter()
+            .flatten()
+            .copied();
+        let wildcards = self
+            .wildcard_headers
+            .iter()
+            .copied()
+            .filter(|&idx| glob_matches(&self.header_rules[idx].name_pattern, &name_lower));
+        for idx in exact.chain(wildcards) {
+            let pat = &self.header_rules[idx];
+            if pat.value_pattern.as_ref().is_none_or(|pattern| {
+                glob_matches(
+                    pattern,
+                    value_lower.get_or_insert_with(|| value.trim().to_ascii_lowercase()),
+                )
+            }) {
+                matching_rules.push(pat.rule_idx);
             }
         }
-        hits
+        // Rule order is part of evidence precedence, including between exact and wildcard hits.
+        matching_rules.sort_unstable();
+        matching_rules.dedup();
+        matching_rules
+            .into_iter()
+            .map(|idx| &self.rules[idx])
+            .collect()
     }
 
     pub(crate) fn is_dedicated_non_self_operated_cdn_ip(&self, ip: IpAddr) -> bool {
@@ -679,19 +719,48 @@ impl CdnMatcher {
         &self.shared_roots
     }
 
-    pub(crate) fn diff_cidrs(&self, other: &CdnMatcher) -> Vec<String> {
-        self.all_cidrs
-            .symmetric_difference(&other.all_cidrs)
-            .cloned()
-            .collect()
+    pub(crate) fn changed_selectors(&self, other: &Self) -> BTreeSet<RebuildSelector> {
+        let mut changed = BTreeSet::new();
+        for (key, left) in &self.rebuild_rules {
+            let right = other.rebuild_rules.get(key).into_iter().flatten();
+            if !left
+                .iter()
+                .map(|&i| &self.rules[i])
+                .eq(right.map(|&i| &other.rules[i]))
+            {
+                changed.extend(rebuild_selector(key));
+            }
+        }
+        for key in other.rebuild_rules.keys() {
+            if !self.rebuild_rules.contains_key(key) {
+                changed.extend(rebuild_selector(key));
+            }
+        }
+        let disabled = |matcher: &Self| -> BTreeSet<String> {
+            matcher
+                .providers
+                .values()
+                .filter(|p| !p.enabled)
+                .map(|p| p.id.clone())
+                .collect()
+        };
+        if disabled(self) != disabled(other) {
+            changed.insert(RebuildSelector::Web);
+        }
+        changed
     }
+}
 
-    pub(crate) fn diff_suffixes(&self, other: &CdnMatcher) -> Vec<String> {
-        self.all_suffixes
-            .symmetric_difference(&other.all_suffixes)
-            .cloned()
-            .collect()
-    }
+fn rebuild_selector((signal, value): &(CdnSignal, String)) -> Option<RebuildSelector> {
+    Some(match signal {
+        CdnSignal::IpRange => RebuildSelector::Ip(value.clone()),
+        CdnSignal::Asn => RebuildSelector::Asn(value.parse().ok()?),
+        CdnSignal::CnameSuffix => RebuildSelector::Cname(value.clone()),
+        CdnSignal::Header => RebuildSelector::Header(parse_header_rule(value)?.0.into()),
+        CdnSignal::TlsName => RebuildSelector::TlsName,
+        CdnSignal::TlsIssuer => RebuildSelector::TlsIssuer,
+        _ => return None,
+    })
 }
 
 fn match_domain_tables<'a>(
@@ -746,6 +815,87 @@ pub(crate) fn parse_asn_number(raw: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn rule_diff_tracks_strength_and_only_the_affected_signal() {
+        let make = |signal, value: &str, strength| RuleDef {
+            id: "custom-test".into(),
+            provider: "cloudflare".into(),
+            kind: CdnKind::Cdn,
+            signal,
+            strength,
+            dedicated: false,
+            values: vec![value.into()],
+            source: "custom".into(),
+            note: String::new(),
+            override_rule_id: None,
+            enabled: true,
+        };
+        let providers = builtin_providers();
+        for (signal, value, selector) in [
+            (
+                CdnSignal::IpRange,
+                "192.0.2.4/24",
+                RebuildSelector::Ip("192.0.2.0/24".into()),
+            ),
+            (CdnSignal::Asn, "AS01234", RebuildSelector::Asn(1234)),
+            (
+                CdnSignal::CnameSuffix,
+                "*.edge.example",
+                RebuildSelector::Cname("*.edge.example".into()),
+            ),
+            (
+                CdnSignal::Header,
+                "X-CDN-*: abc*",
+                RebuildSelector::Header("x-cdn-*".into()),
+            ),
+            (CdnSignal::TlsName, "edge.example", RebuildSelector::TlsName),
+            (CdnSignal::TlsIssuer, "Edge CA", RebuildSelector::TlsIssuer),
+        ] {
+            let old = CdnMatcher::compile(
+                &providers,
+                &[make(signal, value, EvidenceStrength::Weak)],
+                1,
+                1,
+            );
+            let mut new_rule = make(signal, value, EvidenceStrength::Strong);
+            let changed = CdnMatcher::compile(&providers, &[new_rule.clone()], 2, 2);
+            assert_eq!(old.changed_selectors(&changed), BTreeSet::from([selector]));
+            new_rule.note = "Updated description".into();
+            let note_only = CdnMatcher::compile(&providers, &[new_rule], 3, 3);
+            assert!(changed.changed_selectors(&note_only).is_empty());
+        }
+    }
+
+    #[test]
+    fn header_index_preserves_rule_order_and_unicode_glob_semantics() {
+        let mut rules = builtin_rules();
+        let make = |id: &str, value: &str| RuleDef {
+            id: id.into(),
+            provider: "cloudflare".into(),
+            kind: CdnKind::Cdn,
+            signal: CdnSignal::Header,
+            strength: EvidenceStrength::Strong,
+            dedicated: false,
+            values: vec![value.into()],
+            source: "custom".into(),
+            note: String::new(),
+            override_rule_id: None,
+            enabled: true,
+        };
+        rules.push(make("first", "x-cdn-*: 节?*"));
+        rules.push(make("second", "x-cdn-node"));
+        let matcher = CdnMatcher::compile(&builtin_providers(), &rules, 1, 1);
+        let hits = matcher.match_header("X-CDN-Node", "节点1");
+        assert_eq!(
+            hits.iter().map(|rule| rule.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(glob_matches("*中?尾", "始中间尾"));
+        assert!(!glob_matches("中?尾", "中间间尾"));
+        assert!(glob_matches("*", ""));
+        assert!(!glob_matches("*", "*a"));
+    }
 
     #[test]
     fn ipv4_and_ipv6_boundary_and_mapped_lookup() {
