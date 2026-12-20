@@ -195,13 +195,21 @@ pub async fn run_worker(
             }
         }
         let es_started = tokio::time::Instant::now();
+        let mut es_pit = None;
         for _ in 0..MAX_EXECUTIONS_PER_TICK {
-            if es_started.elapsed() >= Duration::from_secs(2)
+            if es_started.elapsed() >= Duration::from_secs(15)
                 || !config.get().await.value.mode.runs_worker()
             {
                 break;
             }
-            match es_recalculation::process_next(&pool, &elasticsearch, &settings).await {
+            match es_recalculation::process_next_with_pit(
+                &pool,
+                &elasticsearch,
+                &settings,
+                &mut es_pit,
+            )
+            .await
+            {
                 Ok(true) => exhausted = true,
                 Ok(false) => break,
                 Err(error) => {
@@ -209,6 +217,13 @@ pub async fn run_worker(
                     break;
                 }
             }
+        }
+        if let Some(id) = es_pit {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                elasticsearch.close_analytics_pit(&id),
+            )
+            .await;
         }
         tokio::select! {
             _ = tokio::time::sleep(worker_delay(exhausted)) => {}

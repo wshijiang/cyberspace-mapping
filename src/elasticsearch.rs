@@ -260,6 +260,31 @@ pub(crate) struct ElasticsearchStatus {
     pub oldest_pending_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct AnalyticsPitShards {
+    pub(crate) failed: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AnalyticsPitHit<T> {
+    pub(crate) _source: Option<T>,
+    pub(crate) sort: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AnalyticsPitHitsWrapper<T> {
+    #[serde(default = "Vec::new")]
+    pub(crate) hits: Vec<AnalyticsPitHit<T>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AnalyticsPitHitsResponse<T> {
+    pub(crate) pit_id: Option<String>,
+    pub(crate) timed_out: Option<bool>,
+    pub(crate) _shards: Option<AnalyticsPitShards>,
+    pub(crate) hits: Option<AnalyticsPitHitsWrapper<T>>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ElasticsearchIndexStorage {
     pub(crate) primary: i64,
@@ -760,6 +785,46 @@ impl ElasticsearchService {
         validate_scan_search_response(&result)?;
         self.mark_success();
         Ok(result)
+    }
+
+    /// Streams PIT observation pages directly into typed structs with `filter_path`,
+    /// avoiding `serde_json::Value` DOM allocations and extra response metadata.
+    pub(crate) async fn search_analytics_pit_hits<T: serde::de::DeserializeOwned>(
+        &self,
+        body: &Value,
+    ) -> Result<AnalyticsPitHitsResponse<T>, String> {
+        let response = self
+            .send_request(
+                ElasticsearchOperation::ScanQuery,
+                Method::POST,
+                "/_search?allow_partial_search_results=false&filter_path=pit_id,timed_out,_shards.failed,hits.hits._source,hits.hits.sort",
+                |r| r.json(body),
+            )
+            .await?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| format!("读取 Elasticsearch 响应失败: {error}"))?;
+        if !status.is_success() {
+            let detail = String::from_utf8_lossy(&bytes);
+            let excerpt: String = detail.chars().take(400).collect();
+            return Err(format!(
+                "Elasticsearch 请求失败 (HTTP {}): {}",
+                status.as_u16(),
+                excerpt
+            ));
+        }
+        let parsed: AnalyticsPitHitsResponse<T> = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("解析 Elasticsearch 统计响应失败: {error}"))?;
+        if parsed.timed_out == Some(true) {
+            return Err("Elasticsearch 扫描查询超时，拒绝使用不完整统计".to_owned());
+        }
+        if parsed._shards.as_ref().and_then(|s| s.failed).unwrap_or(0) > 0 {
+            return Err("Elasticsearch 扫描查询存在失败分片，拒绝使用不完整统计".to_owned());
+        }
+        self.mark_success();
+        Ok(parsed)
     }
 
     pub(crate) async fn open_archive_analytics_pit(&self) -> Result<String, String> {
