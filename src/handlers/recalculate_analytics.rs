@@ -156,7 +156,7 @@ async fn schedule(
         let queue_full: bool = tx
             .query_one(
                 "SELECT COUNT(*) >= 256 FROM analytics_recalculation
-                 WHERE snapshot_build_started_at IS NOT NULL AND snapshot_completed_at IS NULL",
+                 WHERE es_pending OR (snapshot_build_started_at IS NOT NULL AND snapshot_completed_at IS NULL)",
                 &[],
             )
             .await?
@@ -190,24 +190,25 @@ async fn schedule(
     tx.execute(
         "DELETE FROM analytics_recalculation WHERE
          COALESCE(snapshot_completed_at, requested_at) < clock_timestamp() - INTERVAL '25 hours'
+         AND NOT es_pending
          AND (snapshot_build_started_at IS NULL OR snapshot_completed_at IS NOT NULL)",
         &[],
     )
     .await?;
     let requested_at: DateTime<Utc> = tx.query_one(
-        "INSERT INTO analytics_recalculation(requested_at, affected_period, snapshot_build_started_at)
-         VALUES (clock_timestamp(), tstzrange($1, $2, '[)'), $3)
+        "INSERT INTO analytics_recalculation(requested_at, affected_period, snapshot_build_started_at, es_pending)
+         VALUES (clock_timestamp(), tstzrange($1, $2, '[)'), $3, $4)
          RETURNING requested_at",
-        &[&start_at, &end_at, &build],
+        &[&start_at, &end_at, &build, &snapshot],
     ).await?.get(0);
     let mut event = AuditEvent::user("configuration", "analytics_recalculate", "success", user)
         .resource("analytics", "scan_analysis");
     event.metadata = json!({
         "requested_at": requested_at, "start_at": start_at, "end_at": end_at,
-        "snapshot_queued": build.is_some()
+        "snapshot_queued": snapshot
     });
     crate::audit::write(tx, audit, &event).await?;
-    Ok(Scheduled::Accepted(build.is_some()))
+    Ok(Scheduled::Accepted(snapshot))
 }
 
 fn unavailable(req: &HttpRequest, error: impl std::fmt::Display) -> HttpResponse {

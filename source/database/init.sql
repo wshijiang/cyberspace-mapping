@@ -395,7 +395,13 @@ CREATE TABLE IF NOT EXISTS analytics_recalculation (
     requested_at TIMESTAMPTZ PRIMARY KEY,
     affected_period TSTZRANGE NOT NULL,
     snapshot_build_started_at TIMESTAMPTZ,
-    snapshot_completed_at TIMESTAMPTZ
+    snapshot_completed_at TIMESTAMPTZ,
+    es_pending BOOLEAN NOT NULL DEFAULT FALSE,
+    es_after TEXT,
+    es_retry_at TIMESTAMPTZ,
+    es_error TEXT,
+    es_window_start TIMESTAMPTZ,
+    es_window_limit TIMESTAMPTZ
 );
 
 -- 表 session 用于存储cookie，其中包括在有效期内的和有效期外的

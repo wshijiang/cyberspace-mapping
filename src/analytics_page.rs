@@ -454,5 +454,10 @@ async fn refresh_days(
 }
 
 #[cfg(test)]
+pub(crate) async fn refresh_for_test(pool: &Pool, now: DateTime<Utc>) -> Result<(), String> {
+    refresh(pool, now).await
+}
+
+#[cfg(test)]
 #[path = "analytics_page_tests.rs"]
 mod tests;

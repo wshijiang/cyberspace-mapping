@@ -69,18 +69,24 @@ pub(crate) async fn details(
         return HttpResponse::Conflict()
             .json(json!({"success":false,"message":"系统时区已改变，请重新生成统计"}));
     }
-    if let Err(error) = service.refresh(&pool).await {
-        tracing::warn!(event = "StatisticsConfigurationReadFailed", request_id = %crate::logs::write::request_id(&req), error_message = %error);
-        return super::statistics::error_response(
-            &req,
-            Failure("statistics_config_unavailable", "统计配置暂不可用"),
-            &body.data_type,
-            None,
-        );
-    }
     let mode = config.get().await;
     let scan = matches!(body.data_type.as_str(), "discovery" | "port" | "service");
     let snapshot = scan && mode.value.mode.reads_snapshot();
+    let recalculated_at = match service
+        .refresh_for_query(&pool, Some((f.start_at, f.end_at)), snapshot)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(event = "StatisticsConfigurationReadFailed", request_id = %crate::logs::write::request_id(&req), error_message = %error);
+            return super::statistics::error_response(
+                &req,
+                Failure("statistics_config_unavailable", "统计配置暂不可用"),
+                &body.data_type,
+                None,
+            );
+        }
+    };
     let data_mode = if snapshot {
         "snapshot"
     } else if scan {
@@ -92,7 +98,7 @@ pub(crate) async fn details(
         return HttpResponse::Conflict()
             .json(json!({"success":false,"message":"统计数据源已改变，请重新生成统计"}));
     }
-    let key=json!({"details":body,"user":user.id,"role":user.role,"mode":data_mode,"mode_revision":mode.revision,"start":f.start_at,"end":f.end_at}).to_string();
+    let key=json!({"details":body,"user":user.id,"role":user.role,"mode":data_mode,"mode_revision":mode.revision,"recalculated_at":recalculated_at,"start":f.start_at,"end":f.end_at}).to_string();
     let data_type = body.data_type.clone();
     let result=service.execute(key,user.id,data_mode.into(),move |deadline|async move {
         let mut slot=ClusterSlot::acquire(&pool).await?;
@@ -136,7 +142,9 @@ pub(crate) async fn details(
                         for row in result {rows.push(row.get("item"));cursors.push(json!(row.get::<_,i32>("id")));}
                     } else {
                         // Snapshot rows are retained facts, not a live asset inventory.
-                        let after_id=body.after.as_ref().map(|v|v[0].as_i64().filter(|v|*v>=0 && *v<=i32::MAX as i64).ok_or_else(failed)).transpose()?.unwrap_or(0) as i32;
+                        let after_id=body.after.as_ref().map(|v| {
+                            v[0].as_i64().and_then(|id| i32::try_from(id).ok()).ok_or_else(failed)
+                        }).transpose()?.unwrap_or(i32::MIN);
                         let after_at=body.after.as_ref().map(|v|v[1].as_str().ok_or_else(failed)).transpose()?.unwrap_or("1970-01-01T00:00:00Z");
                         let after_time=after_at.parse::<DateTime<Utc>>().map_err(|_|failed())?;
                         let after_value=body.after.as_ref().map(|v|v[2].as_str().ok_or_else(failed)).transpose()?.unwrap_or("");
@@ -151,7 +159,7 @@ pub(crate) async fn details(
                             if legacy.get::<_,bool>(0) {return Err(Failure("statistics_failed","旧快照无法换算时区，请联系管理员重建"));}
                         }
                         let dimension=if discovery {"$10::TEXT='discovery' AND $11::TEXT IS NULL"} else {"f.dimension=$10 AND ($11::TEXT IS NULL OR f.label=$11)"};
-                        let sql=format!("SELECT f.execution_id, {time} AS at, {value} AS label, jsonb_build_object('execution_id',e.execution_id,'task_id',t.task_id,'scanner_id',f.scanner_id,'task_source',f.task_source,{extra}) AS item FROM {table} f JOIN scan_task_execution e ON e.id=f.execution_id JOIN scan_task t ON t.id=e.task_id WHERE {range} AND ($3::INT IS NULL OR f.owner_id=$3) AND ($4::TEXT IS NULL OR f.scanner_id=$4) AND ($5::TEXT IS NULL OR f.task_source=$5) AND (f.execution_id,{time},{value}) > ($6,$7,$8) AND {dimension} ORDER BY f.execution_id,{time},{value} LIMIT $9");
+                        let sql=format!("SELECT f.execution_id, {time} AS at, {value} AS label, jsonb_build_object('execution_id',COALESCE(e.execution_id,x.public_id),'task_id',t.task_id,'scanner_id',f.scanner_id,'task_source',f.task_source,{extra}) AS item FROM {table} f LEFT JOIN scan_task_execution e ON e.id=f.execution_id LEFT JOIN scan_task t ON t.id=e.task_id LEFT JOIN analytics_es_execution x ON x.id=f.execution_id WHERE {range} AND ($3::INT IS NULL OR f.owner_id=$3) AND ($4::TEXT IS NULL OR f.scanner_id=$4) AND ($5::TEXT IS NULL OR f.task_source=$5) AND (f.execution_id,{time},{value}) > ($6,$7,$8) AND {dimension} ORDER BY f.execution_id,{time},{value} LIMIT $9");
                         let result=tx.query(&sql,&[&f.start_at,&f.end_at,&owner,&f.scanner_id,&f.task_source,&after_id,&after_time,&after_value,&limit,&body.data_type,&body.category]).await.map_err(|error|{tracing::warn!(%error,"StatisticsDetailsFailed");failed()})?;
                         for row in result {rows.push(row.get("item"));cursors.push(json!([row.get::<_,i32>("execution_id"),row.get::<_,DateTime<Utc>>("at"),row.get::<_,String>("label")]));}
                     }

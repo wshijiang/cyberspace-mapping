@@ -98,8 +98,10 @@ DECLARE
     fact_table TEXT;
     kind TEXT;
 BEGIN
-    FOREACH fact_table IN ARRAY ARRAY['analytics_discovery_fact', 'analytics_distribution_30m'] LOOP
-        kind := CASE fact_table WHEN 'analytics_discovery_fact' THEN 'discovery' ELSE 'distribution' END;
+    FOREACH fact_table IN ARRAY ARRAY['analytics_discovery_fact', 'analytics_distribution_30m',
+            'analytics_es_discovery_fact', 'analytics_es_distribution_30m'] LOOP
+        IF to_regclass(fact_table) IS NULL THEN CONTINUE; END IF;
+        kind := CASE WHEN fact_table LIKE '%discovery%' THEN 'discovery' ELSE 'distribution' END;
         EXECUTE format('CREATE OR REPLACE TRIGGER analytics_page_insert AFTER INSERT ON %I
             REFERENCING NEW TABLE AS new_facts FOR EACH STATEMENT EXECUTE FUNCTION analytics_page_mark_facts(%L)', fact_table, kind);
         EXECUTE format('CREATE OR REPLACE TRIGGER analytics_page_delete AFTER DELETE ON %I
@@ -140,13 +142,14 @@ CREATE OR REPLACE FUNCTION analytics_page_refresh_day(
         WHERE first_observed_at IS NULL AND day_start = local_day AND calendar_zone = 'Asia/Shanghai'
     ) facts
     GROUP BY CUBE(owner_id, scanner_id, task_source)
-    HAVING count(*) > 0;
+    HAVING count(*) > 0 AND owner_id IS DISTINCT FROM '-2147483648'::INTEGER;
 
     DELETE FROM analytics_page_distribution_day WHERE day = local_day;
     INSERT INTO analytics_page_distribution_day (day, scope, dimension, label, count)
     SELECT local_day, jsonb_build_array(owner_id, scanner_id, task_source), dimension, label, sum(endpoint_count)::BIGINT
     FROM analytics_distribution_30m WHERE bucket_start >= starts_at AND bucket_start < ends_at
-    GROUP BY dimension, label, CUBE(owner_id, scanner_id, task_source);
+    GROUP BY dimension, label, CUBE(owner_id, scanner_id, task_source)
+    HAVING owner_id IS DISTINCT FROM '-2147483648'::INTEGER;
 $$;
 
 CREATE OR REPLACE FUNCTION analytics_page_refresh_legacy_day(local_day DATE)
@@ -156,7 +159,7 @@ RETURNS VOID LANGUAGE SQL AS $$
     SELECT local_day, jsonb_build_array(owner_id, scanner_id, task_source)
     FROM analytics_discovery_fact WHERE first_observed_at IS NULL AND day_start = local_day
     GROUP BY CUBE(owner_id, scanner_id, task_source)
-    HAVING count(*) > 0;
+    HAVING count(*) > 0 AND owner_id IS DISTINCT FROM '-2147483648'::INTEGER;
 $$;
 
 CREATE OR REPLACE FUNCTION analytics_page_refresh_window(first_day DATE, end_day DATE)

@@ -762,6 +762,24 @@ impl ElasticsearchService {
         Ok(result)
     }
 
+    pub(crate) async fn open_archive_analytics_pit(&self) -> Result<String, String> {
+        if !self.can_read() {
+            return Err("Elasticsearch 扫描事实读路径尚未就绪".into());
+        }
+        let prefix = &self.inner.config.observation_index_prefix;
+        let result = self.send_json_request(
+            ElasticsearchOperation::ScanQuery,
+            Method::POST,
+            &format!("/{prefix}-*,restored-{prefix}-*/_pit?keep_alive=30m&allow_no_indices=true&allow_partial_search_results=false"),
+            |request| request,
+        ).await?;
+        validate_scan_search_response(&result)?;
+        result["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Elasticsearch 统计 PIT 缺少 id".into())
+    }
+
     pub(crate) async fn close_analytics_pit(&self, id: &str) {
         if let Err(error) = self
             .send_json_request(

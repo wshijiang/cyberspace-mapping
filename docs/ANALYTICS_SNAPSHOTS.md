@@ -123,6 +123,11 @@ worker 每批最多处理 100 个 execution，有积压时只让出 1 秒后继�
 `AnalyticsSnapshotExecutionSkipped`。临时表随数据库
 会话清理，中断后的任务从头处理；读取超时的 PIT 由 Elasticsearch 按 keep-alive 到期释放。
 
+管理员发起重算时，后台还会按所选日期从 Elasticsearch 分页发现执行 ID，并为没有本地任务
+记录的执行单独生成统计。每批只读取这批执行的原始观测，完成后保存进度，可从后续批次续跑。
+这些执行计入管理员的 IP 发现、端口和服务统计及明细，其本地任务链接为空。也可按原观测的
+扫描器与来源筛选。普通用户、任务执行统计及报告仍使用可确认本地归属的数据。
+
 ## 进度与排错
 
 管理员接口 `GET /api/config/runtime/analytics_snapshot` 除配置外返回 `progress`：

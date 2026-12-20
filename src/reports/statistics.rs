@@ -102,12 +102,12 @@ pub async fn scan_output<C: GenericClient + Sync>(
     slot: &str,
 ) -> Result<Value, String> {
     let distinct: i64 = client.query_one(
-        "SELECT COUNT(DISTINCT d.ip_address)::BIGINT AS count FROM analytics_discovery_fact d \
+        "SELECT COUNT(DISTINCT d.ip_address)::BIGINT AS count FROM ONLY analytics_discovery_fact d \
          JOIN report_input_execution i ON i.execution_id = d.execution_id WHERE i.report_id = $1 AND i.period_slot = $2;", &[&id, &slot])
         .await.map_err(|e| e.to_string())?.get("count");
     let rows = client.query(
         "SELECT dimension, label, SUM(endpoint_count)::BIGINT AS count \
-         FROM analytics_distribution_30m d JOIN report_input_execution i ON i.execution_id = d.execution_id \
+         FROM ONLY analytics_distribution_30m d JOIN report_input_execution i ON i.execution_id = d.execution_id \
          WHERE i.report_id = $1 AND i.period_slot = $2 GROUP BY dimension, label ORDER BY dimension, count DESC, label;", &[&id, &slot])
         .await.map_err(|e| e.to_string())?;
     let mut ports = Vec::new();

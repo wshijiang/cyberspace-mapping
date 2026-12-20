@@ -24,14 +24,16 @@ async fn pool() -> (Pool, String) {
       CREATE TABLE scan_task(id INT PRIMARY KEY,task_id TEXT,user_id INT,task_source TEXT,task_create_time BIGINT,task_end_time BIGINT,task_status TEXT);
       CREATE TABLE scan_task_execution(id INT PRIMARY KEY,execution_id TEXT,task_id INT,assigned_scanner_id TEXT,execution_status TEXT,task_start_time BIGINT,task_end_time BIGINT);
       CREATE TABLE scanner_info(scanner_id TEXT,name TEXT);
+      CREATE TABLE analytics_es_execution(id INT PRIMARY KEY,public_id TEXT NOT NULL UNIQUE);
       CREATE TABLE analytics_discovery_fact(execution_id INT,day_start DATE,first_observed_at TIMESTAMPTZ,owner_id INT,scanner_id TEXT,task_source TEXT,ip_address INET);
       CREATE TABLE analytics_distribution_30m(execution_id INT,bucket_start TIMESTAMPTZ,owner_id INT,scanner_id TEXT,task_source TEXT,dimension TEXT,label TEXT,endpoint_count BIGINT);
       CREATE TABLE analytics_watermark(watermark_key TEXT,data_as_of TIMESTAMPTZ);
       INSERT INTO analytics_watermark VALUES('scan_analysis',NOW());
       INSERT INTO scan_task VALUES(1,'019a0000-0000-7000-8000-000000000001',1,'manual',1788220800000,1788220801000,'succeeded'),(2,'019a0000-0000-7000-8000-000000000002',2,'manual',1788220800000,1788220802000,'failed');
       INSERT INTO scan_task_execution VALUES(1,'execution-a',1,'00000000-0000-4000-8000-000000000001','succeeded',1788220800000,1788220801000),(2,'execution-b',2,'00000000-0000-4000-8000-000000000002','failed',1788220800000,1788220802000);
-      INSERT INTO analytics_discovery_fact VALUES(1,'2026-09-01','2026-09-01T00:00:00Z',1,'00000000-0000-4000-8000-000000000001','manual','192.0.2.1'),(1,'2026-09-02','2026-09-02T00:00:00Z',1,'00000000-0000-4000-8000-000000000001','manual','192.0.2.2'),(2,'2026-09-01','2026-09-01T00:00:00Z',2,'00000000-0000-4000-8000-000000000002','manual','192.0.2.99');
-      INSERT INTO analytics_distribution_30m VALUES(1,'2026-09-01T00:00:00Z',1,'00000000-0000-4000-8000-000000000001','manual','port','443',2),(2,'2026-09-01T00:00:00Z',2,'00000000-0000-4000-8000-000000000002','manual','port','443',99);").await.unwrap();
+      INSERT INTO analytics_es_execution VALUES(-1,'es-only-exec');
+      INSERT INTO analytics_discovery_fact VALUES(-1,'2026-09-01','2026-09-01T00:00:00Z','-2147483648'::INT,'00000000-0000-4000-8000-000000000001','automatic','192.0.2.50'),(1,'2026-09-01','2026-09-01T00:00:00Z',1,'00000000-0000-4000-8000-000000000001','manual','192.0.2.1'),(1,'2026-09-02','2026-09-02T00:00:00Z',1,'00000000-0000-4000-8000-000000000001','manual','192.0.2.2'),(2,'2026-09-01','2026-09-01T00:00:00Z',2,'00000000-0000-4000-8000-000000000002','manual','192.0.2.99');
+      INSERT INTO analytics_distribution_30m VALUES(-1,'2026-09-01T00:00:00Z','-2147483648'::INT,'00000000-0000-4000-8000-000000000001','automatic','port','443',5),(1,'2026-09-01T00:00:00Z',1,'00000000-0000-4000-8000-000000000001','manual','port','443',2),(2,'2026-09-01T00:00:00Z',2,'00000000-0000-4000-8000-000000000002','manual','port','443',99);").await.unwrap();
     client
         .batch_execute(include_str!("../../source/database/migrate_statistics.sql"))
         .await
@@ -149,10 +151,15 @@ async fn statistics_http_scope_comparison_percentiles_and_cursor_pagination() {
                 1,
             )))
             .wrap_fn(|req, srv| {
+                let role = if req.headers().contains_key("test-admin") {
+                    1
+                } else {
+                    2
+                };
                 req.extensions_mut().insert(crate::admin::UserBaseI {
                     id: 1,
-                    role: 2,
-                    username: "ordinary".into(),
+                    role,
+                    username: if role == 1 { "admin" } else { "ordinary" }.into(),
                     email: None,
                     limit_login: false,
                     enable_2fa: false,
@@ -267,6 +274,41 @@ async fn statistics_http_scope_comparison_percentiles_and_cursor_pagination() {
         .await
         .status(),
         403
+    );
+    // Admins see ES-only snapshot details with negative execution_id cursors and null task_id.
+    let mut admin_detail = base.clone();
+    admin_detail["data_type"] = json!("discovery");
+    admin_detail["page_size"] = json!(1);
+    let first_page: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/analysis/statistics/details")
+            .insert_header(("test-admin", "1"))
+            .set_json(&admin_detail)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(first_page["data"]["rows"][0]["ip_address"], "192.0.2.50");
+    assert_eq!(
+        first_page["data"]["rows"][0]["execution_id"],
+        "es-only-exec"
+    );
+    assert!(first_page["data"]["rows"][0]["task_id"].is_null());
+    assert_eq!(first_page["data"]["has_more"], true);
+    admin_detail["after"] = first_page["data"]["next_cursor"].clone();
+    let second_page: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/api/analysis/statistics/details")
+            .insert_header(("test-admin", "1"))
+            .set_json(&admin_detail)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(second_page["data"]["rows"][0]["ip_address"], "192.0.2.1");
+    assert_eq!(
+        second_page["data"]["rows"][0]["execution_id"],
+        "execution-a"
     );
     cleanup(&pool, &schema).await;
 }

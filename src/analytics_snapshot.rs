@@ -23,6 +23,8 @@ use crate::config::AnalyticsSnapshotConfig;
 use crate::elasticsearch::ElasticsearchService;
 use crate::runtime_config::RuntimeConfig;
 
+mod es_recalculation;
+
 const WORKER_LOCK_KEY: i64 = 0x4e4d_4153_4e50_0001;
 const MAX_EXECUTIONS_PER_TICK: usize = 100;
 const READ_BATCH_SIZE: usize = 5000;
@@ -70,15 +72,17 @@ pub(crate) async fn snapshot_progress(
          (SELECT data_as_of FROM analytics_watermark WHERE watermark_key = 'scan_analysis') AS data_as_of, \
          (SELECT started_at FROM analytics_snapshot_build) AS build_started_at, \
          (SELECT completed_at FROM analytics_snapshot_build) AS build_completed_at, \
-         (SELECT COUNT(*) FROM analytics_snapshot_build_execution) AS remaining, \
+         (SELECT COUNT(*) FROM analytics_snapshot_build_execution) + \
+             (SELECT COUNT(*) FROM analytics_recalculation WHERE es_pending) AS remaining, \
          COUNT(*) FILTER (WHERE status = 'pending') AS pending, \
          COUNT(*) FILTER (WHERE status = 'running') AS running, \
          COUNT(*) FILTER (WHERE status = 'completed') AS completed, \
          COUNT(*) FILTER (WHERE status <> 'completed' AND last_error IS NOT NULL) AS retrying, \
          (SELECT execution_id FROM analytics_outbox WHERE status <> 'completed' AND last_error IS NOT NULL \
           ORDER BY updated_at DESC LIMIT 1) AS failed_execution_id, \
-         (SELECT last_error FROM analytics_outbox WHERE status <> 'completed' AND last_error IS NOT NULL \
-          ORDER BY updated_at DESC LIMIT 1) AS last_error \
+         COALESCE((SELECT es_error FROM analytics_recalculation WHERE es_pending AND es_error IS NOT NULL \
+           ORDER BY requested_at LIMIT 1), (SELECT last_error FROM analytics_outbox \
+           WHERE status <> 'completed' AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1)) AS last_error \
          FROM analytics_outbox;", &[],
     ).await?;
     Ok(SnapshotProgress {
@@ -181,6 +185,22 @@ pub async fn run_worker(
                 }
             }
         }
+        let es_started = tokio::time::Instant::now();
+        for _ in 0..MAX_EXECUTIONS_PER_TICK {
+            if es_started.elapsed() >= Duration::from_secs(2)
+                || !config.get().await.value.mode.runs_worker()
+            {
+                break;
+            }
+            match es_recalculation::process_next(&pool, &elasticsearch, &settings).await {
+                Ok(true) => exhausted = true,
+                Ok(false) => break,
+                Err(error) => {
+                    warn!(event = "AnalyticsEsRecalculationWorkerError", %error);
+                    break;
+                }
+            }
+        }
         tokio::select! {
             _ = tokio::time::sleep(worker_delay(exhausted)) => {}
             changed = changes.changed() => if changed.is_err() { return; }
@@ -238,7 +258,7 @@ async fn reconcile(pool: &Pool) -> Result<(), String> {
     // Upgrade completed legacy facts through the same bounded, retryable outbox.
     transaction.execute(
         "UPDATE analytics_outbox o SET status = 'pending', available_at = NOW(), attempts = 0, updated_at = NOW() \
-         WHERE o.status = 'completed' AND EXISTS(SELECT 1 FROM analytics_discovery_fact f WHERE f.execution_id = o.execution_id AND f.first_observed_at IS NULL);",
+         WHERE o.status = 'completed' AND EXISTS(SELECT 1 FROM ONLY analytics_discovery_fact f WHERE f.execution_id = o.execution_id AND f.first_observed_at IS NULL);",
         &[],
     ).await.map_err(|error| crate::logs::write::error_chain_diagnostics(&error))?;
     // Retry failures from the previous PG count and receipt checks immediately
@@ -315,7 +335,7 @@ async fn publish_build(transaction: &deadpool_postgres::Transaction<'_>) -> Resu
              RETURNING started_at, advance_watermark \
          ), manual AS ( \
              UPDATE analytics_recalculation SET snapshot_completed_at = clock_timestamp() \
-             FROM finished WHERE snapshot_build_started_at = finished.started_at \
+             FROM finished WHERE snapshot_build_started_at = finished.started_at AND NOT es_pending \
          ) INSERT INTO analytics_watermark(watermark_key, data_as_of, updated_at) \
            SELECT 'scan_analysis', started_at, NOW() FROM finished WHERE advance_watermark \
            ON CONFLICT (watermark_key) DO UPDATE \
@@ -345,15 +365,15 @@ pub(crate) async fn queue_recalculation(
                  )
              )
              UNION
-             SELECT execution_id FROM analytics_distribution_30m
+             SELECT execution_id FROM ONLY analytics_distribution_30m
              WHERE $3::TIMESTAMPTZ IS NOT NULL AND bucket_start >= date_bin(
                  '30 minutes', $3, TIMESTAMPTZ '1970-01-01 00:00:00+00'
              ) AND bucket_start < $4
              UNION
-             SELECT execution_id FROM analytics_discovery_fact
+             SELECT execution_id FROM ONLY analytics_discovery_fact
              WHERE first_observed_at >= $3 AND first_observed_at < $4
              UNION
-             SELECT execution_id FROM analytics_discovery_fact
+             SELECT execution_id FROM ONLY analytics_discovery_fact
              WHERE first_observed_at IS NULL AND day_start BETWEEN
                  ($3 AT TIME ZONE 'Asia/Shanghai')::DATE AND
                  (($4 - INTERVAL '1 microsecond') AT TIME ZONE 'Asia/Shanghai')::DATE
@@ -906,13 +926,13 @@ async fn publish_staged_facts(
         return Err("扫描统计任务已被重新排队，丢弃过期计算结果".into());
     }
     tx.execute(
-        "DELETE FROM analytics_distribution_30m WHERE execution_id = $1",
+        "DELETE FROM ONLY analytics_distribution_30m WHERE execution_id = $1",
         &[&context.database_id],
     )
     .await
     .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
     tx.execute(
-        "DELETE FROM analytics_discovery_fact WHERE execution_id = $1",
+        "DELETE FROM ONLY analytics_discovery_fact WHERE execution_id = $1",
         &[&context.database_id],
     )
     .await
