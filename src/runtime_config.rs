@@ -290,14 +290,7 @@ impl RuntimeSettings {
                 crate::reports::mail_config::ReportMailConfig::validate,
             )
             .await?,
-            analytics_snapshot: load_namespace(
-                pool,
-                ANALYTICS_SNAPSHOT_NAMESPACE,
-                bootstrap.analytics_snapshot.clone(),
-                bootstrap.analytics_snapshot,
-                validate_analytics_snapshot,
-            )
-            .await?,
+            analytics_snapshot: load_analytics_snapshot(pool, bootstrap.analytics_snapshot).await?,
             syslog: load_namespace(
                 pool,
                 SYSLOG_NAMESPACE,
@@ -323,6 +316,58 @@ impl RuntimeSettings {
             )
             .await?,
         })
+    }
+}
+
+async fn load_analytics_snapshot(
+    pool: &Pool,
+    mut bootstrap: AnalyticsSnapshotConfig,
+) -> Result<RuntimeConfig<AnalyticsSnapshotConfig>, Box<dyn std::error::Error + Send + Sync>> {
+    bootstrap.mode = crate::config::AnalyticsSnapshotMode::Snapshot;
+    bootstrap.interval_minutes = bootstrap.interval_minutes.clamp(1, 120);
+    let client = pool.get().await?;
+    let document = serde_json::to_value(&bootstrap)?;
+    client.execute(
+        "INSERT INTO runtime_configuration (namespace, document) VALUES ($1, $2) ON CONFLICT (namespace) DO NOTHING;",
+        &[&ANALYTICS_SNAPSHOT_NAMESPACE, &document],
+    ).await?;
+    client.execute(
+        "INSERT INTO runtime_configuration_revision (namespace, revision, schema_version, document, change_reason) \
+         SELECT namespace, revision, schema_version, document, 'initial TOML seed' FROM runtime_configuration \
+         WHERE namespace = $1 ON CONFLICT (namespace, revision) DO NOTHING;",
+        &[&ANALYTICS_SNAPSHOT_NAMESPACE],
+    ).await?;
+    let row = client
+        .query_one(
+            "SELECT document, revision FROM runtime_configuration WHERE namespace = $1;",
+            &[&ANALYTICS_SNAPSHOT_NAMESPACE],
+        )
+        .await?;
+    let revision = row.get::<_, i64>("revision");
+    let persisted = row.get::<_, Value>("document");
+    match serde_json::from_value::<AnalyticsSnapshotConfig>(persisted) {
+        Ok(mut value) => {
+            value.mode = crate::config::AnalyticsSnapshotMode::Snapshot;
+            if value.interval_minutes > 120 {
+                value.interval_minutes = 120;
+            }
+            if validate_analytics_snapshot(&value).is_ok() {
+                Ok(RuntimeConfig::new(value, revision))
+            } else {
+                warn!(
+                    namespace = ANALYTICS_SNAPSHOT_NAMESPACE,
+                    "数据库运行时配置无效，已使用安全默认值"
+                );
+                Ok(RuntimeConfig::new(bootstrap, revision))
+            }
+        }
+        Err(_) => {
+            warn!(
+                namespace = ANALYTICS_SNAPSHOT_NAMESPACE,
+                "数据库运行时配置无效，已使用安全默认值"
+            );
+            Ok(RuntimeConfig::new(bootstrap, revision))
+        }
     }
 }
 
@@ -580,7 +625,9 @@ pub fn parse_report_mail(
 }
 
 pub fn parse_analytics_snapshot(value: Value) -> Result<AnalyticsSnapshotConfig, String> {
-    parse(value, validate_analytics_snapshot)
+    let mut config = parse(value, validate_analytics_snapshot)?;
+    config.mode = crate::config::AnalyticsSnapshotMode::Snapshot;
+    Ok(config)
 }
 
 pub fn parse_syslog(value: Value) -> Result<crate::syslog::SyslogConfig, String> {

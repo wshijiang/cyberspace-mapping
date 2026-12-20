@@ -310,19 +310,19 @@ impl SelfChecking for Config {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AnalyticsSnapshotMode {
-    #[default]
     Realtime,
     Shadow,
+    #[default]
     Snapshot,
 }
 
 impl AnalyticsSnapshotMode {
     pub fn reads_snapshot(self) -> bool {
-        self == Self::Snapshot
+        true
     }
 
     pub fn runs_worker(self) -> bool {
-        !matches!(self, Self::Realtime)
+        true
     }
 }
 
@@ -348,7 +348,7 @@ pub struct AnalyticsSnapshotConfig {
 impl Default for AnalyticsSnapshotConfig {
     fn default() -> Self {
         Self {
-            mode: AnalyticsSnapshotMode::Realtime,
+            mode: AnalyticsSnapshotMode::Snapshot,
             page_rollups: AnalyticsPageRollups::Off,
             interval_minutes: 30,
             execution_timeout_minutes: 360,
@@ -365,8 +365,8 @@ impl SelfChecking for AnalyticsSnapshotConfig {
     }
 
     fn try_check(&self) -> Result<bool, Box<dyn std::error::Error>> {
-        if !(1..=24 * 60).contains(&self.interval_minutes) {
-            return Err("analytics_snapshot.interval_minutes 必须在 1 到 1440 之间".into());
+        if !(1..=120).contains(&self.interval_minutes) {
+            return Err("analytics_snapshot.interval_minutes 必须在 1 到 120 之间".into());
         }
         if !(30..=1440).contains(&self.execution_timeout_minutes) {
             return Err(

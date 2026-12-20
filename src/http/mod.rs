@@ -97,6 +97,9 @@ fn identity(cfg: &mut web::ServiceConfig) {
 
 fn analytics(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::recalculate_analytics::recalculate);
+    cfg.service(handlers::recalculate_analytics::status);
+    cfg.service(handlers::recalculate_analytics::cancel);
+    cfg.service(handlers::recalculate_analytics::restart);
     cfg.service(handlers::data_saa::get_system_data_handler);
     cfg.service(handlers::data_saa::get_analysis_distribution);
     cfg.service(handlers::data_saa::get_analysis_discovery_heatmap);

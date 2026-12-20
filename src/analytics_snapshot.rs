@@ -73,15 +73,15 @@ pub(crate) async fn snapshot_progress(
          (SELECT started_at FROM analytics_snapshot_build) AS build_started_at, \
          (SELECT completed_at FROM analytics_snapshot_build) AS build_completed_at, \
          (SELECT COUNT(*) FROM analytics_snapshot_build_execution) + \
-             (SELECT COUNT(*) FROM analytics_recalculation WHERE es_pending) AS remaining, \
+             (SELECT COUNT(*) FROM analytics_recalculation WHERE es_pending AND cancelled_at IS NULL AND failed_at IS NULL) AS remaining, \
          COUNT(*) FILTER (WHERE status = 'pending') AS pending, \
          COUNT(*) FILTER (WHERE status = 'running') AS running, \
          COUNT(*) FILTER (WHERE status = 'completed') AS completed, \
          COUNT(*) FILTER (WHERE status <> 'completed' AND last_error IS NOT NULL) AS retrying, \
          (SELECT execution_id FROM analytics_outbox WHERE status <> 'completed' AND last_error IS NOT NULL \
           ORDER BY updated_at DESC LIMIT 1) AS failed_execution_id, \
-         COALESCE((SELECT es_error FROM analytics_recalculation WHERE es_pending AND es_error IS NOT NULL \
-           ORDER BY requested_at LIMIT 1), (SELECT last_error FROM analytics_outbox \
+         COALESCE((SELECT es_error FROM analytics_recalculation WHERE (es_pending OR failed_at IS NOT NULL) AND cancelled_at IS NULL AND es_error IS NOT NULL \
+           ORDER BY requested_at DESC LIMIT 1), (SELECT last_error FROM analytics_outbox \
            WHERE status <> 'completed' AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1)) AS last_error \
          FROM analytics_outbox;", &[],
     ).await?;
@@ -109,12 +109,21 @@ pub async fn run_worker(
     let mut changes = config.subscribe();
     let mut reconcile_at = tokio::time::Instant::now();
     let mut reconcile_failures = 0u32;
+    let mut last_interval_minutes = config.get().await.value.interval_minutes;
     // 永久挂起执行的自愈：旧版去重上限挂起在每轮 reconcile 中重新排队
     // （滚动部署期间旧实例再次挂起的行也会在下一轮收敛）；暂存容量挂起
     // 则在上限提升后自动接续。
     let mut staging_limit = 0u64;
     loop {
         let settings = config.get().await.value;
+        if settings.interval_minutes != last_interval_minutes {
+            last_interval_minutes = settings.interval_minutes;
+            let next_due =
+                tokio::time::Instant::now() + Duration::from_secs(settings.interval_minutes * 60);
+            if reconcile_at > next_due {
+                reconcile_at = next_due;
+            }
+        }
         if !settings.mode.runs_worker() {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -335,7 +344,8 @@ async fn publish_build(transaction: &deadpool_postgres::Transaction<'_>) -> Resu
              RETURNING started_at, advance_watermark \
          ), manual AS ( \
              UPDATE analytics_recalculation SET snapshot_completed_at = clock_timestamp() \
-             FROM finished WHERE snapshot_build_started_at = finished.started_at AND NOT es_pending \
+             FROM finished WHERE snapshot_build_started_at = finished.started_at \
+               AND NOT es_pending AND cancelled_at IS NULL AND failed_at IS NULL \
          ) INSERT INTO analytics_watermark(watermark_key, data_as_of, updated_at) \
            SELECT 'scan_analysis', started_at, NOW() FROM finished WHERE advance_watermark \
            ON CONFLICT (watermark_key) DO UPDATE \
@@ -352,10 +362,10 @@ pub(crate) async fn queue_recalculation(
     start_at: Option<DateTime<Utc>>,
     end_at: Option<DateTime<Utc>>,
     advance_watermark: bool,
-) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
+) -> Result<Option<(DateTime<Utc>, i64)>, tokio_postgres::Error> {
     let start_ms = start_at.map(|value| value.timestamp_millis());
     let end_ms = end_at.map(|value| value.timestamp_millis());
-    let selected: bool = tx
+    let selected_count: i64 = tx
         .query_one(
             "WITH candidates AS (
              SELECT e.id FROM scan_task_execution e
@@ -398,12 +408,12 @@ pub(crate) async fn queue_recalculation(
              INSERT INTO analytics_snapshot_build_execution(execution_id)
              SELECT execution_id FROM work ON CONFLICT DO NOTHING
          )
-         SELECT EXISTS (SELECT FROM work)",
+         SELECT COUNT(*)::BIGINT FROM work",
             &[&start_ms, &end_ms, &start_at, &end_at],
         )
         .await?
         .get(0);
-    if !selected {
+    if selected_count == 0 {
         return Ok(None);
     }
     let row = tx
@@ -416,7 +426,7 @@ pub(crate) async fn queue_recalculation(
             &[&advance_watermark],
         )
         .await?;
-    Ok(Some(row.get(0)))
+    Ok(Some((row.get(0), selected_count)))
 }
 
 /// Rebuilds all completed IP-scan executions. The operation only replaces compact analytics
@@ -1609,7 +1619,7 @@ mod tests {
         let range_start = Utc.with_ymd_and_hms(2026, 9, 2, 0, 0, 0).unwrap();
         let range_end = range_start + chrono::Duration::days(1);
         let tx = client.transaction().await.unwrap();
-        let build = queue_recalculation(&tx, Some(range_start), Some(range_end), false)
+        let (build, _) = queue_recalculation(&tx, Some(range_start), Some(range_end), false)
             .await
             .unwrap()
             .unwrap();

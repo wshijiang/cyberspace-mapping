@@ -10,6 +10,37 @@ use crate::{config::AnalyticsSnapshotConfig, elasticsearch::ElasticsearchService
 
 const JOB_LOCK: i64 = 0x4e4d_4153_5243_0002;
 const EXECUTIONS_PER_BATCH: usize = 128;
+const MAX_ES_ATTEMPTS: i32 = 5;
+
+#[derive(Debug)]
+enum BatchError {
+    Retryable(String),
+    Terminal(String),
+}
+
+impl BatchError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Retryable(msg) | Self::Terminal(msg) => msg,
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminal(_))
+    }
+}
+
+impl From<String> for BatchError {
+    fn from(value: String) -> Self {
+        Self::Retryable(value)
+    }
+}
+
+impl From<&str> for BatchError {
+    fn from(value: &str) -> Self {
+        Self::Retryable(value.to_owned())
+    }
+}
 
 struct Job {
     requested_at: DateTime<Utc>,
@@ -38,7 +69,7 @@ pub(super) async fn process_next(
     let Some(row) = tx
         .query_opt(
             "SELECT requested_at, lower(affected_period), upper(affected_period), es_after, es_window_start, es_window_limit
-         FROM analytics_recalculation WHERE es_pending ORDER BY requested_at LIMIT 1",
+         FROM analytics_recalculation WHERE es_pending AND cancelled_at IS NULL AND failed_at IS NULL ORDER BY requested_at LIMIT 1",
             &[],
         )
         .await
@@ -70,18 +101,41 @@ pub(super) async fn process_next(
         process_batch(&tx, elasticsearch, &job, &mut pit, settings.max_staging_mib),
     )
     .await
-    .unwrap_or_else(|_| Err("ES 历史统计批次超时".into()));
+    .unwrap_or_else(|_| Err(BatchError::Retryable("ES 历史统计批次超时".into())));
 
     let outcome = match result {
-        Ok(()) => tx.commit().await.map(|()| true).map_err(diagnostics),
+        Ok(()) => {
+            // Re-check cancellation right before commit so a concurrent cancel discards in-flight work.
+            let still_active: bool = tx
+                .query_one(
+                    "SELECT cancelled_at IS NULL AND failed_at IS NULL FROM analytics_recalculation WHERE requested_at = $1 FOR UPDATE",
+                    &[&job.requested_at],
+                )
+                .await
+                .map_err(diagnostics)?
+                .get(0);
+            if still_active {
+                tx.commit().await.map(|()| true).map_err(diagnostics)
+            } else {
+                tx.rollback().await.map_err(diagnostics)?;
+                Ok(false)
+            }
+        }
         Err(error) => {
             tx.rollback().await.map_err(diagnostics)?;
+            let terminal = error.is_terminal();
+            let message = error.message().to_owned();
             client.execute(
-                "UPDATE analytics_recalculation SET es_error = LEFT($3, 1000), es_retry_at = NOW() + INTERVAL '30 seconds'
-                 WHERE requested_at = $1 AND es_pending AND es_after IS NOT DISTINCT FROM $2",
-                &[&job.requested_at, &job.after, &error],
+                "UPDATE analytics_recalculation
+                 SET es_attempts = es_attempts + 1,
+                     es_error = LEFT($3, 1000),
+                     es_pending = CASE WHEN $4 OR es_attempts + 1 >= $5 THEN FALSE ELSE TRUE END,
+                     es_retry_at = CASE WHEN $4 OR es_attempts + 1 >= $5 THEN NULL ELSE NOW() + INTERVAL '15 seconds' END,
+                     failed_at = CASE WHEN $4 OR es_attempts + 1 >= $5 THEN clock_timestamp() ELSE failed_at END
+                 WHERE requested_at = $1 AND es_pending AND cancelled_at IS NULL AND es_after IS NOT DISTINCT FROM $2",
+                &[&job.requested_at, &job.after, &message, &terminal, &MAX_ES_ATTEMPTS],
             ).await.map_err(diagnostics)?;
-            Err(error)
+            Err(message)
         }
     };
     if let Some(id) = pit {
@@ -100,14 +154,14 @@ async fn process_batch(
     job: &Job,
     pit: &mut Option<String>,
     max_staging_mib: u64,
-) -> Result<(), String> {
+) -> Result<(), BatchError> {
     *pit = Some(
         timeout(PAGE_TIMEOUT, es.open_archive_analytics_pit())
             .await
-            .map_err(|_| "打开 ES 历史统计视图超时")??,
+            .map_err(|_| BatchError::Retryable("打开 ES 历史统计视图超时".into()))??,
     );
     let Some((window_start, window_limit)) = discovery_range(tx, es, pit, job).await? else {
-        return finish_job(tx, job).await;
+        return finish_job(tx, job).await.map_err(BatchError::Retryable);
     };
     let window_end = window_start
         .checked_add_signed(chrono::Duration::days(1))
@@ -144,7 +198,9 @@ async fn process_batch(
         })
         .collect::<Result<_, _>>()?;
     if ids.is_empty() {
-        return advance_window(tx, job, window_end, window_limit).await;
+        return advance_window(tx, job, window_end, window_limit)
+            .await
+            .map_err(BatchError::Retryable);
     }
 
     let mut external = Vec::<String>::new();
@@ -166,12 +222,21 @@ async fn process_batch(
             external.push(row.get("id"));
         }
     }
+    let processed_count = (external.len() + registered.len()) as i64;
     if !external.is_empty() {
         let limit_bytes = max_staging_mib.saturating_mul(1024 * 1024) as i64;
         stage_and_publish(tx, es, pit, &external, job.requested_at, limit_bytes).await?;
     }
     if !registered.is_empty() {
         queue_registered(tx, job, &registered).await?;
+    }
+    if processed_count > 0 {
+        tx.execute(
+            "UPDATE analytics_recalculation SET es_processed_executions = es_processed_executions + $2 WHERE requested_at = $1",
+            &[&job.requested_at, &processed_count],
+        )
+        .await
+        .map_err(diagnostics)?;
     }
 
     let after = group
@@ -180,15 +245,19 @@ async fn process_batch(
     match after {
         Some(after) if Some(after) != job.after.as_deref() => {
             tx.execute(
-                "UPDATE analytics_recalculation SET es_after = $2, es_error = NULL, es_retry_at = NULL WHERE requested_at = $1",
+                "UPDATE analytics_recalculation SET es_after = $2, es_attempts = 0, es_error = NULL, es_retry_at = NULL WHERE requested_at = $1",
                 &[&job.requested_at, &after],
             ).await.map_err(diagnostics)?;
         }
-        Some(_) => return Err("ES 历史统计执行分页游标未推进".into()),
+        Some(_) => {
+            return Err(BatchError::Retryable(
+                "ES 历史统计执行分页游标未推进".into(),
+            ));
+        }
         None if buckets.len() < EXECUTIONS_PER_BATCH => {
             advance_window(tx, job, window_end, window_limit).await?
         }
-        None => return Err("ES 历史统计缺少执行分页游标".into()),
+        None => return Err(BatchError::Retryable("ES 历史统计缺少执行分页游标".into())),
     }
     Ok(())
 }
@@ -240,9 +309,15 @@ async fn discovery_range(
         (start, limit)
     };
     tx.execute(
-        "UPDATE analytics_recalculation SET es_window_start = $2, es_window_limit = $3 WHERE requested_at = $1",
+        "UPDATE analytics_recalculation
+         SET es_window_origin = COALESCE(es_window_origin, $2),
+             es_window_start = $2,
+             es_window_limit = $3
+         WHERE requested_at = $1",
         &[&job.requested_at, &start, &limit],
-    ).await.map_err(diagnostics)?;
+    )
+    .await
+    .map_err(diagnostics)?;
     Ok(Some((start, limit)))
 }
 
@@ -256,8 +331,8 @@ async fn advance_window(
         finish_job(tx, job).await?;
     } else {
         tx.execute(
-            "UPDATE analytics_recalculation SET es_window_start = $2, es_after = NULL, es_error = NULL,
-                es_retry_at = NULL WHERE requested_at = $1",
+            "UPDATE analytics_recalculation SET es_window_start = $2, es_after = NULL, es_attempts = 0,
+                es_error = NULL, es_retry_at = NULL WHERE requested_at = $1",
             &[&job.requested_at, &end],
         ).await.map_err(diagnostics)?;
     }
@@ -277,7 +352,7 @@ async fn queue_registered(tx: &Transaction<'_>, job: &Job, ids: &[String]) -> Re
     )
     .await
     .map_err(diagnostics)?;
-    let linked: bool = tx
+    let linked_count: i64 = tx
         .query_one(
             "WITH candidates AS (
             SELECT e.id FROM scan_task_execution e JOIN scan_task t ON t.id = e.task_id
@@ -300,13 +375,13 @@ async fn queue_registered(tx: &Transaction<'_>, job: &Job, ids: &[String]) -> Re
             INSERT INTO analytics_snapshot_build_execution(execution_id)
             SELECT execution_id FROM work ON CONFLICT DO NOTHING
          )
-         SELECT EXISTS(SELECT FROM work)",
+         SELECT COUNT(*)::BIGINT FROM work",
             &[&ids, &job.requested_at],
         )
         .await
         .map_err(diagnostics)?
         .get(0);
-    if linked {
+    if linked_count > 0 {
         tx.execute(
             "WITH cohort AS (
                 UPDATE analytics_snapshot_build
@@ -314,9 +389,11 @@ async fn queue_registered(tx: &Transaction<'_>, job: &Job, ids: &[String]) -> Re
                     advance_watermark = completed_at IS NULL AND advance_watermark, completed_at = NULL
                 RETURNING started_at
              )
-             UPDATE analytics_recalculation SET snapshot_build_started_at = cohort.started_at
+             UPDATE analytics_recalculation
+             SET snapshot_build_started_at = cohort.started_at,
+                 local_total = local_total + $2
              FROM cohort WHERE requested_at = $1",
-            &[&job.requested_at],
+            &[&job.requested_at, &linked_count],
         ).await.map_err(diagnostics)?;
     }
     Ok(())
@@ -349,7 +426,7 @@ async fn stage_and_publish(
     ids: &[String],
     requested_at: DateTime<Utc>,
     limit_bytes: i64,
-) -> Result<(), String> {
+) -> Result<(), BatchError> {
     tx.batch_execute(
         "CREATE TEMP TABLE nm_es_page (
             execution_id TEXT NOT NULL, scanner_id TEXT, task_source TEXT, ip_address INET NOT NULL,
@@ -398,8 +475,11 @@ async fn stage_and_publish(
                 pending.push(right);
                 pending.push(left);
             }
-            Err(StageError::StagingLimitExceeded(error)) | Err(StageError::Other(error)) => {
-                return Err(error);
+            Err(StageError::StagingLimitExceeded(error)) => {
+                return Err(BatchError::Terminal(error));
+            }
+            Err(StageError::Other(error)) => {
+                return Err(BatchError::Retryable(error));
             }
         }
     }
@@ -561,8 +641,9 @@ async fn finish_job(tx: &Transaction<'_>, job: &Job) -> Result<(), String> {
     .await
     .map_err(diagnostics)?;
     tx.execute(
-        "UPDATE analytics_recalculation r SET es_pending = FALSE, es_after = NULL, es_error = NULL, es_retry_at = NULL,
-            es_window_start = NULL, es_window_limit = NULL,
+        "UPDATE analytics_recalculation r SET es_pending = FALSE, es_after = NULL, es_attempts = 0,
+            es_error = NULL, es_retry_at = NULL,
+            es_window_start = es_window_limit,
             snapshot_completed_at = CASE WHEN NOT EXISTS (
                 SELECT FROM analytics_snapshot_build b WHERE b.started_at = r.snapshot_build_started_at AND b.completed_at IS NULL
             ) THEN clock_timestamp() ELSE r.snapshot_completed_at END

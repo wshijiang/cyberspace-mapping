@@ -145,7 +145,7 @@ macro_rules! read_sql {
                  AND $2 BETWEEN calendar_day AND calendar_day + 2
                  AND EXISTS (
                      SELECT FROM runtime_configuration WHERE namespace = 'analytics_snapshot'
-                     AND document->>'mode' = 'snapshot' AND document->>'page_rollups' = 'read'
+                     AND document->>'page_rollups' = 'read'
                  )
                  AND EXISTS (SELECT FROM analytics_watermark WHERE watermark_key = 'scan_analysis')
                  AND NOT EXISTS (
@@ -258,13 +258,17 @@ async fn refresh(pool: &Pool, now: DateTime<Utc>) -> Result<(), String> {
     tx.batch_execute("SET LOCAL statement_timeout = '30s'; SET LOCAL lock_timeout = '2s';")
         .await
         .map_err(diagnostics)?;
-    let active: bool = tx.query_one(
-        "SELECT pg_try_advisory_xact_lock($1) AND EXISTS (
+    let active: bool = tx
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock($1) AND EXISTS (
              SELECT FROM runtime_configuration WHERE namespace = 'analytics_snapshot'
-             AND document->>'mode' IN ('shadow', 'snapshot') AND document->>'page_rollups' IN ('build', 'read')
+             AND document->>'page_rollups' IN ('build', 'read')
          )",
-        &[&PUBLICATION_LOCK],
-    ).await.map_err(diagnostics)?.get(0);
+            &[&PUBLICATION_LOCK],
+        )
+        .await
+        .map_err(diagnostics)?
+        .get(0);
     if !active {
         return Ok(());
     }

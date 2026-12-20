@@ -4,26 +4,21 @@
 会因高基数 composite aggregation 而明显变慢。现在可以将统计改为后台快照：扫描事实仅保留在
 Elasticsearch，分析接口只读取 PostgreSQL 中的紧凑统计事实。
 
-## 升级步骤
+## 自动后台统计
 
-升级后的默认配置是 `mode = "realtime"`，接口行为不变。请按以下顺序切换：
+系统默认并始终在后台自动构建并读取分析快照（旧配置中的 `mode` 字段会被平滑兼容并归一化为后台快照模式）。
+后台 worker 按 `analytics_snapshot.interval_minutes`（1–120 分钟，默认 30 分钟）周期性检查补偿未统计的已完成 IP 扫描执行；新完成的扫描执行也会在完成事务中立即入队。
 
-1. 部署服务，让数据库初始化新增 `analytics_*` 表。
-2. 在管理员运行时设置中将模式改为 `shadow`。后台 worker 会自动补偿升级前所有已成功的 IP 扫描执行；
-   新版本服务会在 execution 成功的同一事务中写入 outbox。
-3. 正常升级无需手动全量重建。仅在需要重新计算已完成的统计事实时，在维护窗口运行：
+仅在需要重新计算历史统计事实时，可在页面点击「重新统计」，或运行：
 
-   ```sh
-   cargo run --release -- --config /etc/network-mapping/config.toml \
-     --rebuild-analytics-snapshots
-   ```
+```sh
+cargo run --release -- --config /etc/network-mapping/config.toml \
+  --rebuild-analytics-snapshots
+```
 
-   命令只替换 `analytics_*` 紧凑统计事实，不会删除或修改扫描 observation、任务或资产数据。
-   已有可读水位会保留；失败会报告错误，不会把尚未完成的队列报告为重建成功。
-4. 使用原有 `/api/analysis/distribution` 和 `/api/analysis/discovery-heatmap` 对典型用户、扫描器、
-   任务来源和时间范围做结果核验。
-5. 确认首次回填水位已生成后，在运行时设置中改为 `snapshot`。首次快照尚未完整时接口返回 503，
-   不会静默回退到可能很慢的实时 ES 聚合。
+命令只替换 `analytics_*` 紧凑统计事实，不会删除或修改扫描 observation、任务或资产数据。
+已有可读水位会保留；失败会报告错误，不会把尚未完成的队列报告为重建成功。首次快照尚未完整时接口返回 503，
+不会静默回退到可能很慢的实时 ES 聚合。
 
 ## 扫描分析页图表快照
 
@@ -127,6 +122,10 @@ worker 每批最多处理 100 个 execution，有积压时只让出 1 秒后继�
 记录的执行单独生成统计。每批只读取这批执行的原始观测，完成后保存进度，可从后续批次续跑。
 这些执行计入管理员的 IP 发现、端口和服务统计及明细，其本地任务链接为空。也可按原观测的
 扫描器与来源筛选。普通用户、任务执行统计及报告仍使用可确认本地归属的数据。
+
+管理员可通过 `GET /api/analysis/recalculate/status` 查询当前重算任务的状态、范围、进度和失败原因，
+并通过 `POST /api/analysis/recalculate/cancel` 取消当前任务（或清除失败状态）、
+通过 `POST /api/analysis/recalculate/restart` 立即重新开始最近一次范围的重算。
 
 ## 进度与排错
 

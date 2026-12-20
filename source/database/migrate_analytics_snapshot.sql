@@ -7,6 +7,12 @@ ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS es_retry_at TIMESTA
 ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS es_error TEXT;
 ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS es_window_start TIMESTAMPTZ;
 ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS es_window_limit TIMESTAMPTZ;
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS es_window_origin TIMESTAMPTZ;
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS es_processed_executions BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS es_attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS local_total BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
 
 -- An ES-only execution has no local owner or task. Keep its identity separate
 -- from scan_task_execution so task history and report inputs stay authoritative.

@@ -401,7 +401,13 @@ CREATE TABLE IF NOT EXISTS analytics_recalculation (
     es_retry_at TIMESTAMPTZ,
     es_error TEXT,
     es_window_start TIMESTAMPTZ,
-    es_window_limit TIMESTAMPTZ
+    es_window_limit TIMESTAMPTZ,
+    es_window_origin TIMESTAMPTZ,
+    es_processed_executions BIGINT NOT NULL DEFAULT 0,
+    es_attempts INT NOT NULL DEFAULT 0,
+    local_total BIGINT NOT NULL DEFAULT 0,
+    failed_at TIMESTAMPTZ,
+    cancelled_at TIMESTAMPTZ
 );
 
 -- 表 session 用于存储cookie，其中包括在有效期内的和有效期外的
