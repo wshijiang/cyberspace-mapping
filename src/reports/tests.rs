@@ -54,6 +54,9 @@ use serde_json::{Value, json};
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
+#[path = "benchmark.rs"]
+mod benchmark;
+
 #[tokio::test]
 #[ignore = "requires disposable REPORT_TEST_DATABASE_URL"]
 async fn deferred_legacy_reports_wait_for_transfer_while_manual_mail_still_runs() {
@@ -856,8 +859,14 @@ async fn report(pool: &Pool, id: Uuid) -> tokio_postgres::Row {
 #[tokio::test]
 #[ignore = "requires disposable REPORT_TEST_DATABASE_URL"]
 async fn reports_deduplicate_ips_and_preserve_archives_after_scan_deletion() {
+    for kind in [PeriodType::Daily, PeriodType::Weekly, PeriodType::Monthly] {
+        verify_report_with_sparse_execution_ids(kind).await;
+    }
+}
+
+async fn verify_report_with_sparse_execution_ids(kind: PeriodType) {
     let (pool, schema) = isolated_pool().await;
-    let period = Period::last_closed(PeriodType::Weekly, Utc::now()).expect("period");
+    let period = Period::last_closed(kind, Utc::now()).expect("period");
     let previous = period.previous().expect("previous");
     execution(
         &pool,
@@ -873,6 +882,15 @@ async fn reports_deduplicate_ips_and_preserve_archives_after_scan_deletion() {
         "succeeded",
         true,
         "192.0.2.1",
+    )
+    .await;
+    // Between the included IDs, but exactly at the exclusive period end.
+    execution(
+        &pool,
+        period.end.timestamp_millis(),
+        "succeeded",
+        true,
+        "192.0.2.99",
     )
     .await;
     execution(
@@ -891,15 +909,6 @@ async fn reports_deduplicate_ips_and_preserve_archives_after_scan_deletion() {
         "192.0.2.2",
     )
     .await;
-    // Exactly at end is excluded by the half-open interval.
-    execution(
-        &pool,
-        period.end.timestamp_millis(),
-        "succeeded",
-        true,
-        "192.0.2.99",
-    )
-    .await;
     let id = storage::create(&pool, &period, Some(1), "manual", None)
         .await
         .expect("create");
@@ -915,6 +924,17 @@ async fn reports_deduplicate_ips_and_preserve_archives_after_scan_deletion() {
     let payload: Value = archived.get("payload");
     assert_eq!(payload["scan_output"]["unique_ips"], 2);
     assert_eq!(payload["scan_output"]["port_observations"], 3);
+    assert_eq!(payload["scan_output"]["service_observations"], 3);
+    assert_eq!(
+        payload["scan_output"]["ports"],
+        json!([{"name":"443","count":3}])
+    );
+    assert_eq!(
+        payload["scan_output"]["services"],
+        json!([{"name":"https","count":3}])
+    );
+    assert_eq!(payload["previous_scan_output"]["unique_ips"], 1);
+    assert_eq!(payload["previous_scan_output"]["port_observations"], 1);
     assert_eq!(payload["tasks"]["success_rate"], 50.0);
     assert_eq!(payload["tasks"]["cancelled"], 1);
     assert_eq!(payload["previous_available"], true);

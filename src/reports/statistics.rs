@@ -101,14 +101,35 @@ pub async fn scan_output<C: GenericClient + Sync>(
     id: Uuid,
     slot: &str,
 ) -> Result<Value, String> {
-    let distinct: i64 = client.query_one(
-        "SELECT COUNT(DISTINCT d.ip_address)::BIGINT AS count FROM ONLY analytics_discovery_fact d \
-         JOIN report_input_execution i ON i.execution_id = d.execution_id WHERE i.report_id = $1 AND i.period_slot = $2;", &[&id, &slot])
-        .await.map_err(|e| e.to_string())?.get("count");
+    // A just-created report ID can be absent from PostgreSQL statistics. Give
+    // the fact queries the actual membership and an indexable execution range.
+    let execution_ids: Vec<i32> = client
+        .query_one(
+            "SELECT ARRAY(SELECT execution_id FROM report_input_execution \
+             WHERE report_id = $1 AND period_slot = $2 ORDER BY execution_id);",
+            &[&id, &slot],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .get(0);
+    let (Some(first), Some(last)) = (execution_ids.first(), execution_ids.last()) else {
+        return Ok(
+            json!({"unique_ips": 0, "port_observations": 0, "service_observations": 0, "ports": [], "services": []}),
+        );
+    };
+    let distinct: i64 = client
+        .query_one(
+            "SELECT COUNT(DISTINCT ip_address)::BIGINT AS count FROM ONLY analytics_discovery_fact \
+         WHERE execution_id BETWEEN $2 AND $3 AND execution_id = ANY($1);",
+            &[&execution_ids, first, last],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .get("count");
     let rows = client.query(
         "SELECT dimension, label, SUM(endpoint_count)::BIGINT AS count \
-         FROM ONLY analytics_distribution_30m d JOIN report_input_execution i ON i.execution_id = d.execution_id \
-         WHERE i.report_id = $1 AND i.period_slot = $2 GROUP BY dimension, label ORDER BY dimension, count DESC, label;", &[&id, &slot])
+         FROM ONLY analytics_distribution_30m WHERE execution_id BETWEEN $2 AND $3 AND execution_id = ANY($1) \
+         GROUP BY dimension, label ORDER BY dimension, count DESC, label;", &[&execution_ids, first, last])
         .await.map_err(|e| e.to_string())?;
     let mut ports = Vec::new();
     let mut services = Vec::new();
