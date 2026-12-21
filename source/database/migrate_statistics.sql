@@ -11,3 +11,5 @@ CREATE TABLE IF NOT EXISTS analytics_recalculation (
     snapshot_build_started_at TIMESTAMPTZ,
     snapshot_completed_at TIMESTAMPTZ
 );
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS snapshot_affected_period TSTZRANGE;
+ALTER TABLE analytics_recalculation ADD COLUMN IF NOT EXISTS snapshot_updated_at TIMESTAMPTZ;

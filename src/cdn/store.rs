@@ -7,7 +7,7 @@ use deadpool_postgres::{GenericClient, Pool, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -1682,101 +1682,50 @@ pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let mut is_full = cancelled_rows.is_empty();
-    let mut restart_web_backfill = false;
-    let mut start_at = None::<DateTime<Utc>>;
-    let mut end_at = None::<DateTime<Utc>>;
-    let mut endpoint_selectors = BTreeSet::new();
-    let mut domain_selectors = BTreeSet::new();
-    for row in &cancelled_rows {
+    let mut jobs = BTreeMap::<_, BTreeSet<RebuildSelector>>::new();
+    if cancelled_rows.is_empty() {
+        for target in ["current_endpoint", "domain_asset"] {
+            jobs.entry((None, None, true, false, target.to_owned()))
+                .or_default()
+                .insert(RebuildSelector::All);
+        }
+    }
+    for row in cancelled_rows {
         let target: String = row.get("target");
-        let row_start: Option<DateTime<Utc>> = row.get("start_at");
-        let row_end: Option<DateTime<Utc>> = row.get("end_at");
-        if let Some(st) = row_start {
-            start_at = Some(start_at.map_or(st, |t| t.min(st)));
-        }
-        if let Some(et) = row_end {
-            end_at = Some(end_at.map_or(et, |t| t.max(et)));
-        }
+        let start_at: Option<DateTime<Utc>> = row.get("start_at");
+        let end_at: Option<DateTime<Utc>> = row.get("end_at");
         let mut selectors: Vec<RebuildSelector> = row
             .get::<_, Option<Value>>("selectors")
-            .and_then(|v| serde_json::from_value(v).ok())
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| error.to_string())?
             .unwrap_or_default();
-        if selectors.iter().any(|s| matches!(s, RebuildSelector::All)) || selectors.is_empty() {
-            is_full = true;
+        if selectors.is_empty() || selectors.contains(&RebuildSelector::All) {
+            jobs.entry((start_at, end_at, true, false, target))
+                .or_default()
+                .insert(RebuildSelector::All);
             continue;
         }
-        selectors.retain(|selector| {
-            if *selector == RebuildSelector::MissingWebCdn {
-                restart_web_backfill = true;
-                false
-            } else {
-                true
-            }
-        });
-        if target == "domain_asset" {
-            domain_selectors.extend(selectors);
-        } else {
-            endpoint_selectors.extend(selectors);
+        if selectors.contains(&RebuildSelector::MissingWebCdn) {
+            jobs.entry((None, None, false, true, target.clone()))
+                .or_default()
+                .insert(RebuildSelector::MissingWebCdn);
+            selectors.retain(|selector| *selector != RebuildSelector::MissingWebCdn);
+        }
+        if !selectors.is_empty() {
+            jobs.entry((start_at, end_at, false, false, target))
+                .or_default()
+                .extend(selectors);
         }
     }
-
-    let batch_id = Uuid::new_v4();
-    if is_full {
-        let selectors = [RebuildSelector::All];
+    let mut batches = BTreeMap::new();
+    for ((start_at, end_at, full, web_backfill, target), selectors) in jobs {
+        let batch_id = *batches
+            .entry((start_at, end_at, full, web_backfill))
+            .or_insert_with(Uuid::new_v4);
+        let selectors: Vec<_> = selectors.into_iter().collect();
         insert_job(
-            &tx,
-            revision,
-            "current_endpoint",
-            &selectors,
-            batch_id,
-            start_at,
-            end_at,
-        )
-        .await?;
-        insert_job(
-            &tx,
-            revision,
-            "domain_asset",
-            &selectors,
-            batch_id,
-            start_at,
-            end_at,
-        )
-        .await?;
-    } else {
-        let endpoints: Vec<RebuildSelector> = endpoint_selectors.into_iter().collect();
-        let domains: Vec<RebuildSelector> = domain_selectors.into_iter().collect();
-        insert_job(
-            &tx,
-            revision,
-            "current_endpoint",
-            &endpoints,
-            batch_id,
-            start_at,
-            end_at,
-        )
-        .await?;
-        insert_job(
-            &tx,
-            revision,
-            "domain_asset",
-            &domains,
-            batch_id,
-            start_at,
-            end_at,
-        )
-        .await?;
-    }
-    if restart_web_backfill && (!is_full || start_at.is_some() || end_at.is_some()) {
-        insert_job(
-            &tx,
-            revision,
-            "current_endpoint",
-            &[RebuildSelector::MissingWebCdn],
-            Uuid::new_v4(),
-            None,
-            None,
+            &tx, revision, &target, &selectors, batch_id, start_at, end_at,
         )
         .await?;
     }

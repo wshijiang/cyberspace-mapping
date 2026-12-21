@@ -454,6 +454,13 @@ enum RestartOutcome {
 }
 
 async fn cancel_active_rows(tx: &Transaction<'_>) -> Result<u64, tokio_postgres::Error> {
+    // Match the publication lock order before updating the request or its membership.
+    let build = tx
+        .query_opt(
+            "SELECT advance_watermark FROM analytics_snapshot_build WHERE completed_at IS NULL FOR UPDATE",
+            &[],
+        )
+        .await?;
     let cancelled = tx
         .execute(
             "UPDATE analytics_recalculation
@@ -462,22 +469,36 @@ async fn cancel_active_rows(tx: &Transaction<'_>) -> Result<u64, tokio_postgres:
             &[],
         )
         .await?;
-    // Stop manual recalculation cohorts without disturbing initial bootstrap watermarks.
-    if tx
-        .query_opt(
-            "SELECT singleton FROM analytics_snapshot_build WHERE completed_at IS NULL AND NOT advance_watermark FOR UPDATE",
+    if cancelled > 0
+        && let Some(build) = build
+    {
+        // Fence publication immediately. An active worker keeps its concurrency
+        // slot until it drops its staging state or its lease expires.
+        tx.execute(
+            "WITH restored AS (
+                UPDATE analytics_outbox o
+                SET status = CASE WHEN o.status = 'running' THEN 'running' ELSE 'completed' END,
+                    manual_recalc_cancelled = (o.status = 'running'),
+                    manual_recalc_only = (o.status = 'running'), updated_at = NOW(),
+                    last_error = NULL, attempts = 0
+                FROM analytics_snapshot_build_execution b
+                WHERE b.execution_id = o.execution_id AND o.manual_recalc_only
+                RETURNING o.execution_id
+             )
+             DELETE FROM analytics_snapshot_build_execution b USING restored r
+             WHERE b.execution_id = r.execution_id",
             &[],
         )
-        .await?
-        .is_some()
-    {
-        tx.execute("DELETE FROM analytics_snapshot_build_execution", &[])
-            .await?;
-        tx.execute(
+        .await?;
+        if !build.get::<_, bool>("advance_watermark") {
+            tx.execute("DELETE FROM analytics_snapshot_build_execution", &[])
+                .await?;
+            tx.execute(
             "UPDATE analytics_snapshot_build SET completed_at = clock_timestamp() WHERE singleton AND NOT advance_watermark",
             &[],
         )
         .await?;
+        }
     }
     Ok(cancelled)
 }
@@ -664,7 +685,7 @@ async fn schedule_locked(
     // needed to invalidate snapshot results once it publishes.
     tx.execute(
         "DELETE FROM analytics_recalculation WHERE
-         COALESCE(snapshot_completed_at, cancelled_at, failed_at, requested_at) < clock_timestamp() - INTERVAL '25 hours'
+         GREATEST(snapshot_completed_at, snapshot_updated_at, cancelled_at, failed_at, requested_at) < clock_timestamp() - INTERVAL '25 hours'
          AND NOT es_pending
          AND (snapshot_build_started_at IS NULL OR snapshot_completed_at IS NOT NULL OR cancelled_at IS NOT NULL OR failed_at IS NOT NULL)",
         &[],
@@ -928,6 +949,58 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(audited, 4);
+
+        let mut writer = pool.get().await.unwrap();
+        writer.batch_execute(
+            "INSERT INTO users(id, username, password, role) VALUES (27, 'recalc-fixture', 'x', 2);
+             INSERT INTO scan_task(id, task_id, user_id, task_source, task_kind, task_status, task_initiator, task_target)
+             VALUES (27, 'recalc-fixture', 27, 'manual', 'ip', 'succeeded', 'admin', ARRAY['192.0.2.0/24']::cidr[]);
+             INSERT INTO scan_task_execution(id, execution_id, task_id, execution_status)
+             VALUES (27, 'manual-running', 27, 'succeeded'), (28, 'background', 27, 'succeeded'),
+                    (29, 'manual-pending', 27, 'succeeded');
+             INSERT INTO analytics_outbox(execution_id, status, completed_at)
+             VALUES (27, 'completed', NOW() - INTERVAL '1 day'), (28, 'pending', NULL),
+                    (29, 'completed', NOW() - INTERVAL '1 day');"
+        ).await.unwrap();
+        let tx = writer.transaction().await.unwrap();
+        let (build, count) = crate::analytics_snapshot::queue_recalculation(&tx, None, None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 3);
+        tx.execute("UPDATE analytics_recalculation SET snapshot_build_started_at = $1 WHERE cancelled_at IS NULL", &[&build]).await.unwrap();
+        tx.execute("UPDATE analytics_outbox SET status = 'running', locked_at = NOW() WHERE execution_id = 27", &[]).await.unwrap();
+        tx.commit().await.unwrap();
+        drop(writer);
+
+        let response = awtest::call_service(
+            &app,
+            awtest::TestRequest::post()
+                .uri("/api/analysis/recalculate/cancel")
+                .insert_header(("test-admin", "1"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let rows = client
+            .query(
+                "SELECT status, manual_recalc_cancelled, locked_at IS NULL AS unlocked
+             FROM analytics_outbox ORDER BY execution_id",
+                &[],
+            )
+            .await
+            .unwrap();
+        let statuses: Vec<&str> = rows.iter().map(|row| row.get("status")).collect();
+        assert_eq!(statuses, ["running", "pending", "completed"]);
+        assert!(rows[0].get::<_, bool>("manual_recalc_cancelled"));
+        assert!(!rows[0].get::<_, bool>("unlocked"));
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|row| !row.get::<_, bool>("manual_recalc_cancelled")
+                    && row.get::<_, bool>("unlocked"))
+        );
+
         drop(app);
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))

@@ -1036,8 +1036,10 @@ async fn save_scanner_results_inner(
             .execute(
                 "INSERT INTO analytics_outbox (execution_id, status, available_at, locked_at, completed_at, last_error) \
                  VALUES ($1, 'pending', NOW(), NULL, NULL, NULL) \
-                 ON CONFLICT (execution_id) DO UPDATE SET status = 'pending', available_at = NOW(), \
-                    locked_at = NULL, completed_at = NULL, last_error = NULL, updated_at = NOW();",
+                 ON CONFLICT (execution_id) DO UPDATE SET available_at = NOW(), \
+                    status = CASE WHEN analytics_outbox.manual_recalc_cancelled THEN analytics_outbox.status ELSE 'pending' END, \
+                    locked_at = CASE WHEN analytics_outbox.manual_recalc_cancelled THEN analytics_outbox.locked_at END, \
+                    completed_at = NULL, last_error = NULL, manual_recalc_only = FALSE, updated_at = NOW();",
                 &[&execution_db_id],
             )
             .await

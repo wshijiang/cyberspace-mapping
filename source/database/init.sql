@@ -335,6 +335,8 @@ CREATE TABLE IF NOT EXISTS analytics_outbox (
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE analytics_outbox ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
+ALTER TABLE analytics_outbox ADD COLUMN IF NOT EXISTS manual_recalc_only BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE analytics_outbox ADD COLUMN IF NOT EXISTS manual_recalc_cancelled BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS idx_analytics_outbox_pending
 	ON analytics_outbox(available_at, execution_id) WHERE status <> 'completed';
 CREATE INDEX IF NOT EXISTS idx_analytics_outbox_pending_ready
@@ -394,6 +396,8 @@ CREATE TABLE IF NOT EXISTS analytics_snapshot_build_execution (
 CREATE TABLE IF NOT EXISTS analytics_recalculation (
     requested_at TIMESTAMPTZ PRIMARY KEY,
     affected_period TSTZRANGE NOT NULL,
+    snapshot_affected_period TSTZRANGE,
+    snapshot_updated_at TIMESTAMPTZ,
     snapshot_build_started_at TIMESTAMPTZ,
     snapshot_completed_at TIMESTAMPTZ,
     es_pending BOOLEAN NOT NULL DEFAULT FALSE,

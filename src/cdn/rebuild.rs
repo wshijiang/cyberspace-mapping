@@ -1644,6 +1644,42 @@ mod tests {
         assert_eq!(coverage.pointer("/data/total_conflicts"), Some(&json!(1)));
         assert_eq!(coverage.pointer("/data/distinct_ips"), Some(&json!(1)));
 
+        let start_at = Utc::now() - Duration::from_secs(86400 * 2);
+        let end_at = start_at + Duration::from_secs(86400);
+        assert!(
+            store::enqueue_full_rebuild_with_range(&pool, Some(start_at), Some(end_at))
+                .await
+                .unwrap()
+        );
+        let network_rule = serde_json::from_value(json!({
+            "provider_id": "edge-test", "signal": "ip_range", "strength": "strong", "value": "192.0.2.0/24"
+        })).unwrap();
+        store::create_rule(&pool, &network_rule, 1).await.unwrap();
+        assert!(store::restart_rebuild(&pool).await.unwrap());
+        let jobs = client.query("SELECT target, selectors, start_at, end_at FROM cdn_revision_job WHERE NOT done ORDER BY target", &[]).await.unwrap();
+        assert_eq!(jobs.len(), 4);
+        for job in jobs {
+            let selectors: Value = job.get("selectors");
+            let start: Option<DateTime<Utc>> = job.get("start_at");
+            let end: Option<DateTime<Utc>> = job.get("end_at");
+            if selectors == json!([RebuildSelector::All]) {
+                assert_eq!(
+                    start.map(|v| v.timestamp_micros()),
+                    Some(start_at.timestamp_micros())
+                );
+                assert_eq!(
+                    end.map(|v| v.timestamp_micros()),
+                    Some(end_at.timestamp_micros())
+                );
+            } else {
+                assert_eq!(
+                    selectors,
+                    json!([RebuildSelector::Ip("192.0.2.0/24".into())])
+                );
+                assert!(start.is_none() && end.is_none());
+            }
+        }
+
         for path in [
             format!("{domains},{endpoints},{execution_endpoints},{name}"),
             format!("_data_stream/{dns_stream}"),

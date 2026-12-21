@@ -363,12 +363,13 @@ impl StatisticsService {
         let row = client
             .query_one(
                 "SELECT document, revision, CASE WHEN $2::TIMESTAMPTZ IS NOT NULL THEN (
-                    SELECT MAX(CASE WHEN $4 THEN COALESCE(snapshot_completed_at, requested_at)
+                    SELECT MAX(CASE WHEN $4 THEN GREATEST(snapshot_completed_at, snapshot_updated_at, requested_at)
                                ELSE requested_at END)
                     FROM analytics_recalculation
-                    WHERE affected_period && tstzrange($2, $3, '[)')
+                    WHERE (CASE WHEN $4 THEN COALESCE(snapshot_affected_period, affected_period)
+                                ELSE affected_period END) && tstzrange($2, $3, '[)')
                     AND (requested_at >= NOW() - INTERVAL '25 hours'
-                         OR ($4 AND snapshot_completed_at >= NOW() - INTERVAL '25 hours'))
+                         OR ($4 AND GREATEST(snapshot_completed_at, snapshot_updated_at) >= NOW() - INTERVAL '25 hours'))
                  ) END AS recalculated_at
                  FROM runtime_configuration WHERE namespace=$1",
                 &[&NAMESPACE, &start_at, &end_at, &snapshot],

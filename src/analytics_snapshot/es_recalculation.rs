@@ -171,6 +171,24 @@ struct BatchAccumulator {
     custom_endpoint_bytes: usize,
 }
 
+#[derive(Default)]
+struct SnapshotExtent(Option<(DateTime<Utc>, DateTime<Utc>)>);
+
+impl SnapshotExtent {
+    fn include(&mut self, first: DateTime<Utc>, last: DateTime<Utc>) {
+        self.0 = Some(
+            self.0
+                .map_or((first, last), |(lo, hi)| (lo.min(first), hi.max(last))),
+        );
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let Some((first, last)) = other.0 {
+            self.include(first, last);
+        }
+    }
+}
+
 impl BatchAccumulator {
     fn ingest(&mut self, row: RawObservation) {
         let exec = self.execs.intern(&row.execution_id);
@@ -425,7 +443,7 @@ async fn process_batch(
                 .map_err(|_| BatchError::Retryable("打开 ES 历史统计视图超时".into()))??,
         );
     }
-    let Some((window_start, window_limit)) = discovery_range(tx, es, pit, job).await? else {
+    let Some((window_start, window_limit)) = discovery_range(es, pit, job).await? else {
         return finish_job(tx, job).await.map_err(BatchError::Retryable);
     };
     let window_end = window_start
@@ -463,6 +481,7 @@ async fn process_batch(
         })
         .collect::<Result<_, _>>()?;
     if ids.is_empty() {
+        persist_discovery_range(tx, job, window_start, window_limit).await?;
         return advance_window(tx, job, window_end, window_limit)
             .await
             .map_err(BatchError::Retryable);
@@ -488,7 +507,9 @@ async fn process_batch(
         }
     }
     let processed_count = (external.len() + registered.len()) as i64;
-    if !external.is_empty() {
+    let extent = if external.is_empty() {
+        SnapshotExtent::default()
+    } else {
         let mem_limit = max_staging_mib.min(IN_MEMORY_CAP_MIB) as usize * 1024 * 1024;
         let pg_limit = max_staging_mib.saturating_mul(1024 * 1024) as i64;
         process_external_slice(
@@ -500,11 +521,13 @@ async fn process_batch(
             mem_limit,
             pg_limit,
         )
-        .await?;
-    }
+        .await?
+    };
     if !registered.is_empty() {
         queue_registered(tx, job, &registered).await?;
     }
+    persist_discovery_range(tx, job, window_start, window_limit).await?;
+    record_snapshot_bounds(tx, job.requested_at, extent).await?;
     if processed_count > 0 {
         tx.execute(
             "UPDATE analytics_recalculation SET es_processed_executions = es_processed_executions + $2 WHERE requested_at = $1",
@@ -543,7 +566,6 @@ async fn process_batch(
 // Use fixed, narrow discovery windows to avoid scanning the entire retained
 // history for every composite page of an all-history rebuild.
 async fn discovery_range(
-    tx: &Transaction<'_>,
     es: &ElasticsearchService,
     pit: &mut Option<String>,
     job: &Job,
@@ -586,6 +608,26 @@ async fn discovery_range(
             .ok_or("ES 历史统计结束时间无效")?;
         (start, limit)
     };
+    Ok(Some((start, limit)))
+}
+
+async fn persist_discovery_range(
+    tx: &Transaction<'_>,
+    job: &Job,
+    start: DateTime<Utc>,
+    limit: DateTime<Utc>,
+) -> Result<(), String> {
+    // Collect observations before taking the build lock. Publish request metadata
+    // in the same lock order as local publication and cancellation.
+    tx.query_one(
+        "SELECT singleton FROM analytics_snapshot_build FOR UPDATE",
+        &[],
+    )
+    .await
+    .map_err(diagnostics)?;
+    if job.window_start.is_some() && job.window_limit.is_some() {
+        return Ok(());
+    }
     tx.execute(
         "UPDATE analytics_recalculation
          SET es_window_origin = COALESCE(es_window_origin, $2),
@@ -596,7 +638,7 @@ async fn discovery_range(
     )
     .await
     .map_err(diagnostics)?;
-    Ok(Some((start, limit)))
+    Ok(())
 }
 
 async fn advance_window(
@@ -643,7 +685,10 @@ async fn queue_registered(tx: &Transaction<'_>, job: &Job, ids: &[String]) -> Re
             INSERT INTO analytics_outbox (execution_id, status, available_at)
             SELECT id, 'pending', NOW() FROM candidates ORDER BY id
             ON CONFLICT (execution_id) DO UPDATE SET status = 'pending', available_at = NOW(),
-               attempts = 0, locked_at = NULL, heartbeat_at = NULL, completed_at = NULL,
+               attempts = 0, locked_at = NULL, heartbeat_at = NULL,
+               manual_recalc_only = analytics_outbox.status = 'completed' OR analytics_outbox.manual_recalc_only,
+               completed_at = CASE WHEN analytics_outbox.status = 'completed' OR analytics_outbox.manual_recalc_only
+                   THEN analytics_outbox.completed_at END,
                last_error = NULL, updated_at = NOW()
             WHERE analytics_outbox.status <> 'running'
             RETURNING execution_id
@@ -709,14 +754,17 @@ async fn process_external_slice(
     requested_at: DateTime<Utc>,
     mem_limit_bytes: usize,
     pg_limit_bytes: i64,
-) -> Result<(), BatchError> {
+) -> Result<SnapshotExtent, BatchError> {
     let mut pending = vec![ids];
+    let mut extent = SnapshotExtent::default();
     while let Some(slice) = pending.pop() {
         match fetch_and_aggregate(es, pit, slice, mem_limit_bytes).await {
             Ok(accumulator) => {
-                publish_memory(tx, requested_at, accumulator)
-                    .await
-                    .map_err(BatchError::Retryable)?;
+                extent.merge(
+                    publish_memory(tx, requested_at, accumulator)
+                        .await
+                        .map_err(BatchError::Retryable)?,
+                );
             }
             Err(MemoryStageError::MemoryLimitExceeded) if slice.len() > 1 => {
                 let (left, right) = slice.split_at(slice.len() / 2);
@@ -731,14 +779,16 @@ async fn process_external_slice(
             }
             Err(MemoryStageError::MemoryLimitExceeded) => {
                 // Single execution exceeds in-memory cap: fall back to bounded PG temp staging.
-                stage_and_publish_pg(tx, es, pit, slice, requested_at, pg_limit_bytes).await?;
+                extent.merge(
+                    stage_and_publish_pg(tx, es, pit, slice, requested_at, pg_limit_bytes).await?,
+                );
             }
             Err(MemoryStageError::Other(error)) => {
                 return Err(BatchError::Retryable(error));
             }
         }
     }
-    Ok(())
+    Ok(extent)
 }
 
 /// Pipelined ES-to-Rust fetcher: keeps ES fetching the next page while Rust
@@ -878,9 +928,9 @@ async fn publish_memory(
     tx: &Transaction<'_>,
     requested_at: DateTime<Utc>,
     acc: BatchAccumulator,
-) -> Result<(), String> {
+) -> Result<SnapshotExtent, String> {
     if acc.is_empty() {
-        return Ok(());
+        return Ok(SnapshotExtent::default());
     }
     let exec_count = acc.bounds.len();
     let mut public_ids = Vec::with_capacity(exec_count);
@@ -894,7 +944,8 @@ async fn publish_memory(
 
     let rows = tx
         .query(
-            "INSERT INTO analytics_es_execution(public_id, first_at, last_at, rebuilt_at)
+            "WITH written AS (
+             INSERT INTO analytics_es_execution(public_id, first_at, last_at, rebuilt_at)
              SELECT u.public_id, u.first_at, u.last_at, $4
              FROM unnest($1::TEXT[], $2::TIMESTAMPTZ[], $3::TIMESTAMPTZ[]) AS u(public_id, first_at, last_at)
              WHERE NOT EXISTS (SELECT FROM scan_task_execution e WHERE e.execution_id = u.public_id)
@@ -902,20 +953,27 @@ async fn publish_memory(
                SET first_at = EXCLUDED.first_at,
                    last_at = EXCLUDED.last_at,
                    rebuilt_at = EXCLUDED.rebuilt_at
-             RETURNING public_id, id",
+             RETURNING public_id, id, first_at, last_at
+             )
+             SELECT w.public_id, w.id, LEAST(w.first_at, old.first_at), GREATEST(w.last_at, old.last_at)
+             FROM written w LEFT JOIN analytics_es_execution old USING (public_id)",
             &[&public_ids, &first_ats, &last_ats, &requested_at],
         )
         .await
         .map_err(diagnostics)?;
 
     if rows.is_empty() {
-        return Ok(());
+        return Ok(SnapshotExtent::default());
     }
     let mut exec_db_ids: Vec<Option<i32>> = vec![None; exec_count];
     let mut db_id_list = Vec::with_capacity(rows.len());
+    let mut extent = SnapshotExtent::default();
     for row in rows {
         let public_id: &str = row.get(0);
         let db_id: i32 = row.get(1);
+        let first: DateTime<Utc> = row.get(2);
+        let last: DateTime<Utc> = row.get(3);
+        extent.include(first, last);
         db_id_list.push(db_id);
         if let Some(&idx) = acc.execs.to_id.get(public_id) {
             exec_db_ids[idx as usize] = Some(db_id);
@@ -1026,7 +1084,7 @@ async fn publish_memory(
         )
         .await?;
     }
-    Ok(())
+    Ok(extent)
 }
 
 async fn flush_discovery_chunk(
@@ -1087,7 +1145,7 @@ async fn stage_and_publish_pg(
     ids: &[String],
     requested_at: DateTime<Utc>,
     limit_bytes: i64,
-) -> Result<(), BatchError> {
+) -> Result<SnapshotExtent, BatchError> {
     tx.batch_execute(
         "CREATE TEMP TABLE IF NOT EXISTS nm_es_page (
             execution_id TEXT NOT NULL, scanner_id TEXT, task_source TEXT, ip_address INET NOT NULL,
@@ -1111,12 +1169,15 @@ async fn stage_and_publish_pg(
     .map_err(diagnostics)?;
 
     let mut pending = vec![ids];
+    let mut extent = SnapshotExtent::default();
     while let Some(slice) = pending.pop() {
         match stage_slice_pg(tx, es, pit, slice, limit_bytes).await {
             Ok(()) => {
-                publish_pg(tx, requested_at)
-                    .await
-                    .map_err(BatchError::Retryable)?;
+                extent.merge(
+                    publish_pg(tx, requested_at)
+                        .await
+                        .map_err(BatchError::Retryable)?,
+                );
                 if !pending.is_empty() {
                     tx.batch_execute(
                         "TRUNCATE nm_es_page, nm_es_bounds, nm_es_ips, nm_es_endpoints;",
@@ -1147,7 +1208,7 @@ async fn stage_and_publish_pg(
             }
         }
     }
-    Ok(())
+    Ok(extent)
 }
 
 async fn stage_slice_pg(
@@ -1239,13 +1300,21 @@ async fn stage_page_pg(tx: &Transaction<'_>, rows: &[Value]) -> Result<(), Strin
     .map_err(diagnostics)
 }
 
-async fn publish_pg(tx: &Transaction<'_>, requested_at: DateTime<Utc>) -> Result<(), String> {
-    tx.execute(
-        "INSERT INTO analytics_es_execution(public_id,first_at,last_at,rebuilt_at)
+async fn publish_pg(
+    tx: &Transaction<'_>,
+    requested_at: DateTime<Utc>,
+) -> Result<SnapshotExtent, String> {
+    let extent = tx.query_one(
+        "WITH written AS (
+         INSERT INTO analytics_es_execution(public_id,first_at,last_at,rebuilt_at)
          SELECT public_id,to_timestamp(first_at/1000.0),to_timestamp(last_at/1000.0),$1 FROM nm_es_bounds
          WHERE NOT EXISTS (SELECT FROM scan_task_execution e WHERE e.execution_id = public_id)
          ON CONFLICT (public_id) DO UPDATE SET first_at=EXCLUDED.first_at, last_at=EXCLUDED.last_at,
-           rebuilt_at=EXCLUDED.rebuilt_at;",
+           rebuilt_at=EXCLUDED.rebuilt_at
+         RETURNING public_id, first_at, last_at
+         )
+         SELECT MIN(LEAST(w.first_at, old.first_at)), MAX(GREATEST(w.last_at, old.last_at))
+         FROM written w LEFT JOIN analytics_es_execution old USING (public_id)",
         &[&requested_at],
     )
     .await
@@ -1268,7 +1337,32 @@ async fn publish_pg(tx: &Transaction<'_>, requested_at: DateTime<Utc>) -> Result
          GROUP BY 1,2,3,4,5,6,7;",
     )
     .await
-    .map_err(diagnostics)
+    .map_err(diagnostics)?;
+    Ok(SnapshotExtent(
+        extent.get::<_, Option<DateTime<Utc>>>(0).zip(extent.get(1)),
+    ))
+}
+
+async fn record_snapshot_bounds(
+    tx: &Transaction<'_>,
+    requested_at: DateTime<Utc>,
+    extent: SnapshotExtent,
+) -> Result<(), String> {
+    if let Some((first, last)) = extent.0 {
+        tx.execute(
+            "UPDATE analytics_recalculation r
+             SET snapshot_affected_period = range_merge(COALESCE(r.snapshot_affected_period, r.affected_period),
+                 tstzrange(date_bin('30 minutes', $2, TIMESTAMPTZ '1970-01-01 00:00:00+00'),
+                           date_bin('30 minutes', $3, TIMESTAMPTZ '1970-01-01 00:00:00+00') + INTERVAL '30 minutes', '[)')),
+                 snapshot_updated_at = clock_timestamp()
+             WHERE requested_at = $1 AND cancelled_at IS NULL
+               AND (NOT lower_inf(r.affected_period) OR NOT upper_inf(r.affected_period))",
+            &[&requested_at, &first, &last],
+        )
+        .await
+        .map_err(diagnostics)?;
+    }
+    Ok(())
 }
 
 async fn finish_job(tx: &Transaction<'_>, job: &Job) -> Result<(), String> {
@@ -1423,6 +1517,19 @@ mod tests {
             "task_source": "automatic", "ip_address": "192.0.2.1", "kind": "service",
             "service": "HTTPS", "port":443, "observed_at": 1797358361187_i64,
             "endpoint_id": "endpoint"});
+        let mut later = doc.clone();
+        later["observed_at"] = json!(
+            DateTime::parse_from_rfc3339("2026-12-18T00:30:00Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+        client
+            .batch_execute(
+                "INSERT INTO analytics_es_execution(public_id, first_at, last_at, rebuilt_at)
+             VALUES ('es-only', '2026-12-14 12:15:00Z', '2026-12-14 12:15:00Z', NOW());",
+            )
+            .await
+            .unwrap();
         {
             let mut state = fixture.state.lock().unwrap();
             state.search_responses.push_back(json!({
@@ -1430,7 +1537,7 @@ mod tests {
                 "_shards": {"failed":0}
             }));
             state.search_responses.push_back(json!({
-                "hits": {"hits": [{"_source": doc, "sort":[1]}, {"_source":doc, "sort":[2]}]},
+                "hits": {"hits": [{"_source": doc, "sort":[1]}, {"_source":later, "sort":[2]}]},
                 "_shards": {"failed":0}
             }));
         }
@@ -1444,7 +1551,10 @@ mod tests {
                 "SELECT (SELECT count(*) FROM scan_task), (SELECT count(*) FROM analytics_discovery_fact),
                    (SELECT count(*) FROM analytics_discovery_fact WHERE owner_id=2),
                    (SELECT sum(endpoint_count)::BIGINT FROM analytics_distribution_30m),
-                   (SELECT snapshot_completed_at IS NOT NULL FROM analytics_recalculation)",
+                   (SELECT snapshot_completed_at IS NOT NULL
+                      AND snapshot_affected_period @> TIMESTAMPTZ '2026-12-14 12:00:00Z'
+                      AND snapshot_affected_period @> TIMESTAMPTZ '2026-12-18 00:30:00Z'
+                    FROM analytics_recalculation)",
                 &[],
             )
             .await
