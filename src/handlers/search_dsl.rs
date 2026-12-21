@@ -1993,6 +1993,12 @@ mod web_tests {
         assert!(text.contains("cloudflare"));
         assert!(text.contains("cdn.kind"));
         assert!(text.contains("cdn.status"));
+        let ElasticsearchCompilation::Supported(expired) =
+            parse_and_compile_elasticsearch("cdn.status = expired").unwrap()
+        else {
+            panic!("unsupported")
+        };
+        assert!(expired.to_string().contains(r#""cdn.status":"expired""#));
         assert!(parse_and_compile_elasticsearch("cdn = maybe").is_err());
     }
 }

@@ -43,18 +43,29 @@ const RESOLVE_SCRIPT: &str = r#"
     def before = s.status;
     if (params.completed) {
         s.last_checked_at = params.now;
+        def nextCdn = params.cdn;
+        if (nextCdn != null && (nextCdn.status == 'none' || nextCdn.status == 'unknown') && !Boolean.TRUE.equals(nextCdn.is_cdn) && nextCdn.provider == null && s.cdn != null && (Boolean.TRUE.equals(s.cdn.is_cdn) || s.cdn.status == 'confirmed' || s.cdn.status == 'likely' || s.cdn.status == 'suspected' || s.cdn.status == 'expired')) {
+            def expired = new HashMap(s.cdn);
+            expired.status = 'expired';
+            expired.is_cdn = false;
+            expired.range_revision = nextCdn.range_revision;
+            expired.rule_revision = nextCdn.rule_revision;
+            expired.web_ruleset_revision = nextCdn.web_ruleset_revision;
+            expired.evaluated_at = nextCdn.evaluated_at;
+            nextCdn = expired;
+        }
         if (params.resolved) {
             if (s.status != 'excluded') { s.status = 'resolved'; }
             s.unresolved_streak = 0; s.last_resolved_at = params.now;
             s.addresses = params.addresses; s.cname = params.cname; s.cdn_cname_reversed = params.cdn_cname_reversed;
             s.in_authorized_network = params.authorized;
-            if (params.cdn != null) { s.cdn = params.cdn; }
+            if (nextCdn != null) { s.cdn = nextCdn; }
             s.cdn_fronting = params.cdn_fronting != null ? params.cdn_fronting : 'none';
             if (params.authorized && s.next_scan_at == null) { s.next_scan_at = params.now; }
         } else {
             s.unresolved_streak = s.unresolved_streak == null ? 1 : s.unresolved_streak + 1;
             s.addresses = new ArrayList(); s.cname = null; s.cdn_cname_reversed = null; s.in_authorized_network = false;
-            if (params.cdn != null) { s.cdn = params.cdn; }
+            if (nextCdn != null) { s.cdn = nextCdn; }
             s.cdn_fronting = 'none';
             if (s.unresolved_streak >= 3 && s.status != 'excluded') { s.status = 'unresolved'; }
         }

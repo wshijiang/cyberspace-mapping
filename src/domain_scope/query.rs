@@ -585,6 +585,10 @@ mod tests {
             compile("cdn_fronting = partial").unwrap(),
             json!({"term": {"cdn_fronting": "partial"}})
         );
+        assert_eq!(
+            compile("cdn.status = expired").unwrap(),
+            json!({"term": {"cdn.status": "expired"}})
+        );
         assert!(compile("EXISTS(cname)").is_ok());
     }
 

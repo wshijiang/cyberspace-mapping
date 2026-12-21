@@ -414,9 +414,14 @@ fn build_all_candidate_chunks(
     let mut clauses = Vec::new();
 
     if domains {
-        // 1. Existing non-clean CDN / fronting state (may need update or clearing).
+        // 1. Existing non-clean CDN / fronting state (may need update or expiration; skip already-expired records).
         clauses.push(json!({"term": {"cdn.is_cdn": true}}));
-        clauses.push(json!({"exists": {"field": "cdn.provider"}}));
+        clauses.push(json!({
+            "bool": {
+                "filter": [{"exists": {"field": "cdn.provider"}}],
+                "must_not": [{"term": {"cdn.status": "expired"}}]
+            }
+        }));
         clauses.push(json!({"terms": {"cdn.status": ["confirmed", "likely", "suspected"]}}));
         clauses.push(json!({"terms": {"cdn_fronting": ["full", "partial"]}}));
         // 2. Resolved domains never evaluated or missing fronting / reversed CNAME key.
@@ -452,9 +457,14 @@ fn build_all_candidate_chunks(
             clauses.push(json!({"term": {"addresses": cidr}}));
         }
     } else {
-        // 1. Existing non-clean CDN state (may need update or clearing).
+        // 1. Existing non-clean CDN state (may need update or expiration; skip already-expired records).
         clauses.push(json!({"term": {"cdn.is_cdn": true}}));
-        clauses.push(json!({"exists": {"field": "cdn.provider"}}));
+        clauses.push(json!({
+            "bool": {
+                "filter": [{"exists": {"field": "cdn.provider"}}],
+                "must_not": [{"term": {"cdn.status": "expired"}}]
+            }
+        }));
         clauses.push(json!({"terms": {"cdn.status": ["confirmed", "likely", "suspected"]}}));
         // 2. Legacy endpoints never evaluated or missing helper index fields.
         clauses.push(json!({"bool": {"must_not": [{"exists": {"field": "cdn.is_cdn"}}]}}));
@@ -887,16 +897,17 @@ fn domain_has_positive_cdn(source: &Value) -> bool {
     {
         return true;
     }
-    if source
-        .pointer("/cdn/provider")
-        .is_some_and(|value| !value.is_null())
-    {
-        return true;
-    }
     if matches!(
         source.pointer("/cdn/status").and_then(Value::as_str),
         Some("confirmed" | "likely" | "suspected")
     ) {
+        return true;
+    }
+    if source.pointer("/cdn/status").and_then(Value::as_str) != Some("expired")
+        && source
+            .pointer("/cdn/provider")
+            .is_some_and(|value| !value.is_null())
+    {
         return true;
     }
     matches!(
@@ -991,17 +1002,10 @@ fn is_unchanged_clean_none(
 }
 
 fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: &super::model::CdnInference) {
-    if let Some(old) = source.get("cdn").and_then(Value::as_object)
-        && is_unchanged_clean_none(old, cdn)
-    {
-        return;
-    }
-    let cdn_value = json!(cdn);
-    let changed = source
-        .get("cdn")
-        .and_then(Value::as_object)
-        .is_none_or(|old| {
-            cdn_value.as_object().is_none_or(|new| {
+    let previous = source.get("cdn");
+    if let Some(preserved_expired) = cdn.preserve_expired_from(previous) {
+        let changed = previous.and_then(Value::as_object).is_none_or(|old| {
+            preserved_expired.as_object().is_none_or(|new| {
                 new.iter().any(|(key, value)| {
                     !matches!(
                         key.as_str(),
@@ -1010,6 +1014,27 @@ fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: &super::model::CdnIn
                 })
             })
         });
+        if changed {
+            doc["cdn"] = preserved_expired;
+        }
+        return;
+    }
+    if let Some(old) = previous.and_then(Value::as_object)
+        && is_unchanged_clean_none(old, cdn)
+    {
+        return;
+    }
+    let cdn_value = json!(cdn);
+    let changed = previous.and_then(Value::as_object).is_none_or(|old| {
+        cdn_value.as_object().is_none_or(|new| {
+            new.iter().any(|(key, value)| {
+                !matches!(
+                    key.as_str(),
+                    "evaluated_at" | "range_revision" | "rule_revision"
+                ) && old.get(key) != Some(value)
+            })
+        })
+    });
     if changed {
         doc["cdn"] = cdn_value;
     }
@@ -1573,13 +1598,66 @@ mod tests {
         let unresolved_stale_cdn = json!({
             "domain": "former-cdn.example",
             "addresses": [],
-            "cdn": {"status": "confirmed", "is_cdn": true, "provider": "cloudflare"},
+            "cdn": {
+                "status": "confirmed",
+                "is_cdn": true,
+                "provider": "cloudflare",
+                "providers": ["cloudflare"],
+                "kind": "cdn",
+                "score": 80,
+                "signals": ["ip_range"],
+                "evidence": [{"provider": "cloudflare", "kind": "cdn", "signal": "ip_range", "strength": "strong", "rule_id": "cf", "field_path": "addresses", "excerpt": "1.1.1.1"}]
+            },
             "cdn_fronting": "full"
         });
-        let cleared = domain_update(&unresolved_stale_cdn, &matcher, 100);
-        assert_eq!(cleared["cdn_fronting"], json!("none"));
-        assert_eq!(cleared["cdn"]["is_cdn"], json!(false));
-        assert_eq!(cleared["cdn"]["status"], json!("unknown"));
+        let expired = domain_update(&unresolved_stale_cdn, &matcher, 100);
+        assert_eq!(expired["cdn_fronting"], json!("none"));
+        assert_eq!(expired["cdn"]["is_cdn"], json!(false));
+        assert_eq!(expired["cdn"]["status"], json!("expired"));
+        assert_eq!(expired["cdn"]["provider"], json!("cloudflare"));
+        assert_eq!(expired["cdn"]["evidence"].as_array().unwrap().len(), 1);
+
+        // Once expired, re-evaluating an unresolved domain is a no-op.
+        let mut already_expired = unresolved_stale_cdn.clone();
+        already_expired["cdn"] = expired["cdn"].clone();
+        already_expired["cdn_fronting"] = json!("none");
+        assert_eq!(domain_update(&already_expired, &matcher, 200), json!({}));
+
+        // Endpoint whose rule was removed also expires while preserving historical provider/evidence,
+        // and recovers to active status if a rule matches again.
+        let former_cdn_endpoint = json!({
+            "ip": "198.51.100.10",
+            "cdn_input_keys": ["v1"],
+            "cdn": {
+                "status": "confirmed",
+                "is_cdn": true,
+                "provider": "my-removed-cdn",
+                "providers": ["my-removed-cdn"],
+                "kind": "cdn",
+                "score": 80,
+                "signals": ["ip_range"],
+                "evidence": [{"provider": "my-removed-cdn", "kind": "cdn", "signal": "ip_range", "strength": "strong", "rule_id": "custom-1", "field_path": "ip", "excerpt": "198.51.100.10"}]
+            }
+        });
+        let expired_ep = endpoint_update(&former_cdn_endpoint, &matcher, 100);
+        assert_eq!(expired_ep["cdn"]["status"], json!("expired"));
+        assert_eq!(expired_ep["cdn"]["is_cdn"], json!(false));
+        assert_eq!(expired_ep["cdn"]["provider"], json!("my-removed-cdn"));
+        assert_eq!(expired_ep["cdn"]["evidence"].as_array().unwrap().len(), 1);
+
+        let mut already_expired_ep = former_cdn_endpoint.clone();
+        already_expired_ep["cdn"] = expired_ep["cdn"].clone();
+        assert_eq!(
+            endpoint_update(&already_expired_ep, &matcher, 200),
+            json!({})
+        );
+
+        // If a newly matching IP/provider hits an expired endpoint, it transitions to the new provider.
+        already_expired_ep["ip"] = json!("173.245.48.1");
+        let reactivated = endpoint_update(&already_expired_ep, &matcher, 300);
+        assert_eq!(reactivated["cdn"]["status"], json!("confirmed"));
+        assert_eq!(reactivated["cdn"]["is_cdn"], json!(true));
+        assert_eq!(reactivated["cdn"]["provider"], json!("cloudflare"));
     }
 
     #[test]

@@ -5346,6 +5346,22 @@ fn append_projection_update(
                 target.web.technologies.add(tech);
             }
         }
+        def mergeCdn(def oldCdn, def nextCdn, boolean sameEvidence) {
+            if (sameEvidence && oldCdn != null && nextCdn != null && oldCdn.range_revision != null && nextCdn.range_revision != null && oldCdn.rule_revision != null && nextCdn.rule_revision != null && oldCdn.web_ruleset_revision != null && nextCdn.web_ruleset_revision != null && oldCdn.range_revision >= nextCdn.range_revision && oldCdn.rule_revision >= nextCdn.rule_revision && oldCdn.web_ruleset_revision >= nextCdn.web_ruleset_revision) {
+                return oldCdn;
+            }
+            if (nextCdn != null && (nextCdn.status == 'none' || nextCdn.status == 'unknown') && !Boolean.TRUE.equals(nextCdn.is_cdn) && nextCdn.provider == null && oldCdn != null && (Boolean.TRUE.equals(oldCdn.is_cdn) || oldCdn.status == 'confirmed' || oldCdn.status == 'likely' || oldCdn.status == 'suspected' || oldCdn.status == 'expired')) {
+                def expired = new HashMap(oldCdn);
+                expired.status = 'expired';
+                expired.is_cdn = false;
+                expired.range_revision = nextCdn.range_revision;
+                expired.rule_revision = nextCdn.rule_revision;
+                expired.web_ruleset_revision = nextCdn.web_ruleset_revision;
+                expired.evaluated_at = nextCdn.evaluated_at;
+                return expired;
+            }
+            return nextCdn;
+        }
         boolean incomingImport = params.doc.task_source == 'import';
         boolean incomingFederation = params.doc.task_source == 'federation';
         boolean importFill = incomingImport && params.doc.import_policy == 'fill';
@@ -5469,7 +5485,7 @@ fn append_projection_update(
                 boolean sameEvidence = serviceReference != null && params.doc.service_observation_ref != null && serviceReference.id == params.doc.service_observation_ref.id;
                 ctx._source.os = sameEvidence && os != null && os.status != 'pending' && (params.doc.os == null || params.doc.os.status == 'pending' || os.ruleset_revision >= params.doc.os.ruleset_revision) ? os : params.doc.os;
                 ctx._source.web = sameEvidence && web != null && web.status != 'pending' && (params.doc.web == null || params.doc.web.status == 'pending' || web.ruleset_revision >= params.doc.web.ruleset_revision) ? web : params.doc.web;
-                ctx._source.cdn = sameEvidence && cdn != null && params.doc.cdn != null && cdn.range_revision != null && params.doc.cdn.range_revision != null && cdn.rule_revision != null && params.doc.cdn.rule_revision != null && cdn.web_ruleset_revision != null && params.doc.cdn.web_ruleset_revision != null && cdn.range_revision >= params.doc.cdn.range_revision && cdn.rule_revision >= params.doc.cdn.rule_revision && cdn.web_ruleset_revision >= params.doc.cdn.web_ruleset_revision ? cdn : params.doc.cdn;
+                ctx._source.cdn = mergeCdn(cdn, params.doc.cdn, sameEvidence);
                 if (preferLocalService) { mergeFederationWeb(ctx._source, web, params.max_technologies); }
             }
             // Replaying the same evidence with a newer evaluator/ruleset is

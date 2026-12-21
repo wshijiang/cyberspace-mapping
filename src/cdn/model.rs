@@ -46,6 +46,7 @@ pub(crate) enum CdnStatus {
     Confirmed,
     Likely,
     Suspected,
+    Expired,
     None,
     Unknown,
 }
@@ -56,6 +57,7 @@ impl CdnStatus {
             Self::Confirmed => "confirmed",
             Self::Likely => "likely",
             Self::Suspected => "suspected",
+            Self::Expired => "expired",
             Self::None => "none",
             Self::Unknown => "unknown",
         }
@@ -235,6 +237,40 @@ impl CdnInference {
             web_ruleset_revision,
             evaluated_at,
         }
+    }
+
+    /// When a fresh evaluation yields no match (`none` / `unknown`), preserve a previously
+    /// identified CDN label (or already-expired label) as `expired` with `is_cdn = false`
+    /// instead of erasing historical provider and evidence fields.
+    pub(crate) fn preserve_expired_from(&self, previous: Option<&Value>) -> Option<Value> {
+        if !matches!(self.status, CdnStatus::None | CdnStatus::Unknown)
+            || self.is_cdn
+            || self.provider.is_some()
+        {
+            return None;
+        }
+        let prev = previous?.as_object()?;
+        let prev_is_cdn = prev.get("is_cdn").and_then(Value::as_bool).unwrap_or(false);
+        let prev_status = prev.get("status").and_then(Value::as_str);
+        if !prev_is_cdn
+            && !matches!(
+                prev_status,
+                Some("confirmed" | "likely" | "suspected" | "expired")
+            )
+        {
+            return None;
+        }
+        let mut expired = prev.clone();
+        expired.insert("status".into(), json!(CdnStatus::Expired.as_str()));
+        expired.insert("is_cdn".into(), json!(false));
+        expired.insert("range_revision".into(), json!(self.range_revision));
+        expired.insert("rule_revision".into(), json!(self.rule_revision));
+        expired.insert(
+            "web_ruleset_revision".into(),
+            json!(self.web_ruleset_revision),
+        );
+        expired.insert("evaluated_at".into(), json!(self.evaluated_at));
+        Some(Value::Object(expired))
     }
 }
 
