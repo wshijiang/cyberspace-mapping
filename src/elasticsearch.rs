@@ -1200,7 +1200,7 @@ impl ElasticsearchService {
             .send_json_request(
                 ElasticsearchOperation::AssetSearch,
                 Method::POST,
-                "/_search?allow_partial_search_results=false&filter_path=pit_id,timed_out,_shards.failed,hits.total.value,hits.hits._id,hits.hits._seq_no,hits.hits._primary_term,hits.hits._source,hits.hits.sort",
+                "/_search?allow_partial_search_results=false&filter_path=pit_id,timed_out,_shards.failed,hits.total.value,hits.hits._id,hits.hits._source,hits.hits.sort",
                 |request| request.json(body),
             )
             .await?;

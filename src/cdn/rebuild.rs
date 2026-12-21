@@ -28,6 +28,23 @@ const INPUTS_FIELD: &str = "cdn_input_keys";
 const INPUTS_VERSION: &str = "v1";
 const LONG_HEADER: &str = "long_header";
 
+const CDN_REBUILD_UPDATE_SCRIPT: &str = r#"
+    def curTs = ctx._source[params.ts_field];
+    if (params.ts_value == null) {
+        if (curTs != null) { ctx.op = 'noop'; return; }
+    } else if (curTs == null || !curTs.toString().equals(params.ts_value.toString())) {
+        ctx.op = 'noop';
+        return;
+    }
+    def old = ctx._source.cdn;
+    def next = params.doc.cdn;
+    if (old != null && next != null && ((old.rule_revision != null && next.rule_revision != null && ((Number) old.rule_revision).longValue() > ((Number) next.rule_revision).longValue()) || (old.range_revision != null && next.range_revision != null && ((Number) old.range_revision).longValue() > ((Number) next.range_revision).longValue()))) {
+        ctx.op = 'noop';
+        return;
+    }
+    ctx._source.putAll(params.doc);
+"#;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Cursor {
@@ -150,9 +167,11 @@ pub(crate) async fn process_one_tick(
         Err(error) => {
             let next_attempts = job.attempts.saturating_add(1);
             let failed = next_attempts >= MAX_REBUILD_ATTEMPTS;
-            if failed && let Some(pit) = cursor.pit.take() {
+            // Release any open PIT on failure so retries never reuse a stale snapshot.
+            if let Some(pit) = cursor.pit.take() {
                 es.close_cdn_rebuild_pit(&pit).await;
             }
+            cursor.after = None;
             let cursor_json = json!(cursor);
             let trimmed: String = error.chars().take(1000).collect();
             client
@@ -615,7 +634,8 @@ fn rebuild_source_fields(domains: bool) -> Value {
             "addresses",
             "cdn",
             "cdn_fronting",
-            "cdn_cname_reversed"
+            "cdn_cname_reversed",
+            "last_resolved_at"
         ])
     } else {
         json!([
@@ -626,6 +646,7 @@ fn rebuild_source_fields(domains: bool) -> Value {
             "tls_issuer",
             "web",
             "cdn",
+            "observed_at_ms",
             INPUTS_FIELD,
             "data.schema_version",
             "data.evidence.module",
@@ -714,7 +735,6 @@ async fn rebuild_tick(
         let mut body = json!({
             "size": PAGE_SIZE,
             "track_total_hits": track_total,
-            "seq_no_primary_term": true,
             "pit": {"id": cursor.pit, "keep_alive": "5m"},
             "query": query,
             "_source": source_fields,
@@ -780,17 +800,39 @@ async fn rebuild_tick(
                 .get("_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "CDN rebuild hit missing id".to_owned())?;
-            let seq_no = hit
-                .get("_seq_no")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "CDN rebuild hit missing sequence number".to_owned())?;
-            let primary_term = hit
-                .get("_primary_term")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "CDN rebuild hit missing primary term".to_owned())?;
-            bulk.push_str(&json!({"update": {"_index": index, "_id": id, "if_seq_no": seq_no, "if_primary_term": primary_term}}).to_string());
+            let (ts_field, ts_value) = if domains {
+                (
+                    "last_resolved_at",
+                    source
+                        .get("last_resolved_at")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                )
+            } else {
+                (
+                    "observed_at_ms",
+                    source.get("observed_at_ms").cloned().unwrap_or(Value::Null),
+                )
+            };
+            bulk.push_str(
+                &json!({"update": {"_index": index, "_id": id, "retry_on_conflict": 5}})
+                    .to_string(),
+            );
             bulk.push('\n');
-            bulk.push_str(&json!({"doc": doc}).to_string());
+            bulk.push_str(
+                &json!({
+                    "script": {
+                        "lang": "painless",
+                        "source": CDN_REBUILD_UPDATE_SCRIPT,
+                        "params": {
+                            "ts_field": ts_field,
+                            "ts_value": ts_value,
+                            "doc": doc,
+                        }
+                    }
+                })
+                .to_string(),
+            );
             bulk.push('\n');
             count += 1;
         }
