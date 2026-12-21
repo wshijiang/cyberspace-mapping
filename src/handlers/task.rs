@@ -1288,11 +1288,37 @@ pub(crate) async fn scanner_heartbeat_handler(
                 });
             }
         } else {
+            // The final upload can commit while this heartbeat waits on the execution row.
+            // Read the committed status in a new statement before reporting the lease lost.
+            let completed = match transaction
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM scan_task_execution e \
+                     JOIN scan_task t ON t.id = e.task_id WHERE t.task_id = $1 \
+                     AND e.assigned_scanner_id = $2 AND e.execution_status = 'succeeded');",
+                    &[&task_id.to_string(), &scanner_id],
+                )
+                .await
+            {
+                Ok(row) => row.get::<_, bool>(0),
+                Err(error) => {
+                    error_logs_error(
+                        &req,
+                        "ScannerLeaseCompletionCheckError",
+                        "check_task_completion",
+                        &error,
+                    );
+                    return scanner_heartbeat_database_failure(&error);
+                }
+            };
             lease = Some(ScannerHeartbeatLease {
                 task_id,
-                status: "lost",
+                status: if completed { "completed" } else { "lost" },
                 expires_at_ms: None,
-                ttl_ms: crate::scan_control::dispatch::TASK_LEASE_MS,
+                ttl_ms: if completed {
+                    0
+                } else {
+                    crate::scan_control::dispatch::TASK_LEASE_MS
+                },
                 maintenance_hold: false,
             });
         }

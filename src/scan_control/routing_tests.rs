@@ -485,6 +485,104 @@ impl Fixture {
     }
 }
 
+#[actix_web::test]
+#[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
+async fn heartbeat_distinguishes_concurrent_completion_from_lost_lease() {
+    use actix_web::{App, test, web};
+    use std::time::Duration;
+
+    let f = Fixture::new().await;
+    let owner = f.scanner().await;
+    let other = f.scanner().await;
+    let (task_row, task_id, execution) = f.task("automatic", None).await;
+    apply_task(&f.pool, owner, &token(owner), PEPPER)
+        .await
+        .unwrap();
+    let maintenance = crate::system_maintenance::SystemMaintenanceState::from_database(&f.pool)
+        .await
+        .unwrap();
+    let (history, _history_rx) = crate::scanner_latency::ScannerLatencyHistory::channel();
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(f.pool.clone()))
+            .app_data(web::Data::new(crate::config::SecurityConfig {
+                scanner_token_pepper: PEPPER.into(),
+            }))
+            .app_data(web::Data::new(history))
+            .app_data(web::Data::new(maintenance))
+            .service(crate::handlers::task::scanner_heartbeat_handler),
+    )
+    .await;
+    let heartbeat = |scanner: Uuid, active_task: Uuid| {
+        test::TestRequest::post()
+            .uri("/api/scanner/heartbeat")
+            .insert_header(("Authorization", format!("Bearer {}", token(scanner))))
+            .set_json(json!({
+                "scanner_id": scanner, "state": "scanning", "active_task_id": active_task,
+                "scanner_version": "fixture", "system": {
+                    "os_name": "fixture", "os_version": "1", "cpu_model": "fixture",
+                    "cpu_cores": 1, "ram_total_mb": 512, "uptime_seconds": 1
+                }
+            }))
+            .to_request()
+    };
+    let response: serde_json::Value =
+        test::call_and_read_body_json(&app, heartbeat(owner, task_id)).await;
+    assert_eq!(response["lease"]["status"], "renewed");
+
+    let mut writer = f.pool.get().await.unwrap();
+    let transaction = writer.transaction().await.unwrap();
+    let writer_pid: i32 = transaction
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    transaction.execute(
+        "UPDATE scan_task_execution SET execution_status = 'succeeded', lease_expires_at = NULL WHERE id = $1",
+        &[&execution],
+    ).await.unwrap();
+    transaction
+        .execute(
+            "UPDATE scan_task SET task_status = 'succeeded' WHERE id = $1",
+            &[&task_row],
+        )
+        .await
+        .unwrap();
+    let observer = f.pool.get().await.unwrap();
+    let (response, ()) = tokio::join!(
+        test::call_and_read_body_json::<_, _, serde_json::Value>(&app, heartbeat(owner, task_id)),
+        async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let blocked: bool = observer.query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                         AND query LIKE 'UPDATE scan_task_execution e SET lease_expires_at%');",
+                        &[&writer_pid],
+                    ).await.unwrap().get(0);
+                    if blocked {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("heartbeat renewal should wait behind the final upload");
+            transaction.commit().await.unwrap();
+        },
+    );
+    assert_eq!(response["lease"]["status"], "completed");
+    assert_eq!(response["lease"]["ttl_ms"], 0);
+    assert!(response["lease"]["expires_at_ms"].is_null());
+
+    for (scanner, task) in [(other, task_id), (owner, Uuid::now_v7())] {
+        let response: serde_json::Value =
+            test::call_and_read_body_json(&app, heartbeat(scanner, task)).await;
+        assert_eq!(response["lease"]["status"], "lost");
+    }
+    drop(app);
+    drop(observer);
+    drop(writer);
+    f.finish().await;
+}
+
 #[tokio::test]
 #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
 async fn preference_is_shared_by_claim_and_recovery_then_expires() {
