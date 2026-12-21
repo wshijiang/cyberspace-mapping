@@ -375,8 +375,9 @@ pub(crate) fn infer_endpoint(input: &EndpointInput<'_>, matcher: &CdnMatcher) ->
                     },
                     |p| p.kind,
                 );
-                let strength =
-                    EvidenceStrength::parse(strength_str).unwrap_or(EvidenceStrength::Medium);
+                let strength = web_marker_strength(ev, tech, input.http_headers)
+                    .or_else(|| EvidenceStrength::parse(strength_str))
+                    .unwrap_or(EvidenceStrength::Medium);
                 let signal = if ev.field_path.contains("body") {
                     CdnSignal::Body
                 } else {
@@ -436,6 +437,95 @@ pub(crate) fn infer_endpoint(input: &EndpointInput<'_>, matcher: &CdnMatcher) ->
         inference.ip_provider = None;
     }
     inference
+}
+
+fn web_marker_strength(
+    evidence: &crate::web_detection::WebEvidence,
+    technology: &crate::web_detection::Technology,
+    headers: &[(String, String)],
+) -> Option<EvidenceStrength> {
+    let has_header = |name: &str, valid: fn(&str) -> bool| {
+        headers
+            .iter()
+            .take(64)
+            .any(|(key, value)| key.eq_ignore_ascii_case(name) && valid(value.trim()))
+    };
+    let strong = match evidence.rule_id.as_str() {
+        "cloudflare-markers" => has_header("cf-ray", valid_cloudflare_ray),
+        "cloudfront-markers" => {
+            has_header("via", valid_cloudfront_via)
+                || valid_cloudfront_via(&evidence.excerpt)
+                || (has_header("x-amz-cf-id", |value| !value.is_empty())
+                    && has_header("x-amz-cf-pop", valid_cloudfront_pop)
+                    && has_cloudfront_header_pair(technology))
+        }
+        _ => return None,
+    };
+    Some(if strong {
+        EvidenceStrength::Strong
+    } else {
+        EvidenceStrength::Medium
+    })
+}
+
+fn has_cloudfront_header_pair(technology: &crate::web_detection::Technology) -> bool {
+    let cloudfront_paths = || {
+        technology
+            .evidence
+            .iter()
+            .filter(|item| item.rule_id == "cloudfront-markers")
+            .filter_map(|item| item.field_path.rsplit_once('/'))
+    };
+    cloudfront_paths().any(|(parent, key)| {
+        key.eq_ignore_ascii_case("x-amz-cf-id")
+            && cloudfront_paths()
+                .any(|(path, name)| path == parent && name.eq_ignore_ascii_case("x-amz-cf-pop"))
+    })
+}
+
+fn valid_cloudfront_pop(value: &str) -> bool {
+    value.split_once('-').is_some_and(|(site, node)| {
+        !site.is_empty()
+            && !node.is_empty()
+            && site
+                .bytes()
+                .chain(node.bytes())
+                .all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn valid_cloudflare_ray(value: &str) -> bool {
+    value.split_once('-').is_some_and(|(id, location)| {
+        (16..=32).contains(&id.len())
+            && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && location.len() == 3
+            && location.bytes().all(|byte| byte.is_ascii_alphabetic())
+    })
+}
+
+fn valid_cloudfront_via(value: &str) -> bool {
+    value.split(',').any(|entry| {
+        let mut parts = entry.split_ascii_whitespace();
+        let (Some(version), Some(host), Some(comment), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let host = host.to_ascii_lowercase();
+        let digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+        let valid_version = version.split_once('.').map_or_else(
+            || digits(version),
+            |(major, minor)| digits(major) && digits(minor),
+        );
+        valid_version
+            && host.strip_suffix(".cloudfront.net").is_some_and(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+            && comment.eq_ignore_ascii_case("(cloudfront)")
+    })
 }
 
 /// Multi-view DNS dispersion summary derived from querying A/AAAA across resolvers x ECS subnets.
@@ -860,8 +950,8 @@ mod tests {
                 evidence: vec![WebEvidence {
                     rule_id: "cloudfront-markers".into(),
                     module: "https".into(),
-                    field_path: "/data/evidence/0/result/response/headers/x-amz-cf-id".into(),
-                    excerpt: "x-amz-cf-id".into(),
+                    field_path: "/data/evidence/0/result/response/headers/via".into(),
+                    excerpt: "1.1 example.cloudfront.net (CloudFront)".into(),
                     observation_ref: None,
                 }],
             }],

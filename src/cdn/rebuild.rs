@@ -16,6 +16,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const SELECTORS_PER_QUERY: usize = 128;
+const MAX_CANDIDATE_QUERY_LEAVES: usize = 900;
+const CANDIDATE_PLAN_VERSION: u8 = 1;
 const PAGE_SIZE: usize = 512;
 const PAGES_PER_TICK: usize = 32;
 const TICK_BUDGET: Duration = Duration::from_secs(5);
@@ -48,6 +50,7 @@ const CDN_REBUILD_UPDATE_SCRIPT: &str = r#"
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Cursor {
+    plan: Option<CandidatePlan>,
     offset: usize,
     after: Option<Value>,
     pit: Option<String>,
@@ -55,6 +58,43 @@ struct Cursor {
     chunk_visited: i64,
     chunk_total: Option<i64>,
     prior_chunks_visited: i64,
+    legacy_visited: i64,
+    legacy_total: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct CandidatePlan {
+    version: u8,
+    rule_revision: i64,
+    range_revision: i64,
+}
+
+impl Cursor {
+    fn use_matcher(&mut self, matcher: &CdnMatcher) -> Option<String> {
+        let plan = CandidatePlan {
+            version: CANDIDATE_PLAN_VERSION,
+            rule_revision: matcher.rule_revision,
+            range_revision: matcher.range_revision,
+        };
+        if self.plan == Some(plan) {
+            return None;
+        }
+        let previous_pit = self.pit.take();
+        *self = Self {
+            plan: Some(plan),
+            ..Self::default()
+        };
+        previous_pit
+    }
+
+    fn visited(&self) -> i64 {
+        self.prior_chunks_visited.saturating_add(self.chunk_visited)
+    }
+
+    fn estimated_total(&self) -> Option<i64> {
+        self.chunk_total
+            .map(|total| self.prior_chunks_visited.saturating_add(total))
+    }
 }
 
 struct RebuildJob {
@@ -101,35 +141,32 @@ pub(crate) async fn process_one_tick(
         return Ok(false);
     };
     let mut cursor = job.cursor.clone();
-    let mut visited = 0;
     let mut written = 0;
-    let mut estimated_total = None;
     let result = tokio::time::timeout(JOB_TIMEOUT, async {
         if active_matcher().rule_revision < job.revision {
             refresh_matcher(pool, false).await?;
         }
         let matcher = active_matcher();
-        rebuild_tick(
-            es,
-            &job,
-            &matcher,
-            &mut cursor,
-            &mut visited,
-            &mut written,
-            &mut estimated_total,
-        )
-        .await
+        if let Some(pit) = cursor.use_matcher(&matcher) {
+            es.close_cdn_rebuild_pit(&pit).await;
+        }
+        rebuild_tick(es, &job, &matcher, &mut cursor, &mut written).await
     })
     .await
     .unwrap_or_else(|_| Err("CDN rebuild tick timed out".into()));
     let client = pool.get().await.map_err(|error| error.to_string())?;
-    let visited_i64 = i64::try_from(visited).unwrap_or(i64::MAX);
     let written_i64 = i64::try_from(written).unwrap_or(i64::MAX);
     match result {
         Ok(done) => {
             if done && let Some(pit) = cursor.pit.take() {
                 es.close_cdn_rebuild_pit(&pit).await;
             }
+            let visited = cursor.visited();
+            let estimated_total = if done {
+                Some(visited)
+            } else {
+                cursor.estimated_total()
+            };
             let cursor_json = json!(cursor);
             client
                 .execute(
@@ -137,9 +174,9 @@ pub(crate) async fn process_one_tick(
                      SET cursor = $3,
                          done = $4,
                          completed_at = CASE WHEN $4 THEN clock_timestamp() ELSE completed_at END,
-                         visited_count = visited_count + $5,
+                         visited_count = $5,
                          written_count = written_count + $6,
-                         estimated_total = COALESCE($7, estimated_total),
+                         estimated_total = $7,
                          attempts = 0,
                          last_error = NULL,
                          claim_token = NULL,
@@ -151,7 +188,7 @@ pub(crate) async fn process_one_tick(
                         &job.token,
                         &cursor_json,
                         &done,
-                        &visited_i64,
+                        &visited,
                         &written_i64,
                         &estimated_total,
                     ],
@@ -177,6 +214,11 @@ pub(crate) async fn process_one_tick(
             cursor.after = None;
             cursor.chunk_visited = 0;
             cursor.chunk_total = None;
+            if cursor.offset == 0 {
+                cursor.legacy_visited = 0;
+                cursor.legacy_total = None;
+            }
+            let visited = cursor.visited();
             let cursor_json = json!(cursor);
             let trimmed: String = error.chars().take(1000).collect();
             client
@@ -184,11 +226,11 @@ pub(crate) async fn process_one_tick(
                     "UPDATE cdn_revision_job
                      SET cursor = $3,
                          done = $4,
-                         visited_count = visited_count + $5,
+                         visited_count = $5,
                          written_count = written_count + $6,
-                         estimated_total = COALESCE($7, estimated_total),
-                         attempts = $8,
-                         last_error = $9,
+                         estimated_total = NULL,
+                         attempts = $7,
+                         last_error = $8,
                          failed_at = CASE WHEN $4 THEN clock_timestamp() ELSE NULL END,
                          claim_token = NULL,
                          lease_expires_at = CASE WHEN $4 THEN NULL ELSE clock_timestamp() + INTERVAL '10 seconds' END,
@@ -199,9 +241,8 @@ pub(crate) async fn process_one_tick(
                         &job.token,
                         &cursor_json,
                         &failed,
-                        &visited_i64,
+                        &visited,
                         &written_i64,
-                        &estimated_total,
                         &next_attempts,
                         &trimmed,
                     ],
@@ -387,23 +428,30 @@ fn build_time_range_filter(
     }
 }
 
-fn tls_name_query(pattern: &str) -> Value {
-    let trimmed = pattern
-        .trim()
-        .trim_start_matches("*.")
-        .trim_end_matches('.');
-    let escaped = trimmed.replace('\\', "\\\\");
-    let value = if trimmed.contains(['*', '?']) {
-        format!("*{escaped}*")
-    } else {
-        format!("*{escaped}")
-    };
-    wildcard_query("tls_names", &value)
+fn tls_name_candidates() -> [Value; 3] {
+    // The matcher trims both whitespace and trailing dots from stored SANs.
+    // Use presence so Elasticsearch also returns unnormalized legacy values.
+    [
+        json!({"exists": {"field": "tls_names"}}),
+        json!({"term": {"_ignored": "tls_names"}}),
+        json!({"term": {(INPUTS_FIELD): "default_tls_name"}}),
+    ]
 }
 
-fn tls_issuer_query(pattern: &str) -> Value {
-    let escaped = pattern.trim().replace('\\', "\\\\");
-    wildcard_query("tls_issuer", &format!("*{escaped}*"))
+fn tls_issuer_candidates() -> [Value; 2] {
+    [
+        json!({"exists": {"field": "tls_issuer"}}),
+        json!({"term": {(INPUTS_FIELD): "default_tls_issuer"}}),
+    ]
+}
+
+fn web_edge_query() -> Value {
+    json!({"nested": {"path": "web.technologies", "ignore_unmapped": true,
+        "query": {"terms": {"web.technologies.category": ["cdn", "waf"]}}}})
+}
+
+pub(super) fn missing_web_cdn_query() -> Value {
+    missing_field("cdn.status", web_edge_query())
 }
 
 fn header_input_query(name: &str) -> Value {
@@ -425,6 +473,18 @@ fn wrap_candidate_clauses(clauses: Vec<Value>, time_filter: Option<&Value>) -> V
     json!({"bool": {"filter": filters}})
 }
 
+fn query_leaves(query: &Value) -> usize {
+    if let Some(boolean) = query.get("bool").and_then(Value::as_object) {
+        return ["filter", "should", "must", "must_not"]
+            .into_iter()
+            .filter_map(|key| boolean.get(key).and_then(Value::as_array))
+            .flatten()
+            .map(query_leaves)
+            .sum();
+    }
+    query.pointer("/nested/query").map_or(1, query_leaves)
+}
+
 /// Expand a full/range manual rebuild (`RebuildSelector::All`) into chunked candidate queries
 /// covering every document that either has existing CDN state, needs initial evaluation/backfill,
 /// or can match any active rule in `matcher`. Skips unresolved domains and clean non-CDN records.
@@ -436,6 +496,7 @@ fn build_all_candidate_chunks(
 ) -> Vec<Value> {
     let time_filter = build_time_range_filter(domains, start_at, end_at);
     let mut clauses = Vec::new();
+    let mut legacy = Vec::new();
 
     if domains {
         // 1. Existing non-clean CDN / fronting state (may need update or expiration; skip already-expired records).
@@ -491,23 +552,17 @@ fn build_all_candidate_chunks(
         }));
         clauses.push(json!({"terms": {"cdn.status": ["confirmed", "likely", "suspected"]}}));
         // 2. Legacy endpoints never evaluated or missing helper index fields.
-        clauses.push(json!({"bool": {"must_not": [{"exists": {"field": "cdn.is_cdn"}}]}}));
-        clauses.push(missing_field(
+        legacy.push(json!({"bool": {"must_not": [{"exists": {"field": "cdn.status"}}]}}));
+        legacy.push(missing_field(
             "asn_number",
             json!({"exists": {"field": "asn"}}),
         ));
         if matcher.has_input_key_rules() {
-            clauses
+            legacy
                 .push(json!({"bool": {"must_not": [{"term": {(INPUTS_FIELD): INPUTS_VERSION}}]}}));
         }
         // 3. Web CDN/WAF detections.
-        clauses.push(json!({
-            "nested": {
-                "path": "web.technologies",
-                "ignore_unmapped": true,
-                "query": {"terms": {"web.technologies.category": ["cdn", "waf"]}}
-            }
-        }));
+        clauses.push(web_edge_query());
         // 4. Active ASN rules.
         let active_asns = matcher.active_asns();
         if !active_asns.is_empty() {
@@ -521,22 +576,13 @@ fn build_all_candidate_chunks(
             }
             clauses.push(json!({"term": {(INPUTS_FIELD): LONG_HEADER}}));
         }
-        // 6. Active TLS name rules (targeted wildcard match instead of exists(tls_names)).
-        let active_tls_names = matcher.active_tls_name_patterns();
-        if !active_tls_names.is_empty() {
-            for pattern in active_tls_names {
-                clauses.push(tls_name_query(&pattern));
-            }
-            clauses.push(json!({"term": {"_ignored": "tls_names"}}));
-            clauses.push(json!({"term": {(INPUTS_FIELD): "default_tls_name"}}));
+        // 6. Certificate inputs for active TLS name rules.
+        if matcher.has_tls_name_rules() {
+            clauses.extend(tls_name_candidates());
         }
         // 7. Active TLS issuer rules (only when custom issuer rules exist).
-        let active_tls_issuers = matcher.active_tls_issuer_patterns();
-        if !active_tls_issuers.is_empty() {
-            for pattern in active_tls_issuers {
-                clauses.push(tls_issuer_query(pattern));
-            }
-            clauses.push(json!({"term": {(INPUTS_FIELD): "default_tls_issuer"}}));
+        if matcher.has_tls_issuer_rules() {
+            clauses.extend(tls_issuer_candidates());
         }
         // 8. Active aggregated IP CIDRs.
         for cidr in matcher.active_cidrs() {
@@ -544,13 +590,38 @@ fn build_all_candidate_chunks(
         }
     }
 
-    if clauses.is_empty() {
-        return vec![wrap_candidate_clauses(Vec::new(), time_filter.as_ref())];
+    let mut chunks = Vec::new();
+    let legacy_filter = if legacy.is_empty() {
+        None
+    } else {
+        let filter = should_query(legacy.clone());
+        chunks.push(wrap_candidate_clauses(legacy, time_filter.as_ref()));
+        Some(filter)
+    };
+    let mut cumulative_leaves = vec![0usize];
+    for clause in &clauses {
+        let next = cumulative_leaves.last().copied().unwrap_or(0) + query_leaves(clause);
+        cumulative_leaves.push(next);
     }
-    clauses
-        .chunks(SELECTORS_PER_QUERY)
-        .map(|chunk| wrap_candidate_clauses(chunk.to_vec(), time_filter.as_ref()))
-        .collect()
+    let reserved = legacy_filter.as_ref().map_or(0, query_leaves)
+        + time_filter.as_ref().map_or(0, query_leaves);
+    for (index, chunk) in clauses.chunks(SELECTORS_PER_QUERY).enumerate() {
+        let from = index * SELECTORS_PER_QUERY;
+        let current = cumulative_leaves[from + chunk.len()] - cumulative_leaves[from];
+        // Exclude earlier candidates on the same PIT within a bounded query.
+        let budget = MAX_CANDIDATE_QUERY_LEAVES.saturating_sub(reserved + current);
+        let prior = cumulative_leaves[..=from].partition_point(|leaves| *leaves <= budget) - 1;
+        let mut exclude: Vec<_> = legacy_filter.iter().cloned().collect();
+        if prior > 0 {
+            exclude.push(should_query(clauses[..prior].to_vec()));
+        }
+        let mut query = wrap_candidate_clauses(chunk.to_vec(), time_filter.as_ref());
+        if !exclude.is_empty() {
+            query["bool"]["must_not"] = json!(exclude);
+        }
+        chunks.push(query);
+    }
+    chunks
 }
 
 fn build_filter_query(
@@ -558,7 +629,6 @@ fn build_filter_query(
     domains: bool,
     start_at: Option<DateTime<Utc>>,
     end_at: Option<DateTime<Utc>>,
-    matcher: &CdnMatcher,
 ) -> Value {
     let time_filter = build_time_range_filter(domains, start_at, end_at);
     let mut should = Vec::new();
@@ -585,24 +655,15 @@ fn build_filter_query(
             RebuildSelector::TlsName => {
                 needs_indexed_inputs = true;
                 should.push(json!({"term": {"cdn.signals": "tls_name"}}));
-                for pattern in matcher.active_tls_name_patterns() {
-                    should.push(tls_name_query(&pattern));
-                }
-                should.push(json!({"term": {"_ignored": "tls_names"}}));
-                should.push(json!({"term": {(INPUTS_FIELD): "default_tls_name"}}));
+                should.extend(tls_name_candidates());
             }
             RebuildSelector::TlsIssuer => {
                 needs_indexed_inputs = true;
                 should.push(json!({"term": {"cdn.signals": "tls_issuer"}}));
-                for pattern in matcher.active_tls_issuer_patterns() {
-                    should.push(tls_issuer_query(pattern));
-                }
-                should.push(json!({"term": {(INPUTS_FIELD): "default_tls_issuer"}}));
+                should.extend(tls_issuer_candidates());
             }
-            RebuildSelector::Web => should.push(json!({
-                "nested": {"path": "web.technologies", "ignore_unmapped": true,
-                    "query": {"terms": {"web.technologies.category": ["cdn", "waf"]}}}
-            })),
+            RebuildSelector::Web => should.push(web_edge_query()),
+            RebuildSelector::MissingWebCdn => should.push(missing_web_cdn_query()),
         }
     }
     if !asns.is_empty() {
@@ -667,9 +728,7 @@ async fn rebuild_tick(
     job: &RebuildJob,
     matcher: &CdnMatcher,
     cursor: &mut Cursor,
-    visited: &mut usize,
     written: &mut usize,
-    estimated_total: &mut Option<i64>,
 ) -> Result<bool, String> {
     let domains = match job.target.as_str() {
         "current_endpoint" => false,
@@ -723,7 +782,7 @@ async fn rebuild_tick(
             let selector_end = (cursor.offset + SELECTORS_PER_QUERY).min(job.selectors.len());
             let selectors = &job.selectors[cursor.offset..selector_end];
             (
-                build_filter_query(selectors, domains, job.start_at, job.end_at, matcher),
+                build_filter_query(selectors, domains, job.start_at, job.end_at),
                 selector_end,
             )
         };
@@ -733,6 +792,7 @@ async fn rebuild_tick(
             cursor.chunk_visited = 0;
             cursor.chunk_total = None;
         }
+        let legacy_phase = is_all && !domains && cursor.offset == 0;
         let track_total = cursor.chunk_total.is_none();
         let mut body = json!({
             "size": PAGE_SIZE,
@@ -756,6 +816,10 @@ async fn rebuild_tick(
                 cursor.after = None;
                 cursor.chunk_visited = 0;
                 cursor.chunk_total = None;
+                if legacy_phase {
+                    cursor.legacy_visited = 0;
+                    cursor.legacy_total = None;
+                }
                 continue;
             }
             Err(error) => return Err(error),
@@ -770,7 +834,9 @@ async fn rebuild_tick(
                 .and_then(|v| i64::try_from(v).ok())
         {
             cursor.chunk_total = Some(total);
-            *estimated_total = Some(cursor.prior_chunks_visited.saturating_add(total));
+            if legacy_phase {
+                cursor.legacy_total = Some(total);
+            }
         }
         let hits = response
             .pointer("/hits/hits")
@@ -842,17 +908,15 @@ async fn rebuild_tick(
             count += 1;
         }
         if count > 0 {
-            check_bulk_update_response(&es.raw_bulk(&bulk).await?, count)?;
+            *written += check_bulk_update_response(&es.raw_bulk(&bulk).await?, count)?;
         }
-        *visited += hits.len();
-        *written += count;
         cursor.chunk_visited = cursor
             .chunk_visited
             .saturating_add(i64::try_from(hits.len()).unwrap_or(i64::MAX));
+        if legacy_phase {
+            cursor.legacy_visited = cursor.chunk_visited;
+        }
         if hits.len() < PAGE_SIZE {
-            if let Some(pit) = cursor.pit.take() {
-                es.close_cdn_rebuild_pit(&pit).await;
-            }
             cursor.prior_chunks_visited = cursor
                 .prior_chunks_visited
                 .saturating_add(cursor.chunk_visited);
@@ -1095,12 +1159,16 @@ fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: &super::model::CdnIn
     }
 }
 
-pub(super) fn check_bulk_update_response(response: &Value, expected: usize) -> Result<(), String> {
+pub(super) fn check_bulk_update_response(
+    response: &Value,
+    expected: usize,
+) -> Result<usize, String> {
     let items = response
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| "CDN bulk update response missing items".to_owned())?;
     let mut failures = Vec::new();
+    let mut updated = 0;
     for item in items {
         let Some(update) = item.get("update") else {
             if failures.len() < 3 {
@@ -1113,6 +1181,7 @@ pub(super) fn check_bulk_update_response(response: &Value, expected: usize) -> R
             && update.pointer("/error/type").and_then(Value::as_str)
                 == Some("document_missing_exception");
         if deleted || status.is_some_and(|s| (200..300).contains(&s)) {
+            updated += usize::from(update.get("result").and_then(Value::as_str) == Some("updated"));
             continue;
         }
         if failures.len() < 3 {
@@ -1140,7 +1209,7 @@ pub(super) fn check_bulk_update_response(response: &Value, expected: usize) -> R
             failures.join("; ")
         ));
     }
-    Ok(())
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -1150,13 +1219,11 @@ mod tests {
 
     #[test]
     fn fixed_suffix_uses_indexed_prefix_and_candidates_for_legacy_records() {
-        let matcher = CdnMatcher::builtin();
         let query = build_filter_query(
             &[RebuildSelector::Cname("*.edge.example".into())],
             true,
             None,
             None,
-            &matcher,
         );
         let serialized = query.to_string();
         assert!(serialized.contains(r#""cdn_cname_reversed":"example.edge.""#));
@@ -1412,6 +1479,36 @@ mod tests {
         let denied = actix_test::call_service(&app, request(2)).await;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+
+        let tls_legacy = json!({
+            "ip": "192.0.2.42", "port": 443, "cdn_input_keys": ["v1"],
+            "tls_names": ["EDGE.CLOUDFLARE.COM. "], "cdn": {"status": "none", "is_cdn": false}
+        });
+        let clean = json!({
+            "ip": "192.0.2.43", "port": 443, "cdn_input_keys": ["v1"],
+            "cdn": {"status": "none", "is_cdn": false}
+        });
+        let mut bulk = format!(
+            "{}\n{}\n",
+            json!({"index": {"_index": endpoints, "_id": "tls-legacy"}}),
+            tls_legacy
+        );
+        bulk.push_str(&format!(
+            "{}\n{}\n",
+            json!({"index": {"_index": endpoints, "_id": "legacy-no-cdn"}}),
+            json!({"ip": "192.0.2.45", "port": 443})
+        ));
+        for id in 0..1024 {
+            bulk.push_str(&format!(
+                "{}\n{}\n",
+                json!({"index": {"_index": endpoints, "_id": format!("clean-{id}")}}),
+                clean
+            ));
+        }
+        let response = es.raw_bulk(&bulk).await.unwrap();
+        assert_eq!(response["errors"], false);
+        refresh().await.unwrap().error_for_status().unwrap();
+
         let (first, second) = tokio::join!(
             actix_test::call_service(&app, request(1)),
             actix_test::call_service(&app, request(1))
@@ -1447,6 +1544,106 @@ mod tests {
             assert!(process_one_tick(&pool, &es).await.unwrap());
         }
         assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+        let full_stats = client
+            .query(
+                "SELECT target, visited_count, cursor FROM cdn_revision_job WHERE selectors = $1 ORDER BY target",
+                &[&json!([RebuildSelector::All])],
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_stats[0].get::<_, i64>("visited_count"), 3);
+        let endpoint_cursor: Value = full_stats[0].get("cursor");
+        assert_eq!(endpoint_cursor["legacy_total"], 1);
+        assert_eq!(endpoint_cursor["legacy_visited"], 1);
+        assert_eq!(full_stats[1].get::<_, i64>("visited_count"), 130);
+        let rebuilt: Value = http
+            .get(format!("{url}/{endpoints}/_doc/tls-legacy"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            rebuilt.pointer("/_source/cdn/provider"),
+            Some(&json!("cloudflare"))
+        );
+
+        let data = json!({"result": {"response": {"headers": {"server": "cloudflare"}}}});
+        let legacy = json!({
+            "ip": "192.0.2.44", "port": 443, "data": data,
+            "web": crate::web_detection::infer(Some("http"), None, Some(&data), 443, 100, None)
+        });
+        let response = es
+            .raw_bulk(&format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"index": {"_index": endpoints, "_id": "web-backfill"}}),
+                legacy,
+                json!({"index": {"_index": endpoints, "_id": "expired-header-conflict"}}),
+                json!({"ip":"192.0.2.46","port":443,
+                    "cdn":{"status":"expired","is_cdn":false,"conflict":true,"provider":"cloudflare"}})
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response["errors"], false, "{response}");
+        refresh().await.unwrap().error_for_status().unwrap();
+        let coverage_request = || {
+            let request = actix_test::TestRequest::get()
+                .uri("/api/cdn/coverage")
+                .to_request();
+            request.extensions_mut().insert(crate::admin::UserBaseI {
+                id: 1,
+                username: "cdn-fixture".into(),
+                role: 1,
+                email: None,
+                limit_login: false,
+                enable_2fa: false,
+            });
+            request
+        };
+        let coverage: Value = actix_test::call_and_read_body_json(&app, coverage_request()).await;
+        assert_eq!(
+            coverage.pointer("/data/web_backfill_candidates"),
+            Some(&json!(1))
+        );
+        assert_eq!(coverage.pointer("/data/total_conflicts"), Some(&json!(0)));
+        assert!(store::enqueue_web_cdn_backfill(&pool).await.unwrap());
+        assert!(!store::enqueue_web_cdn_backfill(&pool).await.unwrap());
+        let pending = store::rebuild_status(&pool).await.unwrap();
+        assert_eq!(pending.scope, Some("web_backfill"));
+        assert_eq!(pending.targets, ["current_endpoint"]);
+        assert!(store::restart_rebuild(&pool).await.unwrap());
+        assert_eq!(
+            store::rebuild_status(&pool).await.unwrap().scope,
+            Some("web_backfill")
+        );
+        assert!(process_one_tick(&pool, &es).await.unwrap());
+        assert_eq!(pending_jobs().await.unwrap().get::<_, i64>(0), 0);
+        let rebuilt: Value = http
+            .get(format!("{url}/{endpoints}/_doc/web-backfill"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            rebuilt.pointer("/_source/cdn/provider"),
+            Some(&json!("cloudflare"))
+        );
+        assert_eq!(
+            rebuilt.pointer("/_source/cdn/status"),
+            Some(&json!("suspected"))
+        );
+        refresh().await.unwrap().error_for_status().unwrap();
+        let coverage: Value = actix_test::call_and_read_body_json(&app, coverage_request()).await;
+        assert_eq!(
+            coverage.pointer("/data/web_backfill_candidates"),
+            Some(&json!(0))
+        );
+        assert_eq!(coverage.pointer("/data/total_conflicts"), Some(&json!(1)));
+        assert_eq!(coverage.pointer("/data/distinct_ips"), Some(&json!(1)));
+
         for path in [
             format!("{domains},{endpoints},{execution_endpoints},{name}"),
             format!("_data_stream/{dns_stream}"),
@@ -1471,11 +1668,12 @@ mod tests {
         let ok = json!({
             "errors": false,
             "items": [
-                {"update": {"status": 200}},
+                {"update": {"status": 200, "result": "updated"}},
+                {"update": {"status": 200, "result": "noop"}},
                 {"update": {"status": 404, "error": {"type": "document_missing_exception"}}}
             ]
         });
-        assert!(check_bulk_update_response(&ok, 2).is_ok());
+        assert_eq!(check_bulk_update_response(&ok, 3).unwrap(), 1);
 
         let blocked = json!({
             "errors": true,
@@ -1495,7 +1693,7 @@ mod tests {
         let err = check_bulk_update_response(&blocked, 2).unwrap_err();
         assert!(err.contains("429"));
         assert!(err.contains("cluster_block_exception"));
-        assert!(check_bulk_update_response(&ok, 3).is_err());
+        assert!(check_bulk_update_response(&ok, 4).is_err());
         assert!(check_bulk_update_response(
             &json!({"items": [{"update": {"status": 404, "error": {"type": "index_not_found_exception"}}}]}),
             1,
@@ -1504,7 +1702,6 @@ mod tests {
 
     #[test]
     fn filter_query_applies_time_range_for_endpoints_and_domains() {
-        let matcher = CdnMatcher::builtin();
         let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1512,16 +1709,11 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
 
-        let all_no_range = build_filter_query(&[RebuildSelector::All], false, None, None, &matcher);
+        let all_no_range = build_filter_query(&[RebuildSelector::All], false, None, None);
         assert_eq!(all_no_range, json!({"match_all": {}}));
 
-        let endpoint_query = build_filter_query(
-            &[RebuildSelector::All],
-            false,
-            Some(start),
-            Some(end),
-            &matcher,
-        );
+        let endpoint_query =
+            build_filter_query(&[RebuildSelector::All], false, Some(start), Some(end));
         assert_eq!(
             endpoint_query,
             json!({
@@ -1538,13 +1730,8 @@ mod tests {
             })
         );
 
-        let domain_query = build_filter_query(
-            &[RebuildSelector::All],
-            true,
-            Some(start),
-            Some(end),
-            &matcher,
-        );
+        let domain_query =
+            build_filter_query(&[RebuildSelector::All], true, Some(start), Some(end));
         assert_eq!(
             domain_query,
             json!({
@@ -1577,10 +1764,7 @@ mod tests {
         assert!(!endpoint_chunks.is_empty());
         let endpoint_serialized = json!(endpoint_chunks).to_string();
         assert!(!endpoint_serialized.contains("match_all"));
-        assert!(
-            !endpoint_serialized.contains(r#""exists":{"field":"tls_names"}"#),
-            "should use targeted tls_names wildcards instead of scanning all HTTPS endpoints"
-        );
+        assert!(endpoint_serialized.contains(r#""exists":{"field":"tls_names"}"#));
         assert!(endpoint_serialized.contains(r#""cdn.is_cdn":true"#));
         assert!(endpoint_serialized.contains(r#""asn_number""#));
         assert!(endpoint_serialized.contains(r#""last_seen""#));
@@ -1595,11 +1779,10 @@ mod tests {
         assert!(domain_serialized.contains(r#""last_seen_at""#));
         assert!(domain_serialized.contains(r#""last_resolved_at""#));
 
-        // Incremental TlsName selector also avoids exists(tls_names) full-scan.
-        let tls_query =
-            build_filter_query(&[RebuildSelector::TlsName], false, None, None, &matcher);
+        // Both paths accept raw SANs with trailing dots or whitespace.
+        let tls_query = build_filter_query(&[RebuildSelector::TlsName], false, None, None);
         let tls_serialized = tls_query.to_string();
-        assert!(!tls_serialized.contains(r#""exists":{"field":"tls_names"}"#));
+        assert!(tls_serialized.contains(r#""exists":{"field":"tls_names"}"#));
         assert!(tls_serialized.contains(r#""cdn.signals":"tls_name""#));
 
         // Bounded chunking when matcher has > SELECTORS_PER_QUERY CIDRs.
@@ -1621,13 +1804,50 @@ mod tests {
             CdnMatcher::compile(&crate::cdn::matcher::builtin_providers(), &rules, 1, 2);
         let big_chunks = build_all_candidate_chunks(&big_matcher, false, None, None);
         assert!(big_chunks.len() >= 2);
-        for chunk in &big_chunks {
+        for (index, chunk) in big_chunks.iter().enumerate() {
             let clauses = chunk
                 .pointer("/bool/filter/0/bool/should")
                 .and_then(Value::as_array)
                 .unwrap();
             assert!(clauses.len() <= SELECTORS_PER_QUERY);
+            if index > 0 {
+                assert_eq!(
+                    chunk.pointer("/bool/must_not/0"),
+                    big_chunks[0].pointer("/bool/filter/0")
+                );
+            }
+            assert!(query_leaves(chunk) <= MAX_CANDIDATE_QUERY_LEAVES);
         }
+    }
+
+    #[test]
+    fn cursor_keeps_progress_only_for_the_same_candidate_plan() {
+        let matcher = CdnMatcher::builtin();
+        let mut cursor = Cursor {
+            offset: 2,
+            after: Some(json!([500])),
+            pit: Some("legacy-pit".into()),
+            chunk_visited: 500,
+            prior_chunks_visited: 1000,
+            chunk_total: Some(2000),
+            ..Cursor::default()
+        };
+        assert_eq!(cursor.use_matcher(&matcher).as_deref(), Some("legacy-pit"));
+        assert_eq!(cursor.visited(), 0);
+        cursor.offset = 1;
+        cursor.after = Some(json!([5]));
+        cursor.pit = Some("current-pit".into());
+        cursor.chunk_visited = 5;
+        assert!(cursor.use_matcher(&matcher).is_none());
+        assert_eq!(cursor.visited(), 5);
+        assert_eq!(cursor.after, Some(json!([5])));
+        let updated =
+            CdnMatcher::compile(&[], &[], matcher.range_revision, matcher.rule_revision + 1);
+        assert_eq!(cursor.use_matcher(&updated).as_deref(), Some("current-pit"));
+        assert_eq!(cursor.offset, 0);
+        assert_eq!(cursor.visited(), 0);
+        assert_eq!(cursor.estimated_total(), None);
+        assert!(cursor.after.is_none());
     }
 
     #[test]

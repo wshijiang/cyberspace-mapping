@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-pub(crate) const RULESET_REVISION: i64 = 10;
-pub(crate) const RULESET_VERSION: &str = "2026-12-19.10";
+pub(crate) const RULESET_REVISION: i64 = 11;
+pub(crate) const RULESET_VERSION: &str = "2026-12-21.11";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;

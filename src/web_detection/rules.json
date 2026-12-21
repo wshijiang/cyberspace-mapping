@@ -1369,7 +1369,7 @@
       {
         "source": "header",
         "field": "via",
-        "pattern": "(?i)cloudfront"
+        "pattern": "(?i)(?:^|,)[ \\t]*[0-9]+(?:\\.[0-9]+)?[ \\t]+[a-z0-9-]+\\.cloudfront\\.net[ \\t]+\\(cloudfront\\)[ \\t]*(?:,|$)"
       },
       {
         "source": "header_name",

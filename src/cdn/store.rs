@@ -37,6 +37,9 @@ pub(crate) struct CdnRebuildStatus {
     pub written: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_total: Option<i64>,
+    pub legacy_visited: i64,
     pub pending_jobs: i64,
     pub completed_jobs: i64,
     pub total_jobs: i64,
@@ -63,6 +66,8 @@ impl CdnRebuildStatus {
             visited: 0,
             written: 0,
             estimated_total: None,
+            legacy_total: None,
+            legacy_visited: 0,
             pending_jobs: 0,
             completed_jobs: 0,
             total_jobs: 0,
@@ -1205,17 +1210,32 @@ pub(crate) async fn enqueue_full_rebuild_with_range(
     start_at: Option<DateTime<Utc>>,
     end_at: Option<DateTime<Utc>>,
 ) -> Result<bool, String> {
+    enqueue_manual_rebuild(pool, RebuildSelector::All, start_at, end_at).await
+}
+
+pub(crate) async fn enqueue_web_cdn_backfill(pool: &Pool) -> Result<bool, String> {
+    enqueue_manual_rebuild(pool, RebuildSelector::MissingWebCdn, None, None).await
+}
+
+async fn enqueue_manual_rebuild(
+    pool: &Pool,
+    selector: RebuildSelector,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Result<bool, String> {
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
     let tx = client.transaction().await.map_err(|e| e.to_string())?;
     let revision = locked_revision(&tx).await?;
-    let selectors = [RebuildSelector::All];
+    let full = selector == RebuildSelector::All;
+    let selectors = [selector];
     let pending: bool = tx
         .query_one(
             "SELECT EXISTS (
                 SELECT 1 FROM cdn_revision_job
-                WHERE NOT done AND failed_at IS NULL AND cancelled_at IS NULL AND selectors = $1
+                WHERE NOT done AND failed_at IS NULL AND cancelled_at IS NULL
+                  AND (selectors = $1 OR ($2 AND selectors = $3 AND start_at IS NULL AND end_at IS NULL))
             )",
-            &[&json!(selectors)],
+            &[&json!(selectors), &!full, &json!([RebuildSelector::All])],
         )
         .await
         .map_err(|error| error.to_string())?
@@ -1226,8 +1246,8 @@ pub(crate) async fn enqueue_full_rebuild_with_range(
     tx.execute(
         "UPDATE cdn_revision_job
          SET cancelled_at = clock_timestamp(), updated_at = clock_timestamp()
-         WHERE failed_at IS NOT NULL AND cancelled_at IS NULL",
-        &[],
+         WHERE failed_at IS NOT NULL AND cancelled_at IS NULL AND ($1 OR selectors = $2)",
+        &[&full, &json!(selectors)],
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -1242,16 +1262,18 @@ pub(crate) async fn enqueue_full_rebuild_with_range(
         end_at,
     )
     .await?;
-    insert_job(
-        &tx,
-        revision,
-        "domain_asset",
-        &selectors,
-        batch_id,
-        start_at,
-        end_at,
-    )
-    .await?;
+    if full {
+        insert_job(
+            &tx,
+            revision,
+            "domain_asset",
+            &selectors,
+            batch_id,
+            start_at,
+            end_at,
+        )
+        .await?;
+    }
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(true)
 }
@@ -1265,6 +1287,8 @@ struct RebuildJobSnapshot {
     cursor_total_chunks: Option<usize>,
     cursor_chunk_visited: i64,
     cursor_chunk_total: Option<i64>,
+    legacy_total: Option<i64>,
+    legacy_visited: i64,
     done: bool,
     visited: i64,
     written: i64,
@@ -1301,13 +1325,26 @@ fn job_snapshot_from_row(row: &tokio_postgres::Row) -> RebuildJobSnapshot {
         .as_ref()
         .and_then(|v| v.get("chunk_total").and_then(Value::as_i64));
     RebuildJobSnapshot {
-        revision: row.get("revision"),
+        revision: cursor_val
+            .as_ref()
+            .and_then(|value| value.pointer("/plan/rule_revision"))
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| row.get("revision")),
         target: row.get("target"),
         selectors,
         cursor_offset,
         cursor_total_chunks,
         cursor_chunk_visited,
         cursor_chunk_total,
+        legacy_total: cursor_val
+            .as_ref()
+            .and_then(|value| value.get("legacy_total"))
+            .and_then(Value::as_i64),
+        legacy_visited: cursor_val
+            .as_ref()
+            .and_then(|value| value.get("legacy_visited"))
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
         done: row.get("done"),
         visited: row.get("visited_count"),
         written: row.get("written_count"),
@@ -1335,6 +1372,8 @@ fn summarize_rebuild_cohort(
     let mut written = 0_i64;
     let mut estimated_total_sum = 0_i64;
     let mut has_estimated_total = false;
+    let mut legacy_total = None::<i64>;
+    let mut legacy_visited = 0_i64;
     let mut max_revision = None::<i64>;
     let mut requested_at = None::<DateTime<Utc>>;
     let mut updated_at = None::<DateTime<Utc>>;
@@ -1344,6 +1383,7 @@ fn summarize_rebuild_cohort(
     let mut max_attempts = 0_i32;
     let mut last_error = None::<String>;
     let mut is_full = false;
+    let mut is_web_backfill = false;
     let mut target_set = BTreeSet::new();
 
     let mut unweighted_sum = 0.0_f64;
@@ -1355,6 +1395,10 @@ fn summarize_rebuild_cohort(
     for job in cohort {
         visited = visited.saturating_add(job.visited);
         written = written.saturating_add(job.written);
+        legacy_visited = legacy_visited.saturating_add(job.legacy_visited);
+        if let Some(total) = job.legacy_total {
+            legacy_total = Some(legacy_total.unwrap_or_default().saturating_add(total));
+        }
         if let Some(est) = job.estimated_total {
             estimated_total_sum = estimated_total_sum.saturating_add(est);
             has_estimated_total = true;
@@ -1384,6 +1428,7 @@ fn summarize_rebuild_cohort(
         {
             is_full = true;
         }
+        is_web_backfill |= job.selectors.contains(&RebuildSelector::MissingWebCdn);
         target_set.insert(job.target.clone());
 
         let job_fraction = if job.done && job.failed_at.is_none() {
@@ -1475,6 +1520,8 @@ fn summarize_rebuild_cohort(
         } else {
             "all"
         }
+    } else if is_web_backfill {
+        "web_backfill"
     } else {
         "incremental"
     };
@@ -1493,6 +1540,8 @@ fn summarize_rebuild_cohort(
         progress_percent,
         visited,
         written,
+        legacy_total,
+        legacy_visited,
         estimated_total: has_estimated_total.then_some(estimated_total_sum),
         pending_jobs,
         completed_jobs,
@@ -1634,6 +1683,7 @@ pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
 
     let mut is_full = cancelled_rows.is_empty();
+    let mut restart_web_backfill = false;
     let mut start_at = None::<DateTime<Utc>>;
     let mut end_at = None::<DateTime<Utc>>;
     let mut endpoint_selectors = BTreeSet::new();
@@ -1648,7 +1698,7 @@ pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
         if let Some(et) = row_end {
             end_at = Some(end_at.map_or(et, |t| t.max(et)));
         }
-        let selectors: Vec<RebuildSelector> = row
+        let mut selectors: Vec<RebuildSelector> = row
             .get::<_, Option<Value>>("selectors")
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
@@ -1656,6 +1706,14 @@ pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
             is_full = true;
             continue;
         }
+        selectors.retain(|selector| {
+            if *selector == RebuildSelector::MissingWebCdn {
+                restart_web_backfill = true;
+                false
+            } else {
+                true
+            }
+        });
         if target == "domain_asset" {
             domain_selectors.extend(selectors);
         } else {
@@ -1707,6 +1765,18 @@ pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
             batch_id,
             start_at,
             end_at,
+        )
+        .await?;
+    }
+    if restart_web_backfill && (!is_full || start_at.is_some() || end_at.is_some()) {
+        insert_job(
+            &tx,
+            revision,
+            "current_endpoint",
+            &[RebuildSelector::MissingWebCdn],
+            Uuid::new_v4(),
+            None,
+            None,
         )
         .await?;
     }
@@ -1953,6 +2023,8 @@ mod tests {
             cursor_total_chunks: None,
             cursor_chunk_visited: 0,
             cursor_chunk_total: None,
+            legacy_total: None,
+            legacy_visited: 0,
             done,
             visited,
             written,

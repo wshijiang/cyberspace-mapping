@@ -88,6 +88,7 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
 #[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 enum RebuildScope {
     All,
+    WebBackfill,
     Range {
         start_date: NaiveDate,
         end_date: NaiveDate,
@@ -120,8 +121,9 @@ async fn rebuild(
             Err(_) => return bad_request("无效的重算时间范围参数"),
         }
     };
-    let (start_at, end_at) = match scope {
-        RebuildScope::All => (None, None),
+    let (scope_name, start_at, end_at) = match scope {
+        RebuildScope::All => ("all", None, None),
+        RebuildScope::WebBackfill => ("web_backfill", None, None),
         RebuildScope::Range {
             start_date,
             end_date,
@@ -142,12 +144,17 @@ async fn rebuild(
                 return internal_error("invalid configured timezone");
             };
             match crate::system_time::calendar_date_range(start_date, end_date, zone, Utc::now()) {
-                Ok((start, end)) => (Some(start), Some(end)),
+                Ok((start, end)) => ("range", Some(start), Some(end)),
                 Err(message) => return bad_request(message),
             }
         }
     };
-    match store::enqueue_full_rebuild_with_range(&pool, start_at, end_at).await {
+    let enqueue = if scope_name == "web_backfill" {
+        store::enqueue_web_cdn_backfill(&pool).await
+    } else {
+        store::enqueue_full_rebuild_with_range(&pool, start_at, end_at).await
+    };
+    match enqueue {
         Ok(true) => {
             audit_config(
                 &pool,
@@ -156,7 +163,7 @@ async fn rebuild(
                 "cdn.rebuild",
                 "all",
                 json!({
-                    "scope": if start_at.is_some() { "range" } else { "all" },
+                    "scope": scope_name,
                     "start_at": start_at,
                     "end_at": end_at,
                 }),
@@ -778,44 +785,70 @@ async fn coverage(es: web::Data<ElasticsearchService>, user: UserBaseI) -> HttpR
         return resp;
     }
     if !es.enabled() {
-        return HttpResponse::Ok().json(json!({
-            "success": true,
-            "data": {"conflicts": [], "uncovered_asns": []}
-        }));
+        return coverage_response(&serde_json::Value::Null);
     }
     let index = es.current_endpoint_index_name();
-    let query = json!({
-        "size": 0,
-        "track_total_hits": true,
-        "query": {"term": {"cdn.conflict": true}},
-        "aggs": {
-            "by_provider": {"terms": {"field": "cdn.provider", "size": 20}},
-            "by_asn": {"terms": {"field": "asn", "size": 20}}
-        }
-    });
-    match es.raw_search(&index, &query).await {
-        Ok(resp) => {
-            let total = resp
-                .pointer("/hits/total/value")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let buckets = |ptr: &str| -> Vec<serde_json::Value> {
-                resp.pointer(ptr)
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            HttpResponse::Ok().json(json!({
-                "success": true,
-                "data": {
-                    "total_conflicts": total,
-                    "conflicts": buckets("/aggregations/by_provider/buckets"),
-                    "uncovered_asns": buckets("/aggregations/by_asn/buckets")
-                }
-            }))
-        }
+    match es.raw_search(&index, &coverage_query()).await {
+        Ok(resp) => match crate::elasticsearch::validate_scan_search_response(&resp) {
+            Ok(()) => coverage_response(&resp),
+            Err(error) => internal_error(error),
+        },
         Err(e) => internal_error(e),
     }
+}
+
+fn coverage_query() -> serde_json::Value {
+    let review = json!({"bool": {
+        "filter": [{"term": {"cdn.conflict": true}}],
+        "must_not": [{"term": {"cdn.status": "expired"}}]
+    }});
+    let web_backfill = super::rebuild::missing_web_cdn_query();
+    let ips = json!({"cardinality": {"field": "ip"}});
+    let by = |field| {
+        json!({
+            "terms": {"field": field, "size": 20},
+            "aggs": {"distinct_ips": ips},
+        })
+    };
+    json!({
+        "size": 0,
+        "track_total_hits": false,
+        "query": {"bool": {"should": [review, web_backfill], "minimum_should_match": 1}},
+        "aggs": {
+            "response_only": {
+                "filter": review,
+                "aggs": {
+                    "distinct_ips": ips,
+                    "by_provider": by("cdn.provider"),
+                    "by_asn": by("asn"),
+                },
+            },
+            "web_backfill": {"filter": web_backfill}
+        }
+    })
+}
+
+fn coverage_response(resp: &serde_json::Value) -> HttpResponse {
+    use serde_json::Value;
+    let count = |ptr| resp.pointer(ptr).and_then(Value::as_u64).unwrap_or(0);
+    let buckets = |ptr| {
+        resp.pointer(ptr)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    let asns = buckets("/aggregations/response_only/by_asn/buckets");
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": {
+            "total_conflicts": count("/aggregations/response_only/doc_count"),
+            "distinct_ips": count("/aggregations/response_only/distinct_ips/value"),
+            "conflicts": buckets("/aggregations/response_only/by_provider/buckets"),
+            "response_only_asns": asns,
+            "uncovered_asns": asns,
+            "web_backfill_candidates": count("/aggregations/web_backfill/doc_count")
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -866,7 +899,7 @@ mod tests {
         assert!(cos_res.is_cdn);
         assert_eq!(cos_res.provider.as_deref(), Some("tencent_cos"));
 
-        let cf_headers = parse_lookup_headers(Some("cf-ray: 123456-SIN"));
+        let cf_headers = parse_lookup_headers(Some("cf-ray: 1234567890abcdef-SIN"));
         let cf_web = synthetic_web_from_headers(&cf_headers, 1_000);
         let cf_res = infer_endpoint(
             &EndpointInput {
@@ -884,5 +917,76 @@ mod tests {
         );
         assert!(cf_res.is_cdn);
         assert_eq!(cf_res.provider.as_deref(), Some("cloudflare"));
+    }
+
+    #[test]
+    fn response_markers_distinguish_standalone_and_corroborated_headers() {
+        let matcher = super::super::CdnMatcher::builtin();
+        for (headers, provider, status) in [
+            ("Server:cloudflare", "cloudflare", "suspected"),
+            ("Cf-Cache-Status:HIT", "cloudflare", "suspected"),
+            ("Cf-Ray:0123456789abcdef-SIN", "cloudflare", "likely"),
+            ("X-Amz-Cf-Id:example", "cloudfront", "suspected"),
+            (
+                "X-Amz-Cf-Id:example;X-Amz-Cf-Pop:SIN50-P1",
+                "cloudfront",
+                "likely",
+            ),
+            (
+                "X-Amz-Cf-Id:;X-Amz-Cf-Pop:SIN50-P1",
+                "cloudfront",
+                "suspected",
+            ),
+            (
+                "Via:1.1 example.cloudfront.net (CloudFront)",
+                "cloudfront",
+                "likely",
+            ),
+            (
+                "Via:1.1 example.cloudfront.net.invalid (CloudFront)",
+                "",
+                "none",
+            ),
+        ] {
+            let headers = parse_lookup_headers(Some(headers));
+            let web = synthetic_web_from_headers(&headers, 1);
+            let result = infer_endpoint(
+                &EndpointInput {
+                    ip: Some("203.0.113.10".parse().unwrap()),
+                    asn: None,
+                    tls_names: &[],
+                    tls_issuer: None,
+                    tls_default_cert: None,
+                    http_headers: &headers,
+                    web: web.as_ref(),
+                    ip_reverse_hint: None,
+                    evaluated_at: 1,
+                },
+                &matcher,
+            );
+            assert_eq!(
+                result.provider.as_deref().unwrap_or(""),
+                provider,
+                "{headers:?}"
+            );
+            assert_eq!(result.status.as_str(), status, "{headers:?}");
+        }
+    }
+
+    #[test]
+    fn coverage_excludes_expired_and_reuses_the_backfill_candidate_query() {
+        let query = coverage_query();
+        assert_eq!(
+            query.pointer("/aggs/response_only/filter/bool/must_not/0/term/cdn.status"),
+            Some(&json!("expired"))
+        );
+        assert_eq!(
+            query.pointer("/aggs/response_only/aggs/by_asn/aggs/distinct_ips/cardinality/field"),
+            Some(&json!("ip"))
+        );
+        assert_eq!(
+            query.pointer("/aggs/web_backfill/filter"),
+            Some(&crate::cdn::rebuild::missing_web_cdn_query())
+        );
     }
 }

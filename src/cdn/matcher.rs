@@ -48,6 +48,7 @@ pub(crate) enum RebuildSelector {
     TlsName,
     TlsIssuer,
     Web,
+    MissingWebCdn,
     All,
 }
 
@@ -749,26 +750,12 @@ impl CdnMatcher {
         patterns.into_iter().collect()
     }
 
-    pub(crate) fn active_tls_name_patterns(&self) -> Vec<String> {
-        let mut patterns = BTreeSet::new();
-        for key in self.tls_name_map.keys() {
-            patterns.insert(key.to_string());
-        }
-        for pat in &self.tls_name_wildcards {
-            patterns.insert(pat.pattern.to_string());
-        }
-        patterns.into_iter().collect()
+    pub(crate) fn has_tls_name_rules(&self) -> bool {
+        !self.tls_name_map.is_empty() || !self.tls_name_wildcards.is_empty()
     }
 
-    pub(crate) fn active_tls_issuer_patterns(&self) -> Vec<&str> {
-        let mut patterns: Vec<&str> = self
-            .tls_issuer_patterns
-            .iter()
-            .map(|(pat, _)| pat.as_ref())
-            .collect();
-        patterns.sort_unstable();
-        patterns.dedup();
-        patterns
+    pub(crate) fn has_tls_issuer_rules(&self) -> bool {
+        !self.tls_issuer_patterns.is_empty()
     }
 
     pub(crate) fn active_header_names(&self) -> Vec<&str> {
