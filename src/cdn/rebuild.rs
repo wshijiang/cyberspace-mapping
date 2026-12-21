@@ -52,6 +52,9 @@ struct Cursor {
     after: Option<Value>,
     pit: Option<String>,
     total_chunks: Option<usize>,
+    chunk_visited: i64,
+    chunk_total: Option<i64>,
+    prior_chunks_visited: i64,
 }
 
 struct RebuildJob {
@@ -172,6 +175,8 @@ pub(crate) async fn process_one_tick(
                 es.close_cdn_rebuild_pit(&pit).await;
             }
             cursor.after = None;
+            cursor.chunk_visited = 0;
+            cursor.chunk_total = None;
             let cursor_json = json!(cursor);
             let trimmed: String = error.chars().take(1000).collect();
             client
@@ -705,11 +710,6 @@ async fn rebuild_tick(
     let source_fields = rebuild_source_fields(domains);
     let now = Utc::now().timestamp_millis();
     let started = Instant::now();
-    let single_chunk = if is_all {
-        all_chunks.len() == 1
-    } else {
-        job.selectors.len() <= SELECTORS_PER_QUERY
-    };
     let empty_hits = Vec::new();
     let mut pit_retries = 0_u8;
 
@@ -730,8 +730,10 @@ async fn rebuild_tick(
         if cursor.pit.is_none() {
             cursor.pit = Some(es.open_cdn_rebuild_pit(&index).await?);
             cursor.after = None;
+            cursor.chunk_visited = 0;
+            cursor.chunk_total = None;
         }
-        let track_total = single_chunk && cursor.after.is_none() && estimated_total.is_none();
+        let track_total = cursor.chunk_total.is_none();
         let mut body = json!({
             "size": PAGE_SIZE,
             "track_total_hits": track_total,
@@ -752,6 +754,8 @@ async fn rebuild_tick(
                 pit_retries += 1;
                 cursor.pit = None;
                 cursor.after = None;
+                cursor.chunk_visited = 0;
+                cursor.chunk_total = None;
                 continue;
             }
             Err(error) => return Err(error),
@@ -765,7 +769,8 @@ async fn rebuild_tick(
                 .and_then(Value::as_u64)
                 .and_then(|v| i64::try_from(v).ok())
         {
-            *estimated_total = Some(total);
+            cursor.chunk_total = Some(total);
+            *estimated_total = Some(cursor.prior_chunks_visited.saturating_add(total));
         }
         let hits = response
             .pointer("/hits/hits")
@@ -841,10 +846,18 @@ async fn rebuild_tick(
         }
         *visited += hits.len();
         *written += count;
+        cursor.chunk_visited = cursor
+            .chunk_visited
+            .saturating_add(i64::try_from(hits.len()).unwrap_or(i64::MAX));
         if hits.len() < PAGE_SIZE {
             if let Some(pit) = cursor.pit.take() {
                 es.close_cdn_rebuild_pit(&pit).await;
             }
+            cursor.prior_chunks_visited = cursor
+                .prior_chunks_visited
+                .saturating_add(cursor.chunk_visited);
+            cursor.chunk_visited = 0;
+            cursor.chunk_total = None;
             cursor.offset = next_offset;
             cursor.after = None;
             if cursor.offset >= total_units {

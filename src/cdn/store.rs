@@ -1263,6 +1263,8 @@ struct RebuildJobSnapshot {
     selectors: Vec<RebuildSelector>,
     cursor_offset: usize,
     cursor_total_chunks: Option<usize>,
+    cursor_chunk_visited: i64,
+    cursor_chunk_total: Option<i64>,
     done: bool,
     visited: i64,
     written: i64,
@@ -1291,12 +1293,21 @@ fn job_snapshot_from_row(row: &tokio_postgres::Row) -> RebuildJobSnapshot {
         .as_ref()
         .and_then(|v| v.get("total_chunks").and_then(Value::as_u64))
         .and_then(|v| usize::try_from(v).ok());
+    let cursor_chunk_visited = cursor_val
+        .as_ref()
+        .and_then(|v| v.get("chunk_visited").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let cursor_chunk_total = cursor_val
+        .as_ref()
+        .and_then(|v| v.get("chunk_total").and_then(Value::as_i64));
     RebuildJobSnapshot {
         revision: row.get("revision"),
         target: row.get("target"),
         selectors,
         cursor_offset,
         cursor_total_chunks,
+        cursor_chunk_visited,
+        cursor_chunk_total,
         done: row.get("done"),
         visited: row.get("visited_count"),
         written: row.get("written_count"),
@@ -1335,7 +1346,10 @@ fn summarize_rebuild_cohort(
     let mut is_full = false;
     let mut target_set = BTreeSet::new();
 
-    let mut fraction_sum = 0.0_f64;
+    let mut unweighted_sum = 0.0_f64;
+    let mut weighted_done = 0.0_f64;
+    let mut weighted_total = 0.0_f64;
+    let mut all_have_weight = true;
     let mut has_known_fraction = false;
 
     for job in cohort {
@@ -1372,36 +1386,76 @@ fn summarize_rebuild_cohort(
         }
         target_set.insert(job.target.clone());
 
-        if job.done && job.failed_at.is_none() {
+        let job_fraction = if job.done && job.failed_at.is_none() {
             completed_jobs += 1;
-            fraction_sum += 1.0;
             has_known_fraction = true;
+            1.0
         } else {
             if !job.done {
                 pending_jobs += 1;
             }
-            if let Some(est) = job.estimated_total {
-                has_known_fraction = true;
-                if est > 0 {
-                    fraction_sum += (job.visited as f64 / est as f64).clamp(0.0, 0.99);
-                } else {
-                    fraction_sum += 0.99;
-                }
-            } else if let Some(total_chunks) = job.cursor_total_chunks
+            if let Some(total_chunks) = job.cursor_total_chunks
                 && total_chunks > 1
             {
+                let chunk_visited = if job.cursor_chunk_visited > 0 {
+                    job.cursor_chunk_visited
+                } else if job.cursor_offset == 0 {
+                    job.visited
+                } else {
+                    0
+                };
+                if let Some(chunk_total) = job.cursor_chunk_total {
+                    has_known_fraction = true;
+                    let intra = if chunk_total > 0 {
+                        (chunk_visited as f64 / chunk_total as f64).clamp(0.0, 0.99)
+                    } else {
+                        0.99
+                    };
+                    ((job.cursor_offset as f64 + intra) / total_chunks as f64).clamp(0.0, 0.99)
+                } else if job.cursor_offset > 0 {
+                    has_known_fraction = true;
+                    (job.cursor_offset as f64 / total_chunks as f64).clamp(0.0, 0.99)
+                } else {
+                    0.0
+                }
+            } else if let Some(est) = job.estimated_total {
                 has_known_fraction = true;
-                fraction_sum += (job.cursor_offset as f64 / total_chunks as f64).clamp(0.0, 0.99);
+                if est > 0 {
+                    (job.visited as f64 / est as f64).clamp(0.0, 0.99)
+                } else {
+                    0.99
+                }
             } else if job.selectors.len() > SELECTORS_PER_QUERY {
                 has_known_fraction = true;
-                fraction_sum +=
-                    (job.cursor_offset as f64 / job.selectors.len() as f64).clamp(0.0, 0.99);
+                (job.cursor_offset as f64 / job.selectors.len() as f64).clamp(0.0, 0.99)
+            } else {
+                0.0
             }
+        };
+        unweighted_sum += job_fraction;
+
+        let job_weight = if job.done && job.failed_at.is_none() {
+            Some(job.estimated_total.unwrap_or(job.visited).max(0) as f64)
+        } else {
+            job.estimated_total
+                .or(job.cursor_chunk_total)
+                .map(|v| v.max(0) as f64)
+        };
+        if let Some(w) = job_weight {
+            weighted_total += w;
+            weighted_done += w * job_fraction;
+        } else {
+            all_have_weight = false;
         }
     }
 
     let progress_percent = if has_known_fraction && total_jobs > 0 {
-        let pct = ((fraction_sum / total_jobs as f64) * 100.0).round() as i64;
+        let ratio = if all_have_weight && weighted_total > 0.0 {
+            weighted_done / weighted_total
+        } else {
+            unweighted_sum / total_jobs as f64
+        };
+        let pct = (ratio * 100.0).round() as i64;
         Some(pct.clamp(0, 99) as u8)
     } else {
         None
@@ -1897,6 +1951,8 @@ mod tests {
             selectors: vec![RebuildSelector::All],
             cursor_offset: 0,
             cursor_total_chunks: None,
+            cursor_chunk_visited: 0,
+            cursor_chunk_total: None,
             done,
             visited,
             written,
@@ -1967,5 +2023,24 @@ mod tests {
         assert!(!failed.active);
         assert_eq!(failed.failed_at, Some(now));
         assert_eq!(failed.progress_percent, Some(20));
+
+        // Multi-chunk job with an empty completed sibling should reflect intra-chunk progress
+        // instead of stalling at 50%.
+        let mut big_endpoint = make(
+            "current_endpoint",
+            false,
+            3_000_000,
+            2_900_000,
+            Some(4_000_000),
+            0,
+            None,
+            None,
+        );
+        big_endpoint.cursor_total_chunks = Some(2);
+        big_endpoint.cursor_chunk_visited = 3_000_000;
+        big_endpoint.cursor_chunk_total = Some(4_000_000);
+        let empty_domains = make("domain_asset", true, 0, 0, Some(0), 0, None, None);
+        let multi = summarize_rebuild_cohort(&[empty_domains, big_endpoint], false, None);
+        assert_eq!(multi.progress_percent, Some(38));
     }
 }
