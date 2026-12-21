@@ -63,6 +63,7 @@ nav:
       - 技术栈识别: WEB_DETECTION.md
       - 技术栈目录: WEB_TECHNOLOGY_CATALOG.md
       - 技术标签图标: https://docs.abdc.world/w/WEB_TECHNOLOGY_ICONS/
+      - CDN 识别: CDN_IDENTIFICATION_DOCS.md
       - 资产搜索: SEARCH_SYNTAX.md
       - 数据导入: DATA_IMPORT.md
       - 数据导出: DATA_EXPORT.md
