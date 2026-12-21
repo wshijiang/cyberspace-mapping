@@ -1179,21 +1179,37 @@ impl ElasticsearchService {
         .await
     }
 
-    pub(crate) async fn cdn_rebuild_search(
-        &self,
-        index: &str,
-        body: &Value,
-    ) -> Result<Value, String> {
+    pub(crate) async fn open_cdn_rebuild_pit(&self, index: &str) -> Result<String, String> {
         let result = self
             .send_json_request(
                 ElasticsearchOperation::AssetSearch,
                 Method::POST,
-                &format!("/{index}/_search?allow_partial_search_results=false"),
+                &format!("/{index}/_pit?keep_alive=5m&allow_partial_search_results=false"),
+                |request| request,
+            )
+            .await?;
+        result
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "CDN rebuild PIT missing id".to_owned())
+    }
+
+    pub(crate) async fn cdn_rebuild_pit_search(&self, body: &Value) -> Result<Value, String> {
+        let result = self
+            .send_json_request(
+                ElasticsearchOperation::AssetSearch,
+                Method::POST,
+                "/_search?allow_partial_search_results=false&filter_path=pit_id,timed_out,_shards.failed,hits.total.value,hits.hits._id,hits.hits._seq_no,hits.hits._primary_term,hits.hits._source,hits.hits.sort",
                 |request| request.json(body),
             )
             .await?;
         validate_scan_search_response(&result)?;
         Ok(result)
+    }
+
+    pub(crate) async fn close_cdn_rebuild_pit(&self, id: &str) {
+        self.close_analytics_pit(id).await;
     }
 
     pub(crate) async fn raw_bulk(&self, body: &str) -> Result<Value, String> {

@@ -70,6 +70,7 @@ pub(crate) struct CdnMatcher {
     wildcard_headers: Vec<usize>,
     dedicated_cidrs_v4: Vec<Ipv4Net>,
     dedicated_cidrs_v6: Vec<Ipv6Net>,
+    active_cidrs: Vec<String>,
     rebuild_rules: HashMap<(CdnSignal, String), Vec<usize>>,
     shared_roots: BTreeSet<String>,
 }
@@ -385,6 +386,7 @@ impl CdnMatcher {
         let mut wildcard_headers = Vec::new();
         let mut dedicated_cidrs_v4: Vec<Ipv4Net> = Vec::new();
         let mut dedicated_cidrs_v6: Vec<Ipv6Net> = Vec::new();
+        let mut all_cidrs: Vec<IpNet> = Vec::new();
         let mut rebuild_rules: HashMap<(CdnSignal, String), Vec<usize>> = HashMap::new();
         let mut shared_roots: BTreeSet<String> = BTreeSet::new();
 
@@ -424,8 +426,10 @@ impl CdnMatcher {
                         let Ok(net) = IpNet::from_str(val.trim()) else {
                             continue;
                         };
-                        register(net.trunc().to_string());
-                        match net.trunc() {
+                        let trunc = net.trunc();
+                        all_cidrs.push(trunc);
+                        register(trunc.to_string());
+                        match trunc {
                             IpNet::V4(v4) => {
                                 raw_v4.push(RawRange {
                                     start: u32::from(v4.network()),
@@ -563,6 +567,10 @@ impl CdnMatcher {
         let ranges_v6 = build_disjoint_ranges(&mut raw_v6);
         dedicated_cidrs_v4 = Ipv4Net::aggregate(&dedicated_cidrs_v4);
         dedicated_cidrs_v6 = Ipv6Net::aggregate(&dedicated_cidrs_v6);
+        let active_cidrs = IpNet::aggregate(&all_cidrs)
+            .into_iter()
+            .map(|net| net.to_string())
+            .collect();
 
         Self {
             range_revision,
@@ -582,6 +590,7 @@ impl CdnMatcher {
             wildcard_headers,
             dedicated_cidrs_v4,
             dedicated_cidrs_v6,
+            active_cidrs,
             rebuild_rules,
             shared_roots,
         }
@@ -717,6 +726,72 @@ impl CdnMatcher {
 
     pub(crate) fn shared_infrastructure_roots(&self) -> &BTreeSet<String> {
         &self.shared_roots
+    }
+
+    pub(crate) fn active_cidrs(&self) -> &[String] {
+        &self.active_cidrs
+    }
+
+    pub(crate) fn active_asns(&self) -> Vec<u32> {
+        let mut asns: Vec<u32> = self.asn_map.keys().copied().collect();
+        asns.sort_unstable();
+        asns
+    }
+
+    pub(crate) fn active_cname_patterns(&self) -> Vec<String> {
+        let mut patterns = BTreeSet::new();
+        for key in self.suffix_map.keys() {
+            patterns.insert(key.to_string());
+        }
+        for pat in &self.wildcard_suffixes {
+            patterns.insert(pat.pattern.to_string());
+        }
+        patterns.into_iter().collect()
+    }
+
+    pub(crate) fn active_tls_name_patterns(&self) -> Vec<String> {
+        let mut patterns = BTreeSet::new();
+        for key in self.tls_name_map.keys() {
+            patterns.insert(key.to_string());
+        }
+        for pat in &self.tls_name_wildcards {
+            patterns.insert(pat.pattern.to_string());
+        }
+        patterns.into_iter().collect()
+    }
+
+    pub(crate) fn active_tls_issuer_patterns(&self) -> Vec<&str> {
+        let mut patterns: Vec<&str> = self
+            .tls_issuer_patterns
+            .iter()
+            .map(|(pat, _)| pat.as_ref())
+            .collect();
+        patterns.sort_unstable();
+        patterns.dedup();
+        patterns
+    }
+
+    pub(crate) fn active_header_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .exact_headers
+            .keys()
+            .map(Box::as_ref)
+            .chain(
+                self.wildcard_headers
+                    .iter()
+                    .map(|&idx| self.header_rules[idx].name_pattern.as_ref()),
+            )
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    pub(crate) fn has_input_key_rules(&self) -> bool {
+        !self.header_rules.is_empty()
+            || !self.tls_name_map.is_empty()
+            || !self.tls_name_wildcards.is_empty()
+            || !self.tls_issuer_patterns.is_empty()
     }
 
     pub(crate) fn changed_selectors(&self, other: &Self) -> BTreeSet<RebuildSelector> {

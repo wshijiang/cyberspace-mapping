@@ -1262,6 +1262,7 @@ struct RebuildJobSnapshot {
     target: String,
     selectors: Vec<RebuildSelector>,
     cursor_offset: usize,
+    cursor_total_chunks: Option<usize>,
     done: bool,
     visited: i64,
     written: i64,
@@ -1280,16 +1281,22 @@ fn job_snapshot_from_row(row: &tokio_postgres::Row) -> RebuildJobSnapshot {
         .get::<_, Option<Value>>("selectors")
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    let cursor_offset = row
-        .get::<_, Option<Value>>("cursor")
+    let cursor_val = row.get::<_, Option<Value>>("cursor");
+    let cursor_offset = cursor_val
+        .as_ref()
         .and_then(|v| v.get("offset").and_then(Value::as_u64))
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
+    let cursor_total_chunks = cursor_val
+        .as_ref()
+        .and_then(|v| v.get("total_chunks").and_then(Value::as_u64))
+        .and_then(|v| usize::try_from(v).ok());
     RebuildJobSnapshot {
         revision: row.get("revision"),
         target: row.get("target"),
         selectors,
         cursor_offset,
+        cursor_total_chunks,
         done: row.get("done"),
         visited: row.get("visited_count"),
         written: row.get("written_count"),
@@ -1380,6 +1387,11 @@ fn summarize_rebuild_cohort(
                 } else {
                     fraction_sum += 0.99;
                 }
+            } else if let Some(total_chunks) = job.cursor_total_chunks
+                && total_chunks > 1
+            {
+                has_known_fraction = true;
+                fraction_sum += (job.cursor_offset as f64 / total_chunks as f64).clamp(0.0, 0.99);
             } else if job.selectors.len() > SELECTORS_PER_QUERY {
                 has_known_fraction = true;
                 fraction_sum +=
@@ -1884,6 +1896,7 @@ mod tests {
             target: target.to_owned(),
             selectors: vec![RebuildSelector::All],
             cursor_offset: 0,
+            cursor_total_chunks: None,
             done,
             visited,
             written,

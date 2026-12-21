@@ -16,9 +16,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const SELECTORS_PER_QUERY: usize = 128;
-const PAGE_SIZE: usize = 128;
-const PAGES_PER_TICK: usize = 8;
-const TICK_BUDGET: Duration = Duration::from_secs(1);
+const PAGE_SIZE: usize = 512;
+const PAGES_PER_TICK: usize = 32;
+const TICK_BUDGET: Duration = Duration::from_secs(5);
 const LEASE_SECONDS: i64 = 120;
 // Leave time for checkpointing before another worker can claim a slow job.
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
@@ -29,9 +29,12 @@ const INPUTS_VERSION: &str = "v1";
 const LONG_HEADER: &str = "long_header";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct Cursor {
     offset: usize,
     after: Option<Value>,
+    pit: Option<String>,
+    total_chunks: Option<usize>,
 }
 
 struct RebuildJob {
@@ -102,9 +105,12 @@ pub(crate) async fn process_one_tick(
     let client = pool.get().await.map_err(|error| error.to_string())?;
     let visited_i64 = i64::try_from(visited).unwrap_or(i64::MAX);
     let written_i64 = i64::try_from(written).unwrap_or(i64::MAX);
-    let cursor = json!(cursor);
     match result {
         Ok(done) => {
+            if done && let Some(pit) = cursor.pit.take() {
+                es.close_cdn_rebuild_pit(&pit).await;
+            }
+            let cursor_json = json!(cursor);
             client
                 .execute(
                     "UPDATE cdn_revision_job
@@ -123,7 +129,7 @@ pub(crate) async fn process_one_tick(
                     &[
                         &job.id,
                         &job.token,
-                        &cursor,
+                        &cursor_json,
                         &done,
                         &visited_i64,
                         &written_i64,
@@ -144,6 +150,10 @@ pub(crate) async fn process_one_tick(
         Err(error) => {
             let next_attempts = job.attempts.saturating_add(1);
             let failed = next_attempts >= MAX_REBUILD_ATTEMPTS;
+            if failed && let Some(pit) = cursor.pit.take() {
+                es.close_cdn_rebuild_pit(&pit).await;
+            }
+            let cursor_json = json!(cursor);
             let trimmed: String = error.chars().take(1000).collect();
             client
                 .execute(
@@ -163,7 +173,7 @@ pub(crate) async fn process_one_tick(
                     &[
                         &job.id,
                         &job.token,
-                        &cursor,
+                        &cursor_json,
                         &failed,
                         &visited_i64,
                         &written_i64,
@@ -353,11 +363,168 @@ fn build_time_range_filter(
     }
 }
 
+fn tls_name_query(pattern: &str) -> Value {
+    let trimmed = pattern
+        .trim()
+        .trim_start_matches("*.")
+        .trim_end_matches('.');
+    let escaped = trimmed.replace('\\', "\\\\");
+    let value = if trimmed.contains(['*', '?']) {
+        format!("*{escaped}*")
+    } else {
+        format!("*{escaped}")
+    };
+    wildcard_query("tls_names", &value)
+}
+
+fn tls_issuer_query(pattern: &str) -> Value {
+    let escaped = pattern.trim().replace('\\', "\\\\");
+    wildcard_query("tls_issuer", &format!("*{escaped}*"))
+}
+
+fn header_input_query(name: &str) -> Value {
+    if name.contains(['*', '?']) {
+        wildcard_query(
+            INPUTS_FIELD,
+            &format!("header:{}", name.replace('\\', "\\\\")),
+        )
+    } else {
+        json!({"term": {(INPUTS_FIELD): format!("header:{name}")}})
+    }
+}
+
+fn wrap_candidate_clauses(clauses: Vec<Value>, time_filter: Option<&Value>) -> Value {
+    let mut filters = vec![should_query(clauses)];
+    if let Some(tf) = time_filter {
+        filters.push(tf.clone());
+    }
+    json!({"bool": {"filter": filters}})
+}
+
+/// Expand a full/range manual rebuild (`RebuildSelector::All`) into chunked candidate queries
+/// covering every document that either has existing CDN state, needs initial evaluation/backfill,
+/// or can match any active rule in `matcher`. Skips unresolved domains and clean non-CDN records.
+fn build_all_candidate_chunks(
+    matcher: &CdnMatcher,
+    domains: bool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Vec<Value> {
+    let time_filter = build_time_range_filter(domains, start_at, end_at);
+    let mut clauses = Vec::new();
+
+    if domains {
+        // 1. Existing non-clean CDN / fronting state (may need update or clearing).
+        clauses.push(json!({"term": {"cdn.is_cdn": true}}));
+        clauses.push(json!({"exists": {"field": "cdn.provider"}}));
+        clauses.push(json!({"terms": {"cdn.status": ["confirmed", "likely", "suspected"]}}));
+        clauses.push(json!({"terms": {"cdn_fronting": ["full", "partial"]}}));
+        // 2. Resolved domains never evaluated or missing fronting / reversed CNAME key.
+        clauses.push(json!({
+            "bool": {
+                "filter": [{
+                    "bool": {
+                        "should": [
+                            {"exists": {"field": "cname"}},
+                            {"exists": {"field": "addresses"}}
+                        ],
+                        "minimum_should_match": 1
+                    }
+                }],
+                "should": [
+                    {"bool": {"must_not": [{"exists": {"field": "cdn.status"}}]}},
+                    {"bool": {"must_not": [{"exists": {"field": "cdn_fronting"}}]}},
+                    {"term": {"cdn.status": "unknown"}}
+                ],
+                "minimum_should_match": 1
+            }
+        }));
+        clauses.push(missing_field(
+            "cdn_cname_reversed",
+            json!({"exists": {"field": "cname"}}),
+        ));
+        // 3. Active domain/CNAME suffix rules.
+        for pattern in matcher.active_cname_patterns() {
+            clauses.push(cname_query(&pattern));
+        }
+        // 4. Active aggregated IP CIDRs on resolved addresses.
+        for cidr in matcher.active_cidrs() {
+            clauses.push(json!({"term": {"addresses": cidr}}));
+        }
+    } else {
+        // 1. Existing non-clean CDN state (may need update or clearing).
+        clauses.push(json!({"term": {"cdn.is_cdn": true}}));
+        clauses.push(json!({"exists": {"field": "cdn.provider"}}));
+        clauses.push(json!({"terms": {"cdn.status": ["confirmed", "likely", "suspected"]}}));
+        // 2. Legacy endpoints never evaluated or missing helper index fields.
+        clauses.push(json!({"bool": {"must_not": [{"exists": {"field": "cdn.is_cdn"}}]}}));
+        clauses.push(missing_field(
+            "asn_number",
+            json!({"exists": {"field": "asn"}}),
+        ));
+        if matcher.has_input_key_rules() {
+            clauses
+                .push(json!({"bool": {"must_not": [{"term": {(INPUTS_FIELD): INPUTS_VERSION}}]}}));
+        }
+        // 3. Web CDN/WAF detections.
+        clauses.push(json!({
+            "nested": {
+                "path": "web.technologies",
+                "ignore_unmapped": true,
+                "query": {"terms": {"web.technologies.category": ["cdn", "waf"]}}
+            }
+        }));
+        // 4. Active ASN rules.
+        let active_asns = matcher.active_asns();
+        if !active_asns.is_empty() {
+            clauses.push(json!({"terms": {"asn_number": active_asns}}));
+        }
+        // 5. Active HTTP header rules.
+        let active_headers = matcher.active_header_names();
+        if !active_headers.is_empty() {
+            for name in active_headers {
+                clauses.push(header_input_query(name));
+            }
+            clauses.push(json!({"term": {(INPUTS_FIELD): LONG_HEADER}}));
+        }
+        // 6. Active TLS name rules (targeted wildcard match instead of exists(tls_names)).
+        let active_tls_names = matcher.active_tls_name_patterns();
+        if !active_tls_names.is_empty() {
+            for pattern in active_tls_names {
+                clauses.push(tls_name_query(&pattern));
+            }
+            clauses.push(json!({"term": {"_ignored": "tls_names"}}));
+            clauses.push(json!({"term": {(INPUTS_FIELD): "default_tls_name"}}));
+        }
+        // 7. Active TLS issuer rules (only when custom issuer rules exist).
+        let active_tls_issuers = matcher.active_tls_issuer_patterns();
+        if !active_tls_issuers.is_empty() {
+            for pattern in active_tls_issuers {
+                clauses.push(tls_issuer_query(pattern));
+            }
+            clauses.push(json!({"term": {(INPUTS_FIELD): "default_tls_issuer"}}));
+        }
+        // 8. Active aggregated IP CIDRs.
+        for cidr in matcher.active_cidrs() {
+            clauses.push(json!({"term": {"ip": cidr}}));
+        }
+    }
+
+    if clauses.is_empty() {
+        return vec![wrap_candidate_clauses(Vec::new(), time_filter.as_ref())];
+    }
+    clauses
+        .chunks(SELECTORS_PER_QUERY)
+        .map(|chunk| wrap_candidate_clauses(chunk.to_vec(), time_filter.as_ref()))
+        .collect()
+}
+
 fn build_filter_query(
     selectors: &[RebuildSelector],
     domains: bool,
     start_at: Option<DateTime<Utc>>,
     end_at: Option<DateTime<Utc>>,
+    matcher: &CdnMatcher,
 ) -> Value {
     let time_filter = build_time_range_filter(domains, start_at, end_at);
     let mut should = Vec::new();
@@ -379,24 +546,23 @@ fn build_filter_query(
             RebuildSelector::Header(name) => {
                 needs_indexed_inputs = true;
                 has_header_selector = true;
-                if name.contains(['*', '?']) {
-                    should.push(wildcard_query(
-                        INPUTS_FIELD,
-                        &format!("header:{}", name.replace('\\', "\\\\")),
-                    ));
-                } else {
-                    should.push(json!({"term": {(INPUTS_FIELD): format!("header:{name}")}}));
-                }
+                should.push(header_input_query(name));
             }
             RebuildSelector::TlsName => {
                 needs_indexed_inputs = true;
-                should.push(json!({"exists": {"field": "tls_names"}}));
+                should.push(json!({"term": {"cdn.signals": "tls_name"}}));
+                for pattern in matcher.active_tls_name_patterns() {
+                    should.push(tls_name_query(&pattern));
+                }
                 should.push(json!({"term": {"_ignored": "tls_names"}}));
                 should.push(json!({"term": {(INPUTS_FIELD): "default_tls_name"}}));
             }
             RebuildSelector::TlsIssuer => {
                 needs_indexed_inputs = true;
-                should.push(json!({"exists": {"field": "tls_issuer"}}));
+                should.push(json!({"term": {"cdn.signals": "tls_issuer"}}));
+                for pattern in matcher.active_tls_issuer_patterns() {
+                    should.push(tls_issuer_query(pattern));
+                }
                 should.push(json!({"term": {(INPUTS_FIELD): "default_tls_issuer"}}));
             }
             RebuildSelector::Web => should.push(json!({
@@ -420,11 +586,44 @@ fn build_filter_query(
     if has_header_selector {
         should.push(json!({"term": {(INPUTS_FIELD): LONG_HEADER}}));
     }
-    let mut filters = vec![should_query(should)];
-    if let Some(tf) = time_filter {
-        filters.push(tf);
+    wrap_candidate_clauses(should, time_filter.as_ref())
+}
+
+fn is_pit_missing(error: &str) -> bool {
+    error.contains("search_context_missing_exception")
+        || error.contains("resource_not_found_exception")
+        || error.contains("No search context found")
+        || error.contains("no such pit")
+        || (error.contains("point in time") && error.contains("404"))
+}
+
+fn rebuild_source_fields(domains: bool) -> Value {
+    if domains {
+        json!([
+            "domain",
+            "cname",
+            "addresses",
+            "cdn",
+            "cdn_fronting",
+            "cdn_cname_reversed"
+        ])
+    } else {
+        json!([
+            "ip",
+            "asn",
+            "asn_number",
+            "tls_names",
+            "tls_issuer",
+            "web",
+            "cdn",
+            INPUTS_FIELD,
+            "data.schema_version",
+            "data.evidence.module",
+            "data.evidence.result.response.headers",
+            "data.evidence.result.tls_default_cert",
+            "data.result.response.headers"
+        ])
     }
-    json!({"bool": {"filter": filters}})
 }
 
 async fn rebuild_tick(
@@ -441,7 +640,27 @@ async fn rebuild_tick(
         "domain_asset" => true,
         target => return Err(format!("unknown rebuild target: {target}")),
     };
-    if cursor.offset >= job.selectors.len() {
+    let is_all = job
+        .selectors
+        .iter()
+        .any(|selector| matches!(selector, RebuildSelector::All));
+    let all_chunks = if is_all {
+        build_all_candidate_chunks(matcher, domains, job.start_at, job.end_at)
+    } else {
+        Vec::new()
+    };
+    let total_units = if is_all {
+        all_chunks.len()
+    } else {
+        job.selectors.len()
+    };
+    if is_all {
+        cursor.total_chunks = Some(all_chunks.len());
+    }
+    if cursor.offset >= total_units {
+        if let Some(pit) = cursor.pit.take() {
+            es.close_cdn_rebuild_pit(&pit).await;
+        }
         return Ok(true);
     }
     if domains {
@@ -452,34 +671,64 @@ async fn rebuild_tick(
     } else {
         es.current_endpoint_index_name()
     };
-    let selector_end = (cursor.offset + SELECTORS_PER_QUERY).min(job.selectors.len());
-    let selectors = &job.selectors[cursor.offset..selector_end];
-    let query = build_filter_query(selectors, domains, job.start_at, job.end_at);
+    let source_fields = rebuild_source_fields(domains);
     let now = Utc::now().timestamp_millis();
     let started = Instant::now();
-    let single_chunk = job.selectors.len() <= SELECTORS_PER_QUERY;
+    let single_chunk = if is_all {
+        all_chunks.len() == 1
+    } else {
+        job.selectors.len() <= SELECTORS_PER_QUERY
+    };
+    let empty_hits = Vec::new();
+    let mut pit_retries = 0_u8;
+
     for _ in 0..PAGES_PER_TICK {
+        if cursor.offset >= total_units {
+            return Ok(true);
+        }
+        let (query, next_offset) = if is_all {
+            (all_chunks[cursor.offset].clone(), cursor.offset + 1)
+        } else {
+            let selector_end = (cursor.offset + SELECTORS_PER_QUERY).min(job.selectors.len());
+            let selectors = &job.selectors[cursor.offset..selector_end];
+            (
+                build_filter_query(selectors, domains, job.start_at, job.end_at, matcher),
+                selector_end,
+            )
+        };
+        if cursor.pit.is_none() {
+            cursor.pit = Some(es.open_cdn_rebuild_pit(&index).await?);
+            cursor.after = None;
+        }
         let track_total = single_chunk && cursor.after.is_none() && estimated_total.is_none();
         let mut body = json!({
             "size": PAGE_SIZE,
             "track_total_hits": track_total,
             "seq_no_primary_term": true,
+            "pit": {"id": cursor.pit, "keep_alive": "5m"},
             "query": query,
-            "_source": if domains {
-                json!(["domain", "cname", "addresses", "cdn", "cdn_fronting", "cdn_cname_reversed"])
-            } else {
-                json!(["ip", "asn", "asn_number", "tls_names", "tls_issuer", "data", "web", "cdn", INPUTS_FIELD])
-            },
-            "sort": if domains {
-                json!([{"domain": "asc"}, {"scope_id": "asc"}])
-            } else {
-                json!([{"ip": "asc"}, {"port": "asc"}, {"endpoint_key": "asc"}, {"scope_type": "asc"}, {"scope_id": "asc"}])
-            }
+            "_source": source_fields,
+            "sort": ["_shard_doc"]
         });
         if let Some(after) = &cursor.after {
             body["search_after"] = after.clone();
         }
-        let response = es.cdn_rebuild_search(&index, &body).await?;
+        let response = match es.cdn_rebuild_pit_search(&body).await {
+            Ok(resp) => {
+                pit_retries = 0;
+                resp
+            }
+            Err(error) if is_pit_missing(&error) && pit_retries < 2 => {
+                pit_retries += 1;
+                cursor.pit = None;
+                cursor.after = None;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(pit_id) = response.get("pit_id").and_then(Value::as_str) {
+            cursor.pit = Some(pit_id.to_owned());
+        }
         if track_total
             && let Some(total) = response
                 .pointer("/hits/total/value")
@@ -491,7 +740,7 @@ async fn rebuild_tick(
         let hits = response
             .pointer("/hits/hits")
             .and_then(Value::as_array)
-            .ok_or_else(|| "CDN rebuild search response missing hits".to_owned())?;
+            .unwrap_or(&empty_hits);
         let next = hits
             .last()
             .map(|hit| {
@@ -541,9 +790,18 @@ async fn rebuild_tick(
         *visited += hits.len();
         *written += count;
         if hits.len() < PAGE_SIZE {
-            cursor.offset = selector_end;
+            if let Some(pit) = cursor.pit.take() {
+                es.close_cdn_rebuild_pit(&pit).await;
+            }
+            cursor.offset = next_offset;
             cursor.after = None;
-            return Ok(cursor.offset == job.selectors.len());
+            if cursor.offset >= total_units {
+                return Ok(true);
+            }
+            if started.elapsed() >= TICK_BUDGET {
+                break;
+            }
+            continue;
         }
         cursor.after = next.cloned();
         if started.elapsed() >= TICK_BUDGET {
@@ -553,21 +811,38 @@ async fn rebuild_tick(
     Ok(false)
 }
 
+fn has_web_cdn_or_waf(source: &Value) -> bool {
+    source
+        .pointer("/web/technologies")
+        .and_then(Value::as_array)
+        .is_some_and(|techs| {
+            techs.iter().any(|tech| {
+                matches!(
+                    tech.get("category").and_then(Value::as_str),
+                    Some("cdn" | "waf")
+                )
+            })
+        })
+}
+
 fn endpoint_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     let tls_names = source
         .get("tls_names")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let data = source.get("data");
     let headers = extract_http_headers(data);
     let cert = extract_tls_default_cert(data);
-    let web = source
-        .get("web")
-        .filter(|value| !value.is_null())
+    let web = has_web_cdn_or_waf(source)
+        .then(|| source.get("web"))
+        .flatten()
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let asn = source.get("asn").and_then(Value::as_str);
     let cdn = infer_endpoint(
@@ -600,8 +875,34 @@ fn endpoint_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     {
         doc["asn_number"] = json!(number);
     }
-    set_cdn_if_changed(&mut doc, source, json!(cdn));
+    set_cdn_if_changed(&mut doc, source, &cdn);
     doc
+}
+
+fn domain_has_positive_cdn(source: &Value) -> bool {
+    if source
+        .pointer("/cdn/is_cdn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if source
+        .pointer("/cdn/provider")
+        .is_some_and(|value| !value.is_null())
+    {
+        return true;
+    }
+    if matches!(
+        source.pointer("/cdn/status").and_then(Value::as_str),
+        Some("confirmed" | "likely" | "suspected")
+    ) {
+        return true;
+    }
+    matches!(
+        source.get("cdn_fronting").and_then(Value::as_str),
+        Some("full" | "partial")
+    )
 }
 
 fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
@@ -612,6 +913,7 @@ fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     let cname_chain = source
         .get("cname")
         .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
         .map(|name| vec![name.to_owned()])
         .unwrap_or_default();
     let addresses = source
@@ -622,6 +924,9 @@ fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
         .filter_map(Value::as_str)
         .filter_map(|ip| ip.parse::<IpAddr>().ok())
         .collect::<Vec<_>>();
+    if cname_chain.is_empty() && addresses.is_empty() && !domain_has_positive_cdn(source) {
+        return json!({});
+    }
     let (cdn, fronting) = infer_domain(
         domain,
         &cname_chain,
@@ -643,16 +948,60 @@ fn domain_update(source: &Value, matcher: &CdnMatcher, now: i64) -> Value {
     if source.get("cdn_fronting").and_then(Value::as_str) != Some(fronting.as_str()) {
         doc["cdn_fronting"] = json!(fronting.as_str());
     }
-    set_cdn_if_changed(&mut doc, source, json!(cdn));
+    set_cdn_if_changed(&mut doc, source, &cdn);
     doc
 }
 
-fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: Value) {
+fn is_unchanged_clean_none(
+    old: &serde_json::Map<String, Value>,
+    cdn: &super::model::CdnInference,
+) -> bool {
+    cdn.status == super::model::CdnStatus::None
+        && !cdn.is_cdn
+        && cdn.provider.is_none()
+        && cdn.providers.is_empty()
+        && cdn.kind.is_none()
+        && cdn.score == 0
+        && cdn.signals.is_empty()
+        && !cdn.layered
+        && !cdn.conflict
+        && cdn.ip_provider.is_none()
+        && cdn.evidence.is_empty()
+        && old.get("status").and_then(Value::as_str) == Some("none")
+        && old.get("is_cdn").and_then(Value::as_bool) == Some(false)
+        && old.get("provider").is_none_or(Value::is_null)
+        && old
+            .get("providers")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && old.get("kind").is_none_or(Value::is_null)
+        && old.get("score").and_then(Value::as_i64) == Some(0)
+        && old
+            .get("signals")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && old.get("layered").and_then(Value::as_bool) == Some(false)
+        && old.get("conflict").and_then(Value::as_bool) == Some(false)
+        && old.get("ip_provider").is_none_or(Value::is_null)
+        && old
+            .get("evidence")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && old.get("web_ruleset_revision").and_then(Value::as_i64) == Some(cdn.web_ruleset_revision)
+}
+
+fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: &super::model::CdnInference) {
+    if let Some(old) = source.get("cdn").and_then(Value::as_object)
+        && is_unchanged_clean_none(old, cdn)
+    {
+        return;
+    }
+    let cdn_value = json!(cdn);
     let changed = source
         .get("cdn")
         .and_then(Value::as_object)
         .is_none_or(|old| {
-            cdn.as_object().is_none_or(|new| {
+            cdn_value.as_object().is_none_or(|new| {
                 new.iter().any(|(key, value)| {
                     !matches!(
                         key.as_str(),
@@ -662,7 +1011,7 @@ fn set_cdn_if_changed(doc: &mut Value, source: &Value, cdn: Value) {
             })
         });
     if changed {
-        doc["cdn"] = cdn;
+        doc["cdn"] = cdn_value;
     }
 }
 
@@ -721,11 +1070,13 @@ mod tests {
 
     #[test]
     fn fixed_suffix_uses_indexed_prefix_and_candidates_for_legacy_records() {
+        let matcher = CdnMatcher::builtin();
         let query = build_filter_query(
             &[RebuildSelector::Cname("*.edge.example".into())],
             true,
             None,
             None,
+            &matcher,
         );
         let serialized = query.to_string();
         assert!(serialized.contains(r#""cdn_cname_reversed":"example.edge.""#));
@@ -1073,6 +1424,7 @@ mod tests {
 
     #[test]
     fn filter_query_applies_time_range_for_endpoints_and_domains() {
+        let matcher = CdnMatcher::builtin();
         let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
@@ -1080,11 +1432,16 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
 
-        let all_no_range = build_filter_query(&[RebuildSelector::All], false, None, None);
+        let all_no_range = build_filter_query(&[RebuildSelector::All], false, None, None, &matcher);
         assert_eq!(all_no_range, json!({"match_all": {}}));
 
-        let endpoint_query =
-            build_filter_query(&[RebuildSelector::All], false, Some(start), Some(end));
+        let endpoint_query = build_filter_query(
+            &[RebuildSelector::All],
+            false,
+            Some(start),
+            Some(end),
+            &matcher,
+        );
         assert_eq!(
             endpoint_query,
             json!({
@@ -1101,8 +1458,13 @@ mod tests {
             })
         );
 
-        let domain_query =
-            build_filter_query(&[RebuildSelector::All], true, Some(start), Some(end));
+        let domain_query = build_filter_query(
+            &[RebuildSelector::All],
+            true,
+            Some(start),
+            Some(end),
+            &matcher,
+        );
         assert_eq!(
             domain_query,
             json!({
@@ -1119,5 +1481,153 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn all_candidate_chunks_push_down_active_rules_and_avoid_full_scans() {
+        let matcher = CdnMatcher::builtin();
+        let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let endpoint_chunks = build_all_candidate_chunks(&matcher, false, Some(start), Some(end));
+        assert!(!endpoint_chunks.is_empty());
+        let endpoint_serialized = json!(endpoint_chunks).to_string();
+        assert!(!endpoint_serialized.contains("match_all"));
+        assert!(
+            !endpoint_serialized.contains(r#""exists":{"field":"tls_names"}"#),
+            "should use targeted tls_names wildcards instead of scanning all HTTPS endpoints"
+        );
+        assert!(endpoint_serialized.contains(r#""cdn.is_cdn":true"#));
+        assert!(endpoint_serialized.contains(r#""asn_number""#));
+        assert!(endpoint_serialized.contains(r#""last_seen""#));
+        assert!(endpoint_serialized.contains(r#""web.technologies.category""#));
+
+        let domain_chunks = build_all_candidate_chunks(&matcher, true, Some(start), Some(end));
+        assert!(!domain_chunks.is_empty());
+        let domain_serialized = json!(domain_chunks).to_string();
+        assert!(!domain_serialized.contains("match_all"));
+        assert!(domain_serialized.contains(r#""cdn_fronting""#));
+        assert!(domain_serialized.contains(r#""domain_reversed""#));
+        assert!(domain_serialized.contains(r#""last_seen_at""#));
+        assert!(domain_serialized.contains(r#""last_resolved_at""#));
+
+        // Incremental TlsName selector also avoids exists(tls_names) full-scan.
+        let tls_query =
+            build_filter_query(&[RebuildSelector::TlsName], false, None, None, &matcher);
+        let tls_serialized = tls_query.to_string();
+        assert!(!tls_serialized.contains(r#""exists":{"field":"tls_names"}"#));
+        assert!(tls_serialized.contains(r#""cdn.signals":"tls_name""#));
+
+        // Bounded chunking when matcher has > SELECTORS_PER_QUERY CIDRs.
+        let mut rules = crate::cdn::matcher::builtin_rules();
+        rules.push(RuleDef {
+            id: "many-cidrs".into(),
+            provider: "cloudflare".into(),
+            kind: crate::cdn::model::CdnKind::Cdn,
+            signal: crate::cdn::model::CdnSignal::IpRange,
+            strength: crate::cdn::model::EvidenceStrength::Strong,
+            dedicated: true,
+            values: (0..260).map(|i| format!("10.{}.1.0/24", i % 250)).collect(),
+            source: "custom".into(),
+            override_rule_id: None,
+            enabled: true,
+            note: String::new(),
+        });
+        let big_matcher =
+            CdnMatcher::compile(&crate::cdn::matcher::builtin_providers(), &rules, 1, 2);
+        let big_chunks = build_all_candidate_chunks(&big_matcher, false, None, None);
+        assert!(big_chunks.len() >= 2);
+        for chunk in &big_chunks {
+            let clauses = chunk
+                .pointer("/bool/filter/0/bool/should")
+                .and_then(Value::as_array)
+                .unwrap();
+            assert!(clauses.len() <= SELECTORS_PER_QUERY);
+        }
+    }
+
+    #[test]
+    fn unresolved_clean_domains_are_skipped_while_stale_cdn_is_cleared() {
+        let matcher = CdnMatcher::builtin();
+        let unresolved_clean = json!({
+            "domain": "candidate.example",
+            "addresses": []
+        });
+        assert_eq!(domain_update(&unresolved_clean, &matcher, 100), json!({}));
+
+        let unresolved_already_unknown = json!({
+            "domain": "candidate.example",
+            "addresses": [],
+            "cdn": {"status": "unknown", "is_cdn": false},
+            "cdn_fronting": "none"
+        });
+        assert_eq!(
+            domain_update(&unresolved_already_unknown, &matcher, 100),
+            json!({})
+        );
+
+        let unresolved_stale_cdn = json!({
+            "domain": "former-cdn.example",
+            "addresses": [],
+            "cdn": {"status": "confirmed", "is_cdn": true, "provider": "cloudflare"},
+            "cdn_fronting": "full"
+        });
+        let cleared = domain_update(&unresolved_stale_cdn, &matcher, 100);
+        assert_eq!(cleared["cdn_fronting"], json!("none"));
+        assert_eq!(cleared["cdn"]["is_cdn"], json!(false));
+        assert_eq!(cleared["cdn"]["status"], json!("unknown"));
+    }
+
+    #[test]
+    fn endpoint_update_fast_path_matches_full_inference_and_skips_unchanged_docs() {
+        let matcher = CdnMatcher::builtin();
+        let clean_source = json!({
+            "ip": "198.51.100.10",
+            "asn": "AS64500",
+            "asn_number": 64500,
+            "cdn_input_keys": ["v1"],
+            "web": {
+                "technologies": [
+                    {"name": "nginx", "category": "web-server", "confidence": 100, "evidence": []}
+                ]
+            },
+            "cdn": {
+                "status": "none",
+                "is_cdn": false,
+                "provider": null,
+                "providers": [],
+                "kind": null,
+                "score": 0,
+                "signals": [],
+                "layered": false,
+                "conflict": false,
+                "ip_provider": null,
+                "evidence": [],
+                "range_revision": 1,
+                "rule_revision": 1,
+                "web_ruleset_revision": crate::web_detection::RULESET_REVISION,
+                "evaluated_at": 1
+            }
+        });
+        assert_eq!(endpoint_update(&clean_source, &matcher, 999), json!({}));
+
+        // Verify filtered _source fields include every data path needed by header/TLS extraction.
+        let fields = rebuild_source_fields(false);
+        let list: Vec<&str> = fields
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!list.contains(&"data"), "must not fetch raw full data blob");
+        assert!(list.contains(&"data.schema_version"));
+        assert!(list.contains(&"data.evidence.module"));
+        assert!(list.contains(&"data.evidence.result.response.headers"));
+        assert!(list.contains(&"data.evidence.result.tls_default_cert"));
+        assert!(list.contains(&"data.result.response.headers"));
     }
 }
