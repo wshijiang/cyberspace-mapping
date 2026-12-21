@@ -28,6 +28,12 @@ BEGIN
         RETURN NULL;
     END IF;
     IF TG_OP = 'UPDATE' THEN
+        IF TG_TABLE_NAME IN ('scanner_info', 'scanner_outage')
+           AND current_setting('nm.scanner_heartbeat', TRUE) = 'on' THEN
+            -- The committed heartbeat timestamp refreshes these views through the presence sampler.
+            -- Keep heartbeat state and recovery commits independent of the shared NOTIFY lock.
+            RETURN NULL;
+        END IF;
         IF TG_TABLE_NAME = 'scanner_info' THEN
             IF OLD.last_seen_at IS DISTINCT FROM NEW.last_seen_at THEN
                 -- The presence sampler invalidates open views after telemetry-only heartbeats.

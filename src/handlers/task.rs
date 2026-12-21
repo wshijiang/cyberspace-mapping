@@ -1022,7 +1022,10 @@ pub(crate) async fn scanner_heartbeat_handler(
         }
     };
     if let Err(error) = scanner_transaction
-        .batch_execute("SET LOCAL lock_timeout = '1500ms'; SET LOCAL statement_timeout = '5s';")
+        .batch_execute(
+            "SET LOCAL lock_timeout = '1500ms'; SET LOCAL statement_timeout = '5s'; \
+             SET LOCAL nm.scanner_heartbeat = 'on';",
+        )
         .await
     {
         error_logs_error(

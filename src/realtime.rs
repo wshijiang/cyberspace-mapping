@@ -955,7 +955,7 @@ mod tests {
 
     #[actix_web::test]
     #[ignore = "requires disposable REALTIME_TEST_DATABASE_URL"]
-    async fn heartbeat_telemetry_is_sampled_and_state_changes_notify_after_commit() {
+    async fn scanner_heartbeats_use_presence_sampling_and_admin_changes_notify() {
         use actix_web::{App, test};
         use deadpool_postgres::Manager;
 
@@ -1033,6 +1033,55 @@ mod tests {
         assert_eq!(state.get::<_, i64>("diagnostic_dropped_events"), 3);
         assert_eq!(state.get::<_, String>("config_status"), "applied");
         assert_eq!(state.get::<_, i64>("applied_config_revision"), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), changes.recv())
+                .await
+                .is_err()
+        );
+        client.execute(
+            "INSERT INTO scanner_outage(scanner_id, last_seen_at) VALUES ($1, NOW() - INTERVAL '10 minutes')",
+            &[&scanner_id],
+        ).await.unwrap();
+        for _ in 0..3 {
+            let change = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(change.key, scanner_id);
+        }
+
+        heartbeat["system"]["uptime_seconds"] = 60.into();
+        heartbeat["state"] = "scanning".into();
+        heartbeat.as_object_mut().unwrap().remove("config_state");
+        assert_eq!(
+            test::call_service(&app, request(&heartbeat)).await.status(),
+            200
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), changes.recv())
+                .await
+                .is_err()
+        );
+        let status = client
+            .query_one(
+                "SELECT s.uptime, s.config_status, s.runtime_state, o.recovered_at IS NOT NULL AS recovered \
+                 FROM scanner_info s JOIN scanner_outage o USING (scanner_id) WHERE scanner_id=$1",
+                &[&scanner_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.get::<_, i32>("uptime"), 60);
+        assert_eq!(status.get::<_, String>("config_status"), "applied");
+        assert_eq!(status.get::<_, String>("runtime_state"), "scanning");
+        assert!(status.get::<_, bool>("recovered"));
+
+        client
+            .execute(
+                "UPDATE scanner_info SET name='renamed scanner' WHERE scanner_id=$1",
+                &[&scanner_id],
+            )
+            .await
+            .unwrap();
         let mut notified = std::collections::BTreeSet::new();
         for _ in 0..3 {
             let change = tokio::time::timeout(Duration::from_secs(2), changes.recv())
@@ -1049,27 +1098,6 @@ mod tests {
                 .into()
         );
 
-        heartbeat["system"]["uptime_seconds"] = 60.into();
-        heartbeat.as_object_mut().unwrap().remove("config_state");
-        assert_eq!(
-            test::call_service(&app, request(&heartbeat)).await.status(),
-            200
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), changes.recv())
-                .await
-                .is_err()
-        );
-        let status = client
-            .query_one(
-                "SELECT uptime, config_status FROM scanner_info WHERE scanner_id=$1",
-                &[&scanner_id],
-            )
-            .await
-            .unwrap();
-        assert_eq!(status.get::<_, i32>("uptime"), 60);
-        assert_eq!(status.get::<_, String>("config_status"), "applied");
-
         events.active.lock().unwrap().insert("scanners", 1);
         let sampler = tokio::spawn(sample_presence(pool.clone(), events.clone()));
         for _ in 0..3 {
@@ -1078,6 +1106,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+        heartbeat["state"] = "idle".into();
         assert_eq!(
             test::call_service(&app, request(&heartbeat)).await.status(),
             200
