@@ -33,6 +33,8 @@ struct Job {
     page_size: usize,
     delay_ms: u64,
     attempts: i32,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
     cursor: Cursor,
 }
 #[derive(Default)]
@@ -72,6 +74,38 @@ const UPDATE_PRODUCTS: &str = r#"
     ctx._source.jarm = identification.jarm == null ? null : identification.jarm.fingerprint;
 "#;
 
+fn build_product_backfill_query(job: &Job, stamp: &str) -> Value {
+    let mut filter = vec![json!({"exists": {"field": "service_observed_at_ms"}})];
+    if job.start_at.is_some() || job.end_at.is_some() {
+        let mut bounds = serde_json::Map::new();
+        if let Some(start) = job.start_at {
+            bounds.insert("gte".into(), json!(start.timestamp_millis()));
+        }
+        if let Some(end) = job.end_at {
+            bounds.insert("lt".into(), json!(end.timestamp_millis()));
+        }
+        filter.push(json!({"range": {"service_observed_at_ms": Value::Object(bounds)}}));
+    }
+    let mut query = json!({
+        "size": job.page_size,
+        "track_total_hits": false,
+        "pit": {"id": job.cursor.pit, "keep_alive": "5m"},
+        "slice": {"field": "service_observed_at_ms", "id": job.cursor.slice, "max": SLICES},
+        "sort": ["_shard_doc"],
+        "_source": ["service_observation_ref", "service_observed_at_ms", "user_id", "ip", "port", "protocol", "service", "banner"],
+        "query": {
+            "bool": {
+                "filter": filter,
+                "must_not": [{"term": {"product_rules_stamp": stamp}}]
+            }
+        }
+    });
+    if let Some(after) = &job.cursor.after {
+        query["search_after"] = after.clone();
+    }
+    query
+}
+
 pub(crate) async fn run(service: ElasticsearchService, pool: Pool) {
     loop {
         let delay = if service.can_read() {
@@ -106,6 +140,8 @@ impl ElasticsearchService {
                 page_size: r.get::<_, i32>("page_size") as usize,
                 delay_ms: r.get::<_, i32>("delay_ms") as u64,
                 attempts: r.get("attempts"),
+                start_at: r.get("start_at"),
+                end_at: r.get("end_at"),
                 cursor: r
                     .get::<_, Option<Value>>("cursor")
                     .map(serde_json::from_value)
@@ -242,15 +278,7 @@ impl ElasticsearchService {
             job.cursor.after = None;
         }
         let stamp = snapshot.stamp.key();
-        let mut query = json!({"size":job.page_size,"track_total_hits":false,
-            "pit":{"id":job.cursor.pit,"keep_alive":"5m"},
-            "slice":{"field":"service_observed_at_ms","id":job.cursor.slice,"max":SLICES},
-            "sort":["_shard_doc"],
-            "_source":["service_observation_ref","service_observed_at_ms","user_id","ip","port","protocol","service","banner"],
-            "query":{"bool":{"filter":[{"exists":{"field":"service_observed_at_ms"}}],"must_not":[{"term":{"product_rules_stamp":stamp}}]}}});
-        if let Some(after) = &job.cursor.after {
-            query["search_after"] = after.clone();
-        }
+        let query = build_product_backfill_query(job, &stamp);
         let result = match self.search_analytics_pit(&query).await {
             Ok(result) => result,
             Err(error)
@@ -660,7 +688,7 @@ mod tests {
                 if i%256==255 {let response=service.send_bulk_with_retry("/_bulk",&body,false).await?;if response["errors"]!=false{return Err(format!("seed bulk failed: {response}"));}body.clear();}
             }
             service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,&format!("/{current},{history},{raw_index}/_refresh"),|r|r).await?;
-            let mut job=Job{revision:snapshot.stamp.revision as i32,token:Uuid::new_v4(),run_id:Uuid::new_v4(),mode:"existing".into(),page_size:64,delay_ms:0,attempts:0,cursor:Cursor::default()};
+            let mut job=Job{revision:snapshot.stamp.revision as i32,token:Uuid::new_v4(),run_id:Uuid::new_v4(),mode:"existing".into(),page_size:64,delay_ms:0,attempts:0,start_at:None,end_at:None,cursor:Cursor::default()};
             let started=Instant::now();let mut processed=0;let mut updated=0;let mut pages=0;
             while job.cursor.phase<1 {
                 let progress=service.refresh_product_page(&mut job,&snapshot).await?;processed+=progress.processed;updated+=progress.updated;pages+=1;
@@ -744,5 +772,46 @@ mod tests {
             .await;
         run.unwrap();
         cleanup.unwrap();
+    }
+
+    #[test]
+    fn product_backfill_query_includes_observation_time_range_when_configured() {
+        let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut job = Job {
+            revision: 10,
+            token: Uuid::new_v4(),
+            run_id: Uuid::new_v4(),
+            mode: "existing".into(),
+            page_size: 256,
+            delay_ms: 0,
+            attempts: 0,
+            start_at: None,
+            end_at: None,
+            cursor: Cursor {
+                pit: Some("pit-1".into()),
+                ..Default::default()
+            },
+        };
+        let without_range = build_product_backfill_query(&job, "stamp-1");
+        assert_eq!(
+            without_range.pointer("/query/bool/filter"),
+            Some(&json!([{"exists": {"field": "service_observed_at_ms"}}]))
+        );
+
+        job.start_at = Some(start);
+        job.end_at = Some(end);
+        let with_range = build_product_backfill_query(&job, "stamp-1");
+        assert_eq!(
+            with_range.pointer("/query/bool/filter"),
+            Some(&json!([
+                {"exists": {"field": "service_observed_at_ms"}},
+                {"range": {"service_observed_at_ms": {"gte": start.timestamp_millis(), "lt": end.timestamp_millis()}}}
+            ]))
+        );
     }
 }

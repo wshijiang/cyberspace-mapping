@@ -1,7 +1,10 @@
 //! Application calendar rules. Instants and elapsed durations always remain UTC.
 use std::sync::{OnceLock, RwLock};
 
-use chrono::{DateTime, Duration, LocalResult, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
+    TimeZone, Utc,
+};
 use chrono_tz::{OffsetComponents, Tz};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
@@ -102,6 +105,32 @@ pub fn format_instant(instant: DateTime<Utc>) -> String {
             .format(&format!("{date} {time} %:z")),
         tz.name()
     )
+}
+
+/// Resolve an inclusive local calendar date range `[start, end]` into a half-open
+/// UTC interval `[start_at, end_at)` in `timezone`, rejecting future dates or invalid bounds.
+pub(crate) fn calendar_date_range(
+    start: NaiveDate,
+    end: NaiveDate,
+    timezone: Tz,
+    now: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), &'static str> {
+    if start.year() < 1 || end > now.with_timezone(&timezone).date_naive() {
+        return Err("重算日期须在有效范围内，且不能晚于今天。");
+    }
+    if start > end {
+        return Err("开始日期不能晚于结束日期。");
+    }
+    let boundary = |date: NaiveDate| {
+        scheduled_time(timezone, date.and_time(NaiveTime::MIN))
+            .map_err(|_| "无法计算重算日期的时区边界。")
+    };
+    let start_at = boundary(start)?;
+    let end_at = boundary(end.succ_opt().ok_or("无法计算重算日期的时区边界。")?)?;
+    if start_at >= end_at {
+        return Err("所选时区没有有效的日历时间");
+    }
+    Ok((start_at, end_at))
 }
 
 /// Scheduled calendar times: choose the first occurrence, or advance over a clock gap.

@@ -43,6 +43,8 @@ ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS attempts INT NOT NULL
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS requested_at TIMESTAMPTZ;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS start_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS end_at TIMESTAMPTZ;
 DO $$
 DECLARE
     constraint_name TEXT;

@@ -5,7 +5,7 @@ use crate::{
     audit::{self, AuditContext, AuditEvent},
 };
 use actix_web::{HttpRequest, HttpResponse, ResponseError, http::StatusCode, web};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use deadpool_postgres::Pool;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -342,7 +342,16 @@ async fn publish(
     tx.execute("UPDATE product_rule_library SET active_revision=$1,draft=$2,generation=generation+1,draft_author=$3,draft_reason='',updated_at=clock_timestamp() WHERE singleton", &[&next,&text,&user.username]).await?;
     tx.execute("UPDATE product_rule_backfill SET status='superseded',claim_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE status IN ('queued','running','paused')", &[]).await?;
     if input.mode != ApplyMode::NewOnly {
-        enqueue(&tx, next, input.mode, input.page_size, input.delay_ms).await?;
+        enqueue(
+            &tx,
+            next,
+            input.mode,
+            input.page_size,
+            input.delay_ms,
+            None,
+            None,
+        )
+        .await?;
     }
     record(
         &tx,
@@ -491,6 +500,8 @@ async fn job_status(
             let status: String = r.get("status");
             let processed: i64 = r.get("processed");
             let cursor: Option<Value> = r.get("cursor");
+            let start_at: Option<DateTime<Utc>> = r.get("start_at");
+            let end_at: Option<DateTime<Utc>> = r.get("end_at");
             let (phase, total_phases, completed_slices, total_slices, progress_percent) =
                 compute_backfill_progress(&mode, &status, cursor.as_ref(), processed);
             json!({
@@ -508,6 +519,9 @@ async fn job_status(
                 "failed_at": r.get::<_, Option<DateTime<Utc>>>("failed_at"),
                 "completed_at": r.get::<_, Option<DateTime<Utc>>>("completed_at"),
                 "updated_at": r.get::<_, DateTime<Utc>>("updated_at"),
+                "start_at": start_at,
+                "end_at": end_at,
+                "time_scope": if start_at.is_some() && end_at.is_some() { "range" } else { "all" },
                 "page_size": r.get::<_, i32>("page_size"),
                 "delay_ms": r.get::<_, i32>("delay_ms"),
                 "phase": phase,
@@ -524,8 +538,10 @@ async fn enqueue(
     mode: ApplyMode,
     page_size: i32,
     delay_ms: i32,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
-    tx.execute("INSERT INTO product_rule_backfill(revision,mode,status,run_id,page_size,delay_ms,attempts,requested_at,failed_at,completed_at) VALUES($1,$2,'queued',$3,$4,$5,0,clock_timestamp(),NULL,NULL) ON CONFLICT(revision) DO UPDATE SET mode=EXCLUDED.mode,status='queued',run_id=EXCLUDED.run_id,page_size=EXCLUDED.page_size,delay_ms=EXCLUDED.delay_ms,cursor=NULL,processed=0,skipped=0,updated_count=0,completed=FALSE,attempts=0,requested_at=clock_timestamp(),failed_at=NULL,completed_at=NULL,claim_token=NULL,lease_expires_at=NULL,last_error=NULL,updated_at=clock_timestamp()", &[&revision,&mode.name(),&Uuid::new_v4(),&page_size,&delay_ms]).await?;
+    tx.execute("INSERT INTO product_rule_backfill(revision,mode,status,run_id,page_size,delay_ms,attempts,requested_at,failed_at,completed_at,start_at,end_at) VALUES($1,$2,'queued',$3,$4,$5,0,clock_timestamp(),NULL,NULL,$6,$7) ON CONFLICT(revision) DO UPDATE SET mode=EXCLUDED.mode,status='queued',run_id=EXCLUDED.run_id,page_size=EXCLUDED.page_size,delay_ms=EXCLUDED.delay_ms,cursor=NULL,processed=0,skipped=0,updated_count=0,completed=FALSE,attempts=0,requested_at=clock_timestamp(),failed_at=NULL,completed_at=NULL,start_at=EXCLUDED.start_at,end_at=EXCLUDED.end_at,claim_token=NULL,lease_expires_at=NULL,last_error=NULL,updated_at=clock_timestamp()", &[&revision,&mode.name(),&Uuid::new_v4(),&page_size,&delay_ms,&start_at,&end_at]).await?;
     Ok(())
 }
 #[derive(Deserialize)]
@@ -537,12 +553,52 @@ struct BackfillInput {
     page_size: i32,
     #[serde(default = "default_delay")]
     delay_ms: i32,
+    #[serde(default)]
+    time_scope: Option<String>,
+    #[serde(default)]
+    start_date: Option<NaiveDate>,
+    #[serde(default)]
+    end_date: Option<NaiveDate>,
+    #[serde(default)]
+    timezone: Option<String>,
 }
 fn default_page() -> i32 {
     512
 }
 fn default_delay() -> i32 {
     100
+}
+async fn resolve_backfill_time_range(
+    pool: &Pool,
+    input: &BackfillInput,
+) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+    match input.time_scope.as_deref() {
+        None | Some("all") if input.start_date.is_none() && input.end_date.is_none() => {
+            Ok((None, None))
+        }
+        Some("range") | None => {
+            let (Some(start_date), Some(end_date), Some(timezone)) =
+                (input.start_date, input.end_date, input.timezone.as_deref())
+            else {
+                return Err(invalid("请选择完整的开始日期、结束日期和时区"));
+            };
+            let settings = crate::system_time::refresh(pool).await.map_err(internal)?;
+            if timezone != settings.document.timezone {
+                return Err(Error(
+                    StatusCode::CONFLICT,
+                    "系统时区已改变，请重新打开重算窗口。".into(),
+                ));
+            }
+            let zone = timezone
+                .parse()
+                .map_err(|_| internal("invalid configured timezone"))?;
+            let (start_at, end_at) =
+                crate::system_time::calendar_date_range(start_date, end_date, zone, Utc::now())
+                    .map_err(invalid)?;
+            Ok((Some(start_at), Some(end_at)))
+        }
+        _ => Err(invalid("不支持的时间范围类型")),
+    }
 }
 async fn start_backfill(
     req: HttpRequest,
@@ -559,6 +615,7 @@ async fn start_backfill(
             "请选择存量更新模式，批量大小 64–2000，间隔 0–10000 毫秒",
         ));
     }
+    let (start_at, end_at) = resolve_backfill_time_range(&pool, &input).await?;
     let mut connection = pool.get().await?;
     let tx = connection.transaction().await?;
     let revision: i32 = tx
@@ -587,8 +644,32 @@ async fn start_backfill(
             "已有更新任务，请先暂停或取消".into(),
         ));
     }
-    enqueue(&tx, revision, input.mode, input.page_size, input.delay_ms).await?;
-    record(&tx,&req,&user,"product_rules.backfill_start",json!({"revision":revision,"mode":input.mode,"page_size":input.page_size,"delay_ms":input.delay_ms})).await?;
+    enqueue(
+        &tx,
+        revision,
+        input.mode,
+        input.page_size,
+        input.delay_ms,
+        start_at,
+        end_at,
+    )
+    .await?;
+    record(
+        &tx,
+        &req,
+        &user,
+        "product_rules.backfill_start",
+        json!({
+            "revision": revision,
+            "mode": input.mode,
+            "page_size": input.page_size,
+            "delay_ms": input.delay_ms,
+            "time_scope": if start_at.is_some() { "range" } else { "all" },
+            "start_at": start_at,
+            "end_at": end_at,
+        }),
+    )
+    .await?;
     tx.commit().await?;
     drop(connection);
     Ok(HttpResponse::Ok().json(json!({"success":true,"data":status(&pool).await?})))
@@ -901,6 +982,10 @@ mod tests {
                 mode: ApplyMode::Existing,
                 page_size: 64,
                 delay_ms: 100,
+                time_scope: None,
+                start_date: None,
+                end_date: None,
+                timezone: None,
             }),
         )
         .await
@@ -937,6 +1022,10 @@ mod tests {
                 mode: ApplyMode::All,
                 page_size: 512,
                 delay_ms: 0,
+                time_scope: None,
+                start_date: None,
+                end_date: None,
+                timezone: None,
             }),
         )
         .await

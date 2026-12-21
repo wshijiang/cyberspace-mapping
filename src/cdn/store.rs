@@ -18,6 +18,10 @@ pub(crate) struct CdnRebuildStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_at: Option<DateTime<Utc>>,
@@ -48,6 +52,8 @@ impl CdnRebuildStatus {
             active: false,
             status: "idle",
             scope: None,
+            start_at: None,
+            end_at: None,
             revision: None,
             requested_at: None,
             updated_at: None,
@@ -1191,6 +1197,14 @@ pub(crate) async fn reject_dataset(pool: &Pool, id: i64) -> Result<bool, String>
 }
 
 pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<bool, String> {
+    enqueue_full_rebuild_with_range(pool, None, None).await
+}
+
+pub(crate) async fn enqueue_full_rebuild_with_range(
+    pool: &Pool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Result<bool, String> {
     let mut client = pool.get().await.map_err(|e| e.to_string())?;
     let tx = client.transaction().await.map_err(|e| e.to_string())?;
     let revision = locked_revision(&tx).await?;
@@ -1218,8 +1232,26 @@ pub(crate) async fn enqueue_full_rebuild(pool: &Pool) -> Result<bool, String> {
     .await
     .map_err(|error| error.to_string())?;
     let batch_id = Uuid::new_v4();
-    insert_job(&tx, revision, "current_endpoint", &selectors, batch_id).await?;
-    insert_job(&tx, revision, "domain_asset", &selectors, batch_id).await?;
+    insert_job(
+        &tx,
+        revision,
+        "current_endpoint",
+        &selectors,
+        batch_id,
+        start_at,
+        end_at,
+    )
+    .await?;
+    insert_job(
+        &tx,
+        revision,
+        "domain_asset",
+        &selectors,
+        batch_id,
+        start_at,
+        end_at,
+    )
+    .await?;
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(true)
 }
@@ -1239,6 +1271,8 @@ struct RebuildJobSnapshot {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     failed_at: Option<DateTime<Utc>>,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
 }
 
 fn job_snapshot_from_row(row: &tokio_postgres::Row) -> RebuildJobSnapshot {
@@ -1265,6 +1299,8 @@ fn job_snapshot_from_row(row: &tokio_postgres::Row) -> RebuildJobSnapshot {
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
         failed_at: row.get("failed_at"),
+        start_at: row.get("start_at"),
+        end_at: row.get("end_at"),
     }
 }
 
@@ -1285,6 +1321,8 @@ fn summarize_rebuild_cohort(
     let mut requested_at = None::<DateTime<Utc>>;
     let mut updated_at = None::<DateTime<Utc>>;
     let mut failed_at = None::<DateTime<Utc>>;
+    let mut start_at = None::<DateTime<Utc>>;
+    let mut end_at = None::<DateTime<Utc>>;
     let mut max_attempts = 0_i32;
     let mut last_error = None::<String>;
     let mut is_full = false;
@@ -1305,6 +1343,12 @@ fn summarize_rebuild_cohort(
         updated_at = Some(updated_at.map_or(job.updated_at, |t| t.max(job.updated_at)));
         if let Some(ft) = job.failed_at {
             failed_at = Some(failed_at.map_or(ft, |t| t.max(ft)));
+        }
+        if let Some(st) = job.start_at {
+            start_at = Some(start_at.map_or(st, |t| t.min(st)));
+        }
+        if let Some(et) = job.end_at {
+            end_at = Some(end_at.map_or(et, |t| t.max(et)));
         }
         if job.attempts > max_attempts {
             max_attempts = job.attempts;
@@ -1359,10 +1403,22 @@ fn summarize_rebuild_cohort(
         "running"
     };
 
+    let scope = if is_full {
+        if start_at.is_some() && end_at.is_some() {
+            "range"
+        } else {
+            "all"
+        }
+    } else {
+        "incremental"
+    };
+
     CdnRebuildStatus {
         active: !is_failed,
         status,
-        scope: Some(if is_full { "all" } else { "incremental" }),
+        scope: Some(scope),
+        start_at,
+        end_at,
         revision: max_revision,
         requested_at,
         updated_at,
@@ -1397,7 +1453,8 @@ pub(crate) async fn rebuild_status(pool: &Pool) -> Result<CdnRebuildStatus, Stri
     let active_rows = client
         .query(
             "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
-                    estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id
+                    estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                    start_at, end_at
              FROM cdn_revision_job
              WHERE NOT done AND failed_at IS NULL AND cancelled_at IS NULL
              ORDER BY id ASC",
@@ -1417,7 +1474,8 @@ pub(crate) async fn rebuild_status(pool: &Pool) -> Result<CdnRebuildStatus, Stri
             let sibling_rows = client
                 .query(
                     "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
-                            estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id
+                            estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                            start_at, end_at
                      FROM cdn_revision_job
                      WHERE batch_id = ANY($1) AND done = TRUE AND failed_at IS NULL AND cancelled_at IS NULL",
                     &[&batch_ids],
@@ -1432,7 +1490,8 @@ pub(crate) async fn rebuild_status(pool: &Pool) -> Result<CdnRebuildStatus, Stri
     let failed_rows = client
         .query(
             "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
-                    estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id
+                    estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                    start_at, end_at
              FROM cdn_revision_job
              WHERE failed_at IS NOT NULL AND cancelled_at IS NULL
              ORDER BY failed_at DESC, id DESC",
@@ -1452,7 +1511,8 @@ pub(crate) async fn rebuild_status(pool: &Pool) -> Result<CdnRebuildStatus, Stri
             let sibling_rows = client
                 .query(
                     "SELECT id, revision, target, selectors, cursor, done, visited_count, written_count,
-                            estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id
+                            estimated_total, attempts, last_error, created_at, updated_at, failed_at, batch_id,
+                            start_at, end_at
                      FROM cdn_revision_job
                      WHERE batch_id = ANY($1) AND done = TRUE AND failed_at IS NULL AND cancelled_at IS NULL",
                     &[&batch_ids],
@@ -1501,24 +1561,34 @@ pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
                  lease_expires_at = NULL,
                  updated_at = clock_timestamp()
              WHERE cancelled_at IS NULL AND (NOT done OR failed_at IS NOT NULL)
-             RETURNING target, selectors",
+             RETURNING target, selectors, start_at, end_at",
             &[],
         )
         .await
         .map_err(|e| e.to_string())?;
 
     let mut is_full = cancelled_rows.is_empty();
+    let mut start_at = None::<DateTime<Utc>>;
+    let mut end_at = None::<DateTime<Utc>>;
     let mut endpoint_selectors = BTreeSet::new();
     let mut domain_selectors = BTreeSet::new();
     for row in &cancelled_rows {
         let target: String = row.get("target");
+        let row_start: Option<DateTime<Utc>> = row.get("start_at");
+        let row_end: Option<DateTime<Utc>> = row.get("end_at");
+        if let Some(st) = row_start {
+            start_at = Some(start_at.map_or(st, |t| t.min(st)));
+        }
+        if let Some(et) = row_end {
+            end_at = Some(end_at.map_or(et, |t| t.max(et)));
+        }
         let selectors: Vec<RebuildSelector> = row
             .get::<_, Option<Value>>("selectors")
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         if selectors.iter().any(|s| matches!(s, RebuildSelector::All)) || selectors.is_empty() {
             is_full = true;
-            break;
+            continue;
         }
         if target == "domain_asset" {
             domain_selectors.extend(selectors);
@@ -1530,13 +1600,49 @@ pub(crate) async fn restart_rebuild(pool: &Pool) -> Result<bool, String> {
     let batch_id = Uuid::new_v4();
     if is_full {
         let selectors = [RebuildSelector::All];
-        insert_job(&tx, revision, "current_endpoint", &selectors, batch_id).await?;
-        insert_job(&tx, revision, "domain_asset", &selectors, batch_id).await?;
+        insert_job(
+            &tx,
+            revision,
+            "current_endpoint",
+            &selectors,
+            batch_id,
+            start_at,
+            end_at,
+        )
+        .await?;
+        insert_job(
+            &tx,
+            revision,
+            "domain_asset",
+            &selectors,
+            batch_id,
+            start_at,
+            end_at,
+        )
+        .await?;
     } else {
         let endpoints: Vec<RebuildSelector> = endpoint_selectors.into_iter().collect();
         let domains: Vec<RebuildSelector> = domain_selectors.into_iter().collect();
-        insert_job(&tx, revision, "current_endpoint", &endpoints, batch_id).await?;
-        insert_job(&tx, revision, "domain_asset", &domains, batch_id).await?;
+        insert_job(
+            &tx,
+            revision,
+            "current_endpoint",
+            &endpoints,
+            batch_id,
+            start_at,
+            end_at,
+        )
+        .await?;
+        insert_job(
+            &tx,
+            revision,
+            "domain_asset",
+            &domains,
+            batch_id,
+            start_at,
+            end_at,
+        )
+        .await?;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(true)
@@ -1566,8 +1672,26 @@ async fn enqueue_diff_jobs(
         domains.push(selector);
     }
     let batch_id = Uuid::new_v4();
-    insert_job(client, revision, "current_endpoint", &endpoints, batch_id).await?;
-    insert_job(client, revision, "domain_asset", &domains, batch_id).await?;
+    insert_job(
+        client,
+        revision,
+        "current_endpoint",
+        &endpoints,
+        batch_id,
+        None,
+        None,
+    )
+    .await?;
+    insert_job(
+        client,
+        revision,
+        "domain_asset",
+        &domains,
+        batch_id,
+        None,
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1577,13 +1701,15 @@ async fn insert_job(
     target: &str,
     selectors: &[RebuildSelector],
     batch_id: Uuid,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
 ) -> Result<(), String> {
     if !selectors.is_empty() {
         client
             .execute(
-                "INSERT INTO cdn_revision_job (kind, revision, target, selectors, batch_id)
-                 VALUES ('rule', $1, $2, $3, $4)",
-                &[&revision, &target, &json!(selectors), &batch_id],
+                "INSERT INTO cdn_revision_job (kind, revision, target, selectors, batch_id, start_at, end_at)
+                 VALUES ('rule', $1, $2, $3, $4, $5, $6)",
+                &[&revision, &target, &json!(selectors), &batch_id, &start_at, &end_at],
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -1767,6 +1893,8 @@ mod tests {
             created_at: now,
             updated_at: now,
             failed_at,
+            start_at: None,
+            end_at: None,
         };
 
         let running = summarize_rebuild_cohort(

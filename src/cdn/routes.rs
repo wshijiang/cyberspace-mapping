@@ -5,7 +5,7 @@ use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent};
 use crate::elasticsearch::ElasticsearchService;
 use actix_web::{HttpRequest, HttpResponse, http::StatusCode, web};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use deadpool_postgres::Pool;
 use serde::Deserialize;
 use serde_json::json;
@@ -84,11 +84,23 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     );
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
+enum RebuildScope {
+    All,
+    Range {
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        timezone: String,
+    },
+}
+
 async fn rebuild(
     req: HttpRequest,
     pool: web::Data<Pool>,
     es: web::Data<ElasticsearchService>,
     user: UserBaseI,
+    body: web::Bytes,
 ) -> HttpResponse {
     if let Err(response) = admin(&user) {
         return response;
@@ -100,9 +112,56 @@ async fn rebuild(
             "message": "Elasticsearch 未启用，无法重新识别"
         }));
     }
-    match store::enqueue_full_rebuild(&pool).await {
+    let scope = if body.iter().all(u8::is_ascii_whitespace) {
+        RebuildScope::All
+    } else {
+        match serde_json::from_slice::<RebuildScope>(&body) {
+            Ok(scope) => scope,
+            Err(_) => return bad_request("无效的重算时间范围参数"),
+        }
+    };
+    let (start_at, end_at) = match scope {
+        RebuildScope::All => (None, None),
+        RebuildScope::Range {
+            start_date,
+            end_date,
+            timezone,
+        } => {
+            let settings = match crate::system_time::refresh(&pool).await {
+                Ok(settings) => settings,
+                Err(error) => return internal_error(error),
+            };
+            if timezone != settings.document.timezone {
+                return HttpResponse::Conflict().json(json!({
+                    "success": false,
+                    "code": "timezone_changed",
+                    "message": "系统时区已改变，请重新打开重算窗口。"
+                }));
+            }
+            let Ok(zone) = timezone.parse() else {
+                return internal_error("invalid configured timezone");
+            };
+            match crate::system_time::calendar_date_range(start_date, end_date, zone, Utc::now()) {
+                Ok((start, end)) => (Some(start), Some(end)),
+                Err(message) => return bad_request(message),
+            }
+        }
+    };
+    match store::enqueue_full_rebuild_with_range(&pool, start_at, end_at).await {
         Ok(true) => {
-            audit_config(&pool, &req, &user, "cdn.rebuild", "all", json!({})).await;
+            audit_config(
+                &pool,
+                &req,
+                &user,
+                "cdn.rebuild",
+                "all",
+                json!({
+                    "scope": if start_at.is_some() { "range" } else { "all" },
+                    "start_at": start_at,
+                    "end_at": end_at,
+                }),
+            )
+            .await;
             HttpResponse::Accepted().json(json!({"success": true, "data": {"queued": true}}))
         }
         Ok(false) => HttpResponse::Ok().json(json!({"success": true, "data": {"queued": false}})),

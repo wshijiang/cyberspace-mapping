@@ -5,7 +5,7 @@ use super::matcher::{CdnMatcher, RebuildSelector, normalize_domain, reversed_cdn
 use super::store::refresh_matcher;
 use super::{infer_domain, infer_endpoint};
 use crate::elasticsearch::ElasticsearchService;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +42,8 @@ struct RebuildJob {
     cursor: Cursor,
     token: Uuid,
     attempts: i32,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) async fn run_worker(pool: Pool, es: ElasticsearchService) {
@@ -199,7 +201,7 @@ async fn claim_job(pool: &Pool) -> Result<Option<RebuildJob>, String> {
          SET claim_token = $1, lease_expires_at = NOW() + ($2::BIGINT * INTERVAL '1 second'),
              last_claimed_at = clock_timestamp(), updated_at = clock_timestamp()
          FROM candidate WHERE j.id = candidate.id
-         RETURNING j.id, j.revision, j.kind, j.target, j.selectors, j.changed_cidrs, j.changed_suffixes, j.cursor, j.attempts",
+         RETURNING j.id, j.revision, j.kind, j.target, j.selectors, j.changed_cidrs, j.changed_suffixes, j.cursor, j.attempts, j.start_at, j.end_at",
         &[&token, &LEASE_SECONDS],
     ).await.map_err(|error| error.to_string())?;
     let Some(row) = row else {
@@ -232,6 +234,8 @@ async fn claim_job(pool: &Pool) -> Result<Option<RebuildJob>, String> {
         cursor,
         token,
         attempts: row.get("attempts"),
+        start_at: row.get("start_at"),
+        end_at: row.get("end_at"),
     }))
 }
 
@@ -318,7 +322,44 @@ fn cname_query(value: &str) -> Value {
     ])
 }
 
-fn build_filter_query(selectors: &[RebuildSelector], domains: bool) -> Value {
+fn build_time_range_filter(
+    domains: bool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Option<Value> {
+    if start_at.is_none() && end_at.is_none() {
+        return None;
+    }
+    let mut bounds = serde_json::Map::new();
+    if let Some(start) = start_at {
+        bounds.insert("gte".into(), json!(start.to_rfc3339()));
+    }
+    if let Some(end) = end_at {
+        bounds.insert("lt".into(), json!(end.to_rfc3339()));
+    }
+    let range_spec = Value::Object(bounds);
+    if domains {
+        Some(json!({
+            "bool": {
+                "should": [
+                    {"range": {"last_seen_at": range_spec.clone()}},
+                    {"range": {"last_resolved_at": range_spec}}
+                ],
+                "minimum_should_match": 1
+            }
+        }))
+    } else {
+        Some(json!({"range": {"last_seen": range_spec}}))
+    }
+}
+
+fn build_filter_query(
+    selectors: &[RebuildSelector],
+    domains: bool,
+    start_at: Option<DateTime<Utc>>,
+    end_at: Option<DateTime<Utc>>,
+) -> Value {
+    let time_filter = build_time_range_filter(domains, start_at, end_at);
     let mut should = Vec::new();
     let mut asns = Vec::new();
     let mut needs_indexed_inputs = false;
@@ -326,7 +367,12 @@ fn build_filter_query(selectors: &[RebuildSelector], domains: bool) -> Value {
     let ip_field = if domains { "addresses" } else { "ip" };
     for selector in selectors {
         match selector {
-            RebuildSelector::All => return json!({"match_all": {}}),
+            RebuildSelector::All => {
+                return match time_filter {
+                    Some(tf) => json!({"bool": {"filter": [tf]}}),
+                    None => json!({"match_all": {}}),
+                };
+            }
             RebuildSelector::Ip(cidr) => should.push(json!({"term": {(ip_field): cidr}})),
             RebuildSelector::Cname(value) => should.push(cname_query(value)),
             RebuildSelector::Asn(asn) => asns.push(*asn),
@@ -374,7 +420,11 @@ fn build_filter_query(selectors: &[RebuildSelector], domains: bool) -> Value {
     if has_header_selector {
         should.push(json!({"term": {(INPUTS_FIELD): LONG_HEADER}}));
     }
-    json!({"bool": {"filter": [should_query(should)]}})
+    let mut filters = vec![should_query(should)];
+    if let Some(tf) = time_filter {
+        filters.push(tf);
+    }
+    json!({"bool": {"filter": filters}})
 }
 
 async fn rebuild_tick(
@@ -404,7 +454,7 @@ async fn rebuild_tick(
     };
     let selector_end = (cursor.offset + SELECTORS_PER_QUERY).min(job.selectors.len());
     let selectors = &job.selectors[cursor.offset..selector_end];
-    let query = build_filter_query(selectors, domains);
+    let query = build_filter_query(selectors, domains, job.start_at, job.end_at);
     let now = Utc::now().timestamp_millis();
     let started = Instant::now();
     let single_chunk = job.selectors.len() <= SELECTORS_PER_QUERY;
@@ -671,7 +721,12 @@ mod tests {
 
     #[test]
     fn fixed_suffix_uses_indexed_prefix_and_candidates_for_legacy_records() {
-        let query = build_filter_query(&[RebuildSelector::Cname("*.edge.example".into())], true);
+        let query = build_filter_query(
+            &[RebuildSelector::Cname("*.edge.example".into())],
+            true,
+            None,
+            None,
+        );
         let serialized = query.to_string();
         assert!(serialized.contains(r#""cdn_cname_reversed":"example.edge.""#));
         assert!(serialized.contains(r#""domain_reversed":"example.edge.""#));
@@ -1014,5 +1069,55 @@ mod tests {
             &json!({"items": [{"update": {"status": 404, "error": {"type": "index_not_found_exception"}}}]}),
             1,
         ).is_err());
+    }
+
+    #[test]
+    fn filter_query_applies_time_range_for_endpoints_and_domains() {
+        let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let all_no_range = build_filter_query(&[RebuildSelector::All], false, None, None);
+        assert_eq!(all_no_range, json!({"match_all": {}}));
+
+        let endpoint_query =
+            build_filter_query(&[RebuildSelector::All], false, Some(start), Some(end));
+        assert_eq!(
+            endpoint_query,
+            json!({
+                "bool": {
+                    "filter": [{
+                        "range": {
+                            "last_seen": {
+                                "gte": start.to_rfc3339(),
+                                "lt": end.to_rfc3339()
+                            }
+                        }
+                    }]
+                }
+            })
+        );
+
+        let domain_query =
+            build_filter_query(&[RebuildSelector::All], true, Some(start), Some(end));
+        assert_eq!(
+            domain_query,
+            json!({
+                "bool": {
+                    "filter": [{
+                        "bool": {
+                            "should": [
+                                {"range": {"last_seen_at": {"gte": start.to_rfc3339(), "lt": end.to_rfc3339()}}},
+                                {"range": {"last_resolved_at": {"gte": start.to_rfc3339(), "lt": end.to_rfc3339()}}}
+                            ],
+                            "minimum_should_match": 1
+                        }
+                    }]
+                }
+            })
+        );
     }
 }

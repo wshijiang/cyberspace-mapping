@@ -2106,6 +2106,8 @@ ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS attempts INT NOT NULL
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS requested_at TIMESTAMPTZ;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS start_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS end_at TIMESTAMPTZ;
 UPDATE product_rule_backfill SET status='completed' WHERE completed AND status='cancelled' AND run_id IS NULL;
 
 -- Scanner generation policies are administrator-managed, immutable per revision.
