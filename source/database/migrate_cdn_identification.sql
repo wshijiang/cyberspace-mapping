@@ -60,10 +60,23 @@ CREATE INDEX IF NOT EXISTS cdn_revision_job_pending
 
 ALTER TABLE cdn_revision_job
   ADD COLUMN IF NOT EXISTS selectors JSONB,
-  ADD COLUMN IF NOT EXISTS last_claimed_at TIMESTAMPTZ;
+  ADD COLUMN IF NOT EXISTS last_claimed_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS batch_id UUID,
+  ADD COLUMN IF NOT EXISTS visited_count BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS written_count BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS estimated_total BIGINT,
+  ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS last_error TEXT,
+  ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS cdn_revision_job_pending_order
   ON cdn_revision_job((COALESCE(last_claimed_at, created_at)), id) WHERE done = FALSE;
+
+CREATE INDEX IF NOT EXISTS cdn_revision_job_batch_id
+  ON cdn_revision_job(batch_id) WHERE batch_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS cdn_matcher_revision (
   singleton BOOLEAN PRIMARY KEY CHECK (singleton),

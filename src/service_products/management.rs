@@ -5,6 +5,7 @@ use crate::{
     audit::{self, AuditContext, AuditEvent},
 };
 use actix_web::{HttpRequest, HttpResponse, ResponseError, http::StatusCode, web};
+use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -207,8 +208,9 @@ async fn status(pool: &Pool) -> Result<Value> {
     let draft: String = row.get("draft");
     let versions = connection.query("SELECT revision,sha256,author,reason,apply_mode,created_at::TEXT AS created FROM product_rule_version ORDER BY revision DESC LIMIT 100", &[]).await?.iter().map(|r| json!({"revision":r.get::<_,i32>("revision"),"sha256":r.get::<_,String>("sha256"),"author":r.get::<_,String>("author"),"mode":r.get::<_,String>("apply_mode"),"reason":r.get::<_,String>("reason"),"created_at":r.get::<_,String>("created")})).collect::<Vec<_>>();
     let backfill = job_status(&connection, revision).await?;
+    let last_backfill_completed_at = last_completed_at(&connection).await?;
     Ok(
-        json!({"revision":revision,"sha256":row.get::<_,String>("sha256"),"generation":row.get::<_,i64>("generation"),"document":serde_json::from_str::<Value>(&published).map_err(internal)?,"draft":serde_json::from_str::<Value>(&draft).map_err(internal)?,"draft_author":row.get::<_,String>("draft_author"),"draft_reason":row.get::<_,String>("draft_reason"),"versions":versions,"loaded":super::ruleset_stamp(),"backfill":backfill,"mode":row.get::<_,String>("apply_mode")}),
+        json!({"revision":revision,"sha256":row.get::<_,String>("sha256"),"generation":row.get::<_,i64>("generation"),"document":serde_json::from_str::<Value>(&published).map_err(internal)?,"draft":serde_json::from_str::<Value>(&draft).map_err(internal)?,"draft_author":row.get::<_,String>("draft_author"),"draft_reason":row.get::<_,String>("draft_reason"),"versions":versions,"loaded":super::ruleset_stamp(),"backfill":backfill,"last_backfill_completed_at":last_backfill_completed_at,"mode":row.get::<_,String>("apply_mode")}),
     )
 }
 // Progress responses omit documents and history; a newly published stamp is installed before returning.
@@ -217,8 +219,9 @@ async fn progress_status(pool: &Pool) -> Result<Value> {
     let row=connection.query_one("SELECT l.active_revision,l.generation,v.sha256,v.apply_mode FROM product_rule_library l JOIN product_rule_version v ON v.revision=l.active_revision WHERE l.singleton",&[]).await?;
     let revision: i32 = row.get("active_revision");
     ensure_loaded(&connection, revision, row.get("sha256")).await?;
+    let last_backfill_completed_at = last_completed_at(&connection).await?;
     Ok(
-        json!({"revision":revision,"generation":row.get::<_,i64>("generation"),"sha256":row.get::<_,String>("sha256"),"mode":row.get::<_,String>("apply_mode"),"loaded":super::ruleset_stamp(),"backfill":job_status(&connection,revision).await?}),
+        json!({"revision":revision,"generation":row.get::<_,i64>("generation"),"sha256":row.get::<_,String>("sha256"),"mode":row.get::<_,String>("apply_mode"),"loaded":super::ruleset_stamp(),"backfill":job_status(&connection,revision).await?,"last_backfill_completed_at":last_backfill_completed_at}),
     )
 }
 async fn show_progress(pool: web::Data<Pool>, user: UserBaseI) -> Result<HttpResponse> {
@@ -417,16 +420,103 @@ async fn download(
         .body(row.get::<_, String>("document")))
 }
 
+const BACKFILL_SLICES_PER_PHASE: u64 = 32;
+
+fn compute_backfill_progress(
+    mode: &str,
+    status: &str,
+    cursor: Option<&Value>,
+    processed: i64,
+) -> (u64, u64, u64, u64, Option<u8>) {
+    let total_phases: u64 = if mode == "all" { 2 } else { 1 };
+    let total_slices = total_phases * BACKFILL_SLICES_PER_PHASE;
+    if status == "completed" {
+        return (
+            total_phases,
+            total_phases,
+            total_slices,
+            total_slices,
+            Some(100),
+        );
+    }
+    let phase = cursor
+        .and_then(|c| c.get("phase"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let slice = cursor
+        .and_then(|c| c.get("slice"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completed_slices =
+        (phase.saturating_mul(BACKFILL_SLICES_PER_PHASE) + slice).min(total_slices);
+    let progress_percent = if cursor.is_some() || processed > 0 {
+        let pct = ((completed_slices as f64 / total_slices as f64) * 100.0).round() as i64;
+        Some(pct.clamp(0, 99) as u8)
+    } else {
+        None
+    };
+    (
+        phase.min(total_phases),
+        total_phases,
+        completed_slices,
+        total_slices,
+        progress_percent,
+    )
+}
+
+async fn last_completed_at(
+    connection: &deadpool_postgres::Client,
+) -> Result<Option<DateTime<Utc>>> {
+    let row = connection
+        .query_one(
+            "SELECT MAX(COALESCE(completed_at, updated_at)) FROM product_rule_backfill WHERE status = 'completed'",
+            &[],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
 async fn job_status(
     connection: &deadpool_postgres::Client,
     revision: i32,
 ) -> Result<Option<Value>> {
-    Ok(connection.query_opt("SELECT *,updated_at::TEXT AS updated FROM product_rule_backfill WHERE revision=$1", &[&revision]).await?.map(|r|json!({
-        "revision":revision,"mode":r.get::<_,String>("mode"),"status":r.get::<_,String>("status"),"run_id":r.get::<_,Option<Uuid>>("run_id"),
-        "processed":r.get::<_,i64>("processed"),"updated":r.get::<_,i64>("updated_count"),"skipped":r.get::<_,i64>("skipped"),
-        "completed":r.get::<_,bool>("completed"),"last_error":r.get::<_,Option<String>>("last_error"),"updated_at":r.get::<_,String>("updated"),
-        "page_size":r.get::<_,i32>("page_size"),"delay_ms":r.get::<_,i32>("delay_ms")
-    })))
+    Ok(connection
+        .query_opt(
+            "SELECT * FROM product_rule_backfill WHERE revision=$1",
+            &[&revision],
+        )
+        .await?
+        .map(|r| {
+            let mode: String = r.get("mode");
+            let status: String = r.get("status");
+            let processed: i64 = r.get("processed");
+            let cursor: Option<Value> = r.get("cursor");
+            let (phase, total_phases, completed_slices, total_slices, progress_percent) =
+                compute_backfill_progress(&mode, &status, cursor.as_ref(), processed);
+            json!({
+                "revision": revision,
+                "mode": mode,
+                "status": status,
+                "run_id": r.get::<_, Option<Uuid>>("run_id"),
+                "processed": processed,
+                "updated": r.get::<_, i64>("updated_count"),
+                "skipped": r.get::<_, i64>("skipped"),
+                "completed": r.get::<_, bool>("completed"),
+                "attempts": r.get::<_, i32>("attempts"),
+                "last_error": r.get::<_, Option<String>>("last_error"),
+                "requested_at": r.get::<_, Option<DateTime<Utc>>>("requested_at"),
+                "failed_at": r.get::<_, Option<DateTime<Utc>>>("failed_at"),
+                "completed_at": r.get::<_, Option<DateTime<Utc>>>("completed_at"),
+                "updated_at": r.get::<_, DateTime<Utc>>("updated_at"),
+                "page_size": r.get::<_, i32>("page_size"),
+                "delay_ms": r.get::<_, i32>("delay_ms"),
+                "phase": phase,
+                "total_phases": total_phases,
+                "completed_slices": completed_slices,
+                "total_slices": total_slices,
+                "progress_percent": progress_percent,
+            })
+        }))
 }
 async fn enqueue(
     tx: &deadpool_postgres::Transaction<'_>,
@@ -435,7 +525,7 @@ async fn enqueue(
     page_size: i32,
     delay_ms: i32,
 ) -> Result<()> {
-    tx.execute("INSERT INTO product_rule_backfill(revision,mode,status,run_id,page_size,delay_ms) VALUES($1,$2,'queued',$3,$4,$5) ON CONFLICT(revision) DO UPDATE SET mode=EXCLUDED.mode,status='queued',run_id=EXCLUDED.run_id,page_size=EXCLUDED.page_size,delay_ms=EXCLUDED.delay_ms,cursor=NULL,processed=0,skipped=0,updated_count=0,completed=FALSE,claim_token=NULL,lease_expires_at=NULL,last_error=NULL,updated_at=clock_timestamp()", &[&revision,&mode.name(),&Uuid::new_v4(),&page_size,&delay_ms]).await?;
+    tx.execute("INSERT INTO product_rule_backfill(revision,mode,status,run_id,page_size,delay_ms,attempts,requested_at,failed_at,completed_at) VALUES($1,$2,'queued',$3,$4,$5,0,clock_timestamp(),NULL,NULL) ON CONFLICT(revision) DO UPDATE SET mode=EXCLUDED.mode,status='queued',run_id=EXCLUDED.run_id,page_size=EXCLUDED.page_size,delay_ms=EXCLUDED.delay_ms,cursor=NULL,processed=0,skipped=0,updated_count=0,completed=FALSE,attempts=0,requested_at=clock_timestamp(),failed_at=NULL,completed_at=NULL,claim_token=NULL,lease_expires_at=NULL,last_error=NULL,updated_at=clock_timestamp()", &[&revision,&mode.name(),&Uuid::new_v4(),&page_size,&delay_ms]).await?;
     Ok(())
 }
 #[derive(Deserialize)]
@@ -521,6 +611,7 @@ async fn control_backfill(
         "pause" => "paused",
         "resume" => "queued",
         "cancel" => "cancelled",
+        "restart" => "queued",
         _ => return Err(invalid("未知任务操作")),
     };
     let mut connection = pool.get().await?;
@@ -546,13 +637,49 @@ async fn control_backfill(
     let allowed = match action.as_str() {
         "resume" => previous == "paused",
         "pause" => matches!(previous.as_str(), "queued" | "running"),
-        "cancel" => matches!(previous.as_str(), "queued" | "running" | "paused"),
+        "cancel" => matches!(
+            previous.as_str(),
+            "queued" | "running" | "paused" | "failed"
+        ),
+        "restart" => matches!(
+            previous.as_str(),
+            "queued" | "running" | "paused" | "failed" | "cancelled" | "completed"
+        ),
         _ => false,
     };
     if !allowed {
         return Err(conflict());
     }
-    tx.execute("UPDATE product_rule_backfill SET status=$3,claim_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2",&[&input.revision,&input.run_id,&next]).await?;
+    if action.as_str() == "restart" {
+        let next_run_id = Uuid::new_v4();
+        tx.execute(
+            "UPDATE product_rule_backfill
+             SET status='queued',
+                 run_id=$3,
+                 cursor=NULL,
+                 processed=0,
+                 skipped=0,
+                 updated_count=0,
+                 completed=FALSE,
+                 attempts=0,
+                 requested_at=clock_timestamp(),
+                 failed_at=NULL,
+                 completed_at=NULL,
+                 claim_token=NULL,
+                 lease_expires_at=NULL,
+                 last_error=NULL,
+                 updated_at=clock_timestamp()
+             WHERE revision=$1 AND run_id=$2",
+            &[&input.revision, &input.run_id, &next_run_id],
+        )
+        .await?;
+    } else {
+        tx.execute(
+            "UPDATE product_rule_backfill SET status=$3,claim_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2",
+            &[&input.revision, &input.run_id, &next],
+        )
+        .await?;
+    }
     record(
         &tx,
         &req,
@@ -626,6 +753,27 @@ mod tests {
         );
         value["native_rules"][0]["id"] = json!("arbitrary_script");
         assert!(document(value.to_string().as_bytes()).is_err());
+    }
+    #[test]
+    fn backfill_progress_computes_slice_percentage_for_existing_and_all_modes() {
+        assert_eq!(
+            compute_backfill_progress("existing", "queued", None, 0),
+            (0, 1, 0, 32, None)
+        );
+        let cursor = json!({"phase": 0, "slice": 16});
+        assert_eq!(
+            compute_backfill_progress("existing", "running", Some(&cursor), 200),
+            (0, 1, 16, 32, Some(50))
+        );
+        let all_cursor = json!({"phase": 1, "slice": 16});
+        assert_eq!(
+            compute_backfill_progress("all", "running", Some(&all_cursor), 500),
+            (1, 2, 48, 64, Some(75))
+        );
+        assert_eq!(
+            compute_backfill_progress("all", "completed", None, 1000),
+            (2, 2, 64, 64, Some(100))
+        );
     }
     #[actix_web::test]
     #[ignore = "requires disposable PRODUCT_RULE_TEST_DATABASE_URL"]

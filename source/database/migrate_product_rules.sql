@@ -39,4 +39,31 @@ ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS run_id UUID;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS updated_count BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS page_size INT NOT NULL DEFAULT 512 CHECK (page_size BETWEEN 64 AND 2000);
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS delay_ms INT NOT NULL DEFAULT 100 CHECK (delay_ms BETWEEN 0 AND 10000);
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS requested_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+DO $$
+DECLARE
+    constraint_name TEXT;
+BEGIN
+    FOR constraint_name IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'product_rule_backfill'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%superseded%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%failed%'
+    LOOP
+        EXECUTE format('ALTER TABLE product_rule_backfill DROP CONSTRAINT %I', constraint_name);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'product_rule_backfill'::regclass
+          AND conname = 'product_rule_backfill_status_check_v2'
+    ) THEN
+        ALTER TABLE product_rule_backfill
+            ADD CONSTRAINT product_rule_backfill_status_check_v2
+            CHECK (status IN ('queued','running','paused','completed','cancelled','superseded','failed'));
+    END IF;
+END $$;
 UPDATE product_rule_backfill SET status='completed' WHERE completed AND status='cancelled' AND run_id IS NULL;

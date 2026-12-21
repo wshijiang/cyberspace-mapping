@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 const SLICES: u32 = 32;
 const EVIDENCE_BATCH: usize = 64;
+const MAX_BACKFILL_ATTEMPTS: i32 = 5;
 const RAW_FIELDS: &[&str] = &[
     "data",
     "kind",
@@ -31,6 +32,7 @@ struct Job {
     mode: String,
     page_size: usize,
     delay_ms: u64,
+    attempts: i32,
     cursor: Cursor,
 }
 #[derive(Default)]
@@ -103,6 +105,7 @@ impl ElasticsearchService {
                 mode: r.get("mode"),
                 page_size: r.get::<_, i32>("page_size") as usize,
                 delay_ms: r.get::<_, i32>("delay_ms") as u64,
+                attempts: r.get("attempts"),
                 cursor: r
                     .get::<_, Option<Value>>("cursor")
                     .map(serde_json::from_value)
@@ -142,7 +145,7 @@ impl ElasticsearchService {
             Ok(progress) => {
                 let done = job.cursor.phase >= if job.mode == "all" { 2 } else { 1 };
                 let cursor = serde_json::to_value(&job.cursor).map_err(|e| e.to_string())?;
-                let count=pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET cursor=$4,processed=processed+$5,skipped=skipped+$6,updated_count=updated_count+$7,completed=$8,status=CASE WHEN $8 THEN 'completed' ELSE 'queued' END,claim_token=NULL,lease_expires_at=CASE WHEN $8 THEN NULL ELSE clock_timestamp()+(delay_ms*INTERVAL '1 millisecond') END,last_error=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running' AND lease_expires_at>clock_timestamp()",&[&job.revision,&job.run_id,&job.token,&cursor,&progress.processed,&progress.skipped,&progress.updated,&done]).await.map_err(|e|e.to_string())?;
+                let count=pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET cursor=$4,processed=processed+$5,skipped=skipped+$6,updated_count=updated_count+$7,completed=$8,completed_at=CASE WHEN $8 THEN clock_timestamp() ELSE completed_at END,status=CASE WHEN $8 THEN 'completed' ELSE 'queued' END,attempts=0,failed_at=NULL,claim_token=NULL,lease_expires_at=CASE WHEN $8 THEN NULL ELSE clock_timestamp()+(delay_ms*INTERVAL '1 millisecond') END,last_error=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running' AND lease_expires_at>clock_timestamp()",&[&job.revision,&job.run_id,&job.token,&cursor,&progress.processed,&progress.skipped,&progress.updated,&done]).await.map_err(|e|e.to_string())?;
                 if count != 1 {
                     return Ok(Some(2000));
                 }
@@ -160,8 +163,45 @@ impl ElasticsearchService {
         job: &Job,
         error: Option<&str>,
     ) -> Result<(), String> {
-        let error = error.map(|s| s.chars().take(1000).collect::<String>());
-        pool.get().await.map_err(|e|e.to_string())?.execute("UPDATE product_rule_backfill SET status='queued',claim_token=NULL,lease_expires_at=CASE WHEN $4::TEXT IS NULL THEN NULL ELSE clock_timestamp()+INTERVAL '10 seconds' END,last_error=$4,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running'",&[&job.revision,&job.run_id,&job.token,&error]).await.map_err(|e|e.to_string())?;
+        let client = pool.get().await.map_err(|e| e.to_string())?;
+        let Some(error) = error else {
+            client
+                .execute(
+                    "UPDATE product_rule_backfill SET status='queued',claim_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running'",
+                    &[&job.revision, &job.run_id, &job.token],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        };
+        let next_attempts = job.attempts.saturating_add(1);
+        let terminal = error.contains("投影索引配置已变化");
+        let failed = terminal || next_attempts >= MAX_BACKFILL_ATTEMPTS;
+        let next_status = if failed { "failed" } else { "queued" };
+        let trimmed: String = error.chars().take(1000).collect();
+        client
+            .execute(
+                "UPDATE product_rule_backfill
+                 SET status=$4,
+                     attempts=$5,
+                     failed_at=CASE WHEN $6 THEN clock_timestamp() ELSE NULL END,
+                     claim_token=NULL,
+                     lease_expires_at=CASE WHEN $6 THEN NULL ELSE clock_timestamp()+INTERVAL '10 seconds' END,
+                     last_error=$7,
+                     updated_at=clock_timestamp()
+                 WHERE revision=$1 AND run_id=$2 AND claim_token=$3 AND status='running'",
+                &[
+                    &job.revision,
+                    &job.run_id,
+                    &job.token,
+                    &next_status,
+                    &next_attempts,
+                    &failed,
+                    &trimmed,
+                ],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
     async fn open_product_pit(&self, index: &str) -> Result<String, String> {
@@ -620,7 +660,7 @@ mod tests {
                 if i%256==255 {let response=service.send_bulk_with_retry("/_bulk",&body,false).await?;if response["errors"]!=false{return Err(format!("seed bulk failed: {response}"));}body.clear();}
             }
             service.send_json_request(ElasticsearchOperation::IndexAdmin,Method::POST,&format!("/{current},{history},{raw_index}/_refresh"),|r|r).await?;
-            let mut job=Job{revision:snapshot.stamp.revision as i32,token:Uuid::new_v4(),run_id:Uuid::new_v4(),mode:"existing".into(),page_size:64,delay_ms:0,cursor:Cursor::default()};
+            let mut job=Job{revision:snapshot.stamp.revision as i32,token:Uuid::new_v4(),run_id:Uuid::new_v4(),mode:"existing".into(),page_size:64,delay_ms:0,attempts:0,cursor:Cursor::default()};
             let started=Instant::now();let mut processed=0;let mut updated=0;let mut pages=0;
             while job.cursor.phase<1 {
                 let progress=service.refresh_product_page(&mut job,&snapshot).await?;processed+=progress.processed;updated+=progress.updated;pages+=1;

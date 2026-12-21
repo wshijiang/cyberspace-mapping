@@ -77,6 +77,9 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .route("/settings", web::get().to(get_settings))
             .route("/settings", web::put().to(put_settings))
             .route("/rebuild", web::post().to(rebuild))
+            .route("/rebuild/status", web::get().to(rebuild_status))
+            .route("/rebuild/cancel", web::post().to(cancel_rebuild))
+            .route("/rebuild/restart", web::post().to(restart_rebuild))
             .route("/coverage", web::get().to(coverage)),
     );
 }
@@ -103,6 +106,64 @@ async fn rebuild(
             HttpResponse::Accepted().json(json!({"success": true, "data": {"queued": true}}))
         }
         Ok(false) => HttpResponse::Ok().json(json!({"success": true, "data": {"queued": false}})),
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn rebuild_status(pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
+    match store::rebuild_status(&pool).await {
+        Ok(status) => HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store"))
+            .json(json!({"success": true, "data": status})),
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn cancel_rebuild(req: HttpRequest, pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
+    match store::cancel_rebuild(&pool).await {
+        Ok(cancelled) => {
+            audit_config(
+                &pool,
+                &req,
+                &user,
+                "cdn.rebuild.cancel",
+                "all",
+                json!({"cancelled": cancelled}),
+            )
+            .await;
+            HttpResponse::Ok().json(json!({"success": true, "data": {"cancelled": cancelled}}))
+        }
+        Err(error) => internal_error(error),
+    }
+}
+
+async fn restart_rebuild(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    es: web::Data<ElasticsearchService>,
+    user: UserBaseI,
+) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
+    if !es.enabled() {
+        return HttpResponse::ServiceUnavailable().json(json!({
+            "success": false,
+            "code": "cdn_rebuild_unavailable",
+            "message": "Elasticsearch 未启用，无法重新识别"
+        }));
+    }
+    match store::restart_rebuild(&pool).await {
+        Ok(queued) => {
+            audit_config(&pool, &req, &user, "cdn.rebuild.restart", "all", json!({})).await;
+            HttpResponse::Accepted().json(json!({"success": true, "data": {"queued": queued}}))
+        }
         Err(error) => internal_error(error),
     }
 }

@@ -2097,11 +2097,15 @@ ALTER TABLE product_rule_version ADD COLUMN IF NOT EXISTS apply_mode TEXT NOT NU
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'new_only'
     CHECK (mode IN ('new_only','existing','all'));
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'cancelled'
-    CHECK (status IN ('queued','running','paused','completed','cancelled','superseded'));
+    CHECK (status IN ('queued','running','paused','completed','cancelled','superseded','failed'));
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS run_id UUID;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS updated_count BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS page_size INT NOT NULL DEFAULT 512 CHECK (page_size BETWEEN 64 AND 2000);
 ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS delay_ms INT NOT NULL DEFAULT 100 CHECK (delay_ms BETWEEN 0 AND 10000);
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS requested_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS failed_at TIMESTAMPTZ;
+ALTER TABLE product_rule_backfill ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
 UPDATE product_rule_backfill SET status='completed' WHERE completed AND status='cancelled' AND run_id IS NULL;
 
 -- Scanner generation policies are administrator-managed, immutable per revision.

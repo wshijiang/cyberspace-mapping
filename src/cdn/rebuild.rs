@@ -22,6 +22,7 @@ const TICK_BUDGET: Duration = Duration::from_secs(1);
 const LEASE_SECONDS: i64 = 120;
 // Leave time for checkpointing before another worker can claim a slow job.
 const JOB_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_REBUILD_ATTEMPTS: i32 = 5;
 
 const INPUTS_FIELD: &str = "cdn_input_keys";
 const INPUTS_VERSION: &str = "v1";
@@ -40,6 +41,7 @@ struct RebuildJob {
     selectors: Vec<RebuildSelector>,
     cursor: Cursor,
     token: Uuid,
+    attempts: i32,
 }
 
 pub(crate) async fn run_worker(pool: Pool, es: ElasticsearchService) {
@@ -76,31 +78,109 @@ pub(crate) async fn process_one_tick(
     let mut cursor = job.cursor.clone();
     let mut visited = 0;
     let mut written = 0;
+    let mut estimated_total = None;
     let result = tokio::time::timeout(JOB_TIMEOUT, async {
         if active_matcher().rule_revision < job.revision {
             refresh_matcher(pool, false).await?;
         }
         let matcher = active_matcher();
-        rebuild_tick(es, &job, &matcher, &mut cursor, &mut visited, &mut written).await
+        rebuild_tick(
+            es,
+            &job,
+            &matcher,
+            &mut cursor,
+            &mut visited,
+            &mut written,
+            &mut estimated_total,
+        )
+        .await
     })
     .await
     .unwrap_or_else(|_| Err("CDN rebuild tick timed out".into()));
     let client = pool.get().await.map_err(|error| error.to_string())?;
-    let done = result.as_ref().is_ok_and(|done| *done);
-    let retry = result.is_err();
+    let visited_i64 = i64::try_from(visited).unwrap_or(i64::MAX);
+    let written_i64 = i64::try_from(written).unwrap_or(i64::MAX);
     let cursor = json!(cursor);
-    client.execute(
-        "UPDATE cdn_revision_job SET cursor = $3, done = $4, claim_token = NULL,
-         lease_expires_at = CASE WHEN $5 THEN clock_timestamp() + INTERVAL '10 seconds' ELSE NULL END
-         WHERE id = $1 AND claim_token = $2",
-        &[&job.id, &job.token, &cursor, &done, &retry],
-    ).await.map_err(|error| error.to_string())?;
     match result {
-        Ok(_) => {
-            info!(event = "CdnRebuildTickCompleted", job_id = job.id, target = %job.target, visited, written, done)
+        Ok(done) => {
+            client
+                .execute(
+                    "UPDATE cdn_revision_job
+                     SET cursor = $3,
+                         done = $4,
+                         completed_at = CASE WHEN $4 THEN clock_timestamp() ELSE completed_at END,
+                         visited_count = visited_count + $5,
+                         written_count = written_count + $6,
+                         estimated_total = COALESCE($7, estimated_total),
+                         attempts = 0,
+                         last_error = NULL,
+                         claim_token = NULL,
+                         lease_expires_at = NULL,
+                         updated_at = clock_timestamp()
+                     WHERE id = $1 AND claim_token = $2 AND cancelled_at IS NULL",
+                    &[
+                        &job.id,
+                        &job.token,
+                        &cursor,
+                        &done,
+                        &visited_i64,
+                        &written_i64,
+                        &estimated_total,
+                    ],
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            info!(
+                event = "CdnRebuildTickCompleted",
+                job_id = job.id,
+                target = %job.target,
+                visited,
+                written,
+                done
+            );
         }
         Err(error) => {
-            warn!(event = "CdnRebuildJobRetry", job_id = job.id, target = %job.target, visited, written, %error)
+            let next_attempts = job.attempts.saturating_add(1);
+            let failed = next_attempts >= MAX_REBUILD_ATTEMPTS;
+            let trimmed: String = error.chars().take(1000).collect();
+            client
+                .execute(
+                    "UPDATE cdn_revision_job
+                     SET cursor = $3,
+                         done = $4,
+                         visited_count = visited_count + $5,
+                         written_count = written_count + $6,
+                         estimated_total = COALESCE($7, estimated_total),
+                         attempts = $8,
+                         last_error = $9,
+                         failed_at = CASE WHEN $4 THEN clock_timestamp() ELSE NULL END,
+                         claim_token = NULL,
+                         lease_expires_at = CASE WHEN $4 THEN NULL ELSE clock_timestamp() + INTERVAL '10 seconds' END,
+                         updated_at = clock_timestamp()
+                     WHERE id = $1 AND claim_token = $2 AND cancelled_at IS NULL",
+                    &[
+                        &job.id,
+                        &job.token,
+                        &cursor,
+                        &failed,
+                        &visited_i64,
+                        &written_i64,
+                        &estimated_total,
+                        &next_attempts,
+                        &trimmed,
+                    ],
+                )
+                .await
+                .map_err(|err| err.to_string())?;
+            warn!(
+                event = if failed { "CdnRebuildJobFailed" } else { "CdnRebuildJobRetry" },
+                job_id = job.id,
+                target = %job.target,
+                attempts = next_attempts,
+                visited,
+                written,
+                %error
+            );
         }
     }
     Ok(true)
@@ -112,13 +192,14 @@ async fn claim_job(pool: &Pool) -> Result<Option<RebuildJob>, String> {
     let row = client.query_opt(
         "WITH candidate AS (
            SELECT id FROM cdn_revision_job
-           WHERE done = FALSE AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
+           WHERE done = FALSE AND failed_at IS NULL AND cancelled_at IS NULL
+             AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())
            ORDER BY COALESCE(last_claimed_at, created_at), id FOR UPDATE SKIP LOCKED LIMIT 1
          ) UPDATE cdn_revision_job j
          SET claim_token = $1, lease_expires_at = NOW() + ($2::BIGINT * INTERVAL '1 second'),
-             last_claimed_at = clock_timestamp()
+             last_claimed_at = clock_timestamp(), updated_at = clock_timestamp()
          FROM candidate WHERE j.id = candidate.id
-         RETURNING j.id, j.revision, j.kind, j.target, j.selectors, j.changed_cidrs, j.changed_suffixes, j.cursor",
+         RETURNING j.id, j.revision, j.kind, j.target, j.selectors, j.changed_cidrs, j.changed_suffixes, j.cursor, j.attempts",
         &[&token, &LEASE_SECONDS],
     ).await.map_err(|error| error.to_string())?;
     let Some(row) = row else {
@@ -150,6 +231,7 @@ async fn claim_job(pool: &Pool) -> Result<Option<RebuildJob>, String> {
         selectors,
         cursor,
         token,
+        attempts: row.get("attempts"),
     }))
 }
 
@@ -302,6 +384,7 @@ async fn rebuild_tick(
     cursor: &mut Cursor,
     visited: &mut usize,
     written: &mut usize,
+    estimated_total: &mut Option<i64>,
 ) -> Result<bool, String> {
     let domains = match job.target.as_str() {
         "current_endpoint" => false,
@@ -324,10 +407,12 @@ async fn rebuild_tick(
     let query = build_filter_query(selectors, domains);
     let now = Utc::now().timestamp_millis();
     let started = Instant::now();
+    let single_chunk = job.selectors.len() <= SELECTORS_PER_QUERY;
     for _ in 0..PAGES_PER_TICK {
+        let track_total = single_chunk && cursor.after.is_none() && estimated_total.is_none();
         let mut body = json!({
             "size": PAGE_SIZE,
-            "track_total_hits": false,
+            "track_total_hits": track_total,
             "seq_no_primary_term": true,
             "query": query,
             "_source": if domains {
@@ -345,6 +430,14 @@ async fn rebuild_tick(
             body["search_after"] = after.clone();
         }
         let response = es.cdn_rebuild_search(&index, &body).await?;
+        if track_total
+            && let Some(total) = response
+                .pointer("/hits/total/value")
+                .and_then(Value::as_u64)
+                .and_then(|v| i64::try_from(v).ok())
+        {
+            *estimated_total = Some(total);
+        }
         let hits = response
             .pointer("/hits/hits")
             .and_then(Value::as_array)
