@@ -1,12 +1,17 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use chrono::DateTime;
 use regex::Regex;
+use serde::Serialize;
 use serde_json::Value;
 
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_HTTP_HEADER_NAME_CHARS: usize = 128;
+const MAX_HTTP_HEADER_VALUE_BYTES: usize = 1_024;
+const MAX_HTTP_HEADER_TOTAL_BYTES: usize = 16 * 1024;
 const MAX_TLS_SUBJECT_CHARS: usize = 4_096;
 const MAX_TLS_NAMES: usize = 256;
 const MAX_TLS_NAME_CHARS: usize = 512;
@@ -18,11 +23,28 @@ static TITLE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 static HTML_TAG_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").expect("html tag regex is valid"));
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct HttpHeader {
+    pub(crate) name: String,
+    pub(crate) value: String,
+}
+
+impl HttpHeader {
+    pub(crate) fn formatted_line(&self) -> String {
+        if self.value.is_empty() {
+            format!("{}:", self.name)
+        } else {
+            format!("{}: {}", self.name, self.value)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SearchContent {
     pub(crate) title: Option<String>,
     pub(crate) http_body: Option<String>,
     pub(crate) http_body_truncated: bool,
+    pub(crate) http_headers: Vec<HttpHeader>,
     pub(crate) tls_mode: Option<String>,
     pub(crate) tls_version: Option<String>,
     pub(crate) tls_cipher_suite: Option<String>,
@@ -125,10 +147,13 @@ pub(crate) fn extract_search_content(data: Option<&Value>) -> SearchContent {
                 .then(|| classify_tls_mode("", data).to_owned())
         });
 
+    let http_headers = extract_http_headers(Some(data));
+
     SearchContent {
         title,
         http_body,
         http_body_truncated,
+        http_headers,
         tls_mode,
         tls_version,
         tls_cipher_suite,
@@ -141,6 +166,161 @@ pub(crate) fn extract_search_content(data: Option<&Value>) -> SearchContent {
         tls_fingerprint_sha256,
         tls_self_signed,
     }
+}
+
+pub(crate) fn normalize_http_header_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized: String = trimmed
+        .chars()
+        .take(MAX_HTTP_HEADER_NAME_CHARS)
+        .map(|ch| match ch {
+            '_' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn sanitize_http_header_value(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|&ch| ch != '\0')
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    truncate_utf8_bytes(trimmed, MAX_HTTP_HEADER_VALUE_BYTES).0
+}
+
+pub(crate) fn extract_http_headers(data: Option<&Value>) -> Vec<HttpHeader> {
+    struct Collector {
+        out: Vec<HttpHeader>,
+        seen: HashSet<(String, String)>,
+        total_bytes: usize,
+    }
+
+    impl Collector {
+        fn new() -> Self {
+            Self {
+                out: Vec::new(),
+                seen: HashSet::new(),
+                total_bytes: 0,
+            }
+        }
+
+        fn is_full(&self) -> bool {
+            self.out.len() >= MAX_HTTP_HEADERS || self.total_bytes >= MAX_HTTP_HEADER_TOTAL_BYTES
+        }
+
+        fn push(&mut self, raw_name: &str, raw_value: &str) {
+            if self.is_full() {
+                return;
+            }
+            let Some(name) = normalize_http_header_name(raw_name) else {
+                return;
+            };
+            let value = sanitize_http_header_value(raw_value);
+            let pair_bytes = name.len() + value.len() + 2;
+            if self.total_bytes.saturating_add(pair_bytes) > MAX_HTTP_HEADER_TOTAL_BYTES {
+                return;
+            }
+            let key = (name.clone(), value.clone());
+            if self.seen.insert(key) {
+                self.total_bytes += pair_bytes;
+                self.out.push(HttpHeader { name, value });
+            }
+        }
+
+        fn push_value(&mut self, raw_name: &str, value: &Value) {
+            if let Some(text) = value.as_str() {
+                self.push(raw_name, text);
+            } else if let Some(items) = value.as_array() {
+                for item in items.iter().take(16).filter_map(Value::as_str) {
+                    if self.is_full() {
+                        break;
+                    }
+                    self.push(raw_name, item);
+                }
+            }
+        }
+
+        fn collect_response(&mut self, response: &serde_json::Map<String, Value>) {
+            let Some(fields) = response.get("headers").and_then(Value::as_object) else {
+                return;
+            };
+            for (raw_name, value) in fields {
+                if self.is_full() {
+                    break;
+                }
+                if raw_name.eq_ignore_ascii_case("unknown")
+                    && let Some(items) = value.as_array()
+                    && (items.is_empty() || items.iter().any(Value::is_object))
+                {
+                    for entry in items.iter().take(MAX_HTTP_HEADERS) {
+                        if self.is_full() {
+                            break;
+                        }
+                        let Some(key) = entry.get("key").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if let Some(values) = entry.get("value") {
+                            self.push_value(key, values);
+                        }
+                    }
+                    continue;
+                }
+                self.push_value(raw_name, value);
+            }
+        }
+    }
+
+    let Some(data) = data else {
+        return Vec::new();
+    };
+    let mut collector = Collector::new();
+
+    if let Some(items) = data.get("evidence").and_then(Value::as_array) {
+        for item in items.iter().take(32) {
+            if collector.is_full() {
+                break;
+            }
+            let module = item.get("module").and_then(Value::as_str).unwrap_or("");
+            if !matches!(module, "http" | "https" | "doh") {
+                continue;
+            }
+            let before = collector.out.len();
+            if let Some(response) = item.pointer("/result/response").and_then(Value::as_object) {
+                collector.collect_response(response);
+            }
+            if collector.out.len() == before
+                && let Some(chain) = item
+                    .pointer("/result/redirect_response_chain")
+                    .and_then(Value::as_array)
+            {
+                for redirect in chain.iter().take(16).filter_map(Value::as_object) {
+                    if collector.is_full() {
+                        break;
+                    }
+                    collector.collect_response(redirect);
+                }
+            }
+        }
+    }
+
+    if collector.out.is_empty() {
+        for pointer in ["/result/response", "/response"] {
+            if let Some(response) = data.pointer(pointer).and_then(Value::as_object) {
+                collector.collect_response(response);
+                if !collector.out.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    collector.out
 }
 
 // New scanners mark the retained response body. Older scanners replaced the
@@ -478,6 +658,112 @@ mod tests {
             Default::default()
         );
     }
+
+    #[test]
+    fn extracts_normalized_http_headers_including_unknown_and_multivalue() {
+        let data = json!({
+            "schema_version": 2,
+            "evidence": [
+                {
+                    "module": "https",
+                    "result": {
+                        "response": {
+                            "headers": {
+                                "server": ["nginx/1.24.0"],
+                                "content_type": ["text/html; charset=utf-8"],
+                                "set_cookie": ["a=1; HttpOnly", "b=2; Secure"],
+                                "unknown": [
+                                    {"key": "X-Jenkins", "value": ["2.440"]},
+                                    {"key": "X_Powered_By", "value": "PHP/8.2.0"}
+                                ]
+                            }
+                        }
+                    }
+                },
+                {
+                    "module": "ssh",
+                    "result": {
+                        "response": {
+                            "headers": {"server": ["ignored"]}
+                        }
+                    }
+                }
+            ]
+        });
+
+        let headers = super::extract_http_headers(Some(&data));
+        let pairs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        assert!(pairs.contains(&("server", "nginx/1.24.0")));
+        assert!(pairs.contains(&("content-type", "text/html; charset=utf-8")));
+        assert!(pairs.contains(&("set-cookie", "a=1; HttpOnly")));
+        assert!(pairs.contains(&("set-cookie", "b=2; Secure")));
+        assert!(pairs.contains(&("x-jenkins", "2.440")));
+        assert!(pairs.contains(&("x-powered-by", "PHP/8.2.0")));
+        assert!(!pairs.iter().any(|(_, v)| *v == "ignored"));
+
+        let server = headers.iter().find(|h| h.name == "server").unwrap();
+        assert_eq!(server.formatted_line(), "server: nginx/1.24.0");
+    }
+
+    #[test]
+    fn falls_back_to_redirect_chain_and_legacy_response_headers() {
+        let redirect_only = json!({
+            "schema_version": 2,
+            "evidence": [{
+                "module": "http",
+                "result": {
+                    "redirect_response_chain": [{
+                        "status_code": 302,
+                        "headers": {"location": ["/login"], "server": ["openresty"]}
+                    }],
+                    "response": {"status_code": 200}
+                }
+            }]
+        });
+        let headers = super::extract_http_headers(Some(&redirect_only));
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.name == "location" && h.value == "/login")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.name == "server" && h.value == "openresty")
+        );
+
+        let legacy = json!({"response": {"headers": {"Server": "Apache/2.4"}}});
+        let headers = super::extract_http_headers(Some(&legacy));
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].name, "server");
+        assert_eq!(headers[0].value, "Apache/2.4");
+    }
+
+    #[test]
+    fn bounds_and_sanitizes_http_headers() {
+        let mut map = serde_json::Map::new();
+        for index in 0..80 {
+            map.insert(
+                format!("X-Header-{index}"),
+                json!(format!("val\r\n{index}\0")),
+            );
+        }
+        let data = json!({"response": {"headers": map}});
+        let headers = super::extract_http_headers(Some(&data));
+        assert_eq!(headers.len(), super::MAX_HTTP_HEADERS);
+        assert!(headers.iter().all(|h| !h.value.contains('\r')
+            && !h.value.contains('\n')
+            && !h.value.contains('\0')));
+
+        let huge_value = format!("{}界", "a".repeat(super::MAX_HTTP_HEADER_VALUE_BYTES));
+        let data = json!({"response": {"headers": {"x-big": [huge_value]}}});
+        let headers = super::extract_http_headers(Some(&data));
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].value.len(), super::MAX_HTTP_HEADER_VALUE_BYTES);
+    }
 }
 
 #[cfg(test)]
@@ -490,5 +776,15 @@ mod encrypted_dns_tests {
         assert_eq!(v.tls_mode.as_deref(), Some("implicit"));
         assert_eq!(v.tls_fingerprint_sha256.as_deref(), Some("abcd"));
         assert!(v.http_body.is_none());
+        assert!(
+            v.http_headers
+                .iter()
+                .any(|h| h.name == "server" && h.value == "resolver")
+        );
+        assert!(
+            v.http_headers
+                .iter()
+                .any(|h| h.name == "content-type" && h.value == "application/dns-message")
+        );
     }
 }

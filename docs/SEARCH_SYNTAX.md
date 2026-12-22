@@ -190,7 +190,7 @@ tag:生产环境
 
 冒号会根据字段转换为不同操作：
 
-- `service`、`banner`、`title`、`http_body`、`js_name`、`tls_subject`、`tls.issuer`、`tls.san`、`isp`、`org`、`city`、
+- `service`、`banner`、`title`、`http_body`、`http.header`、`http.header.<name>`、`js_name`、`tls_subject`、`tls.issuer`、`tls.san`、`isp`、`org`、`city`、
   `scanner`：转换为包含匹配 `~`；
 - 其他字段：转换为精确匹配 `=`；
 - `ip` 的值为 CIDR 时，按网段包含关系处理。
@@ -273,6 +273,9 @@ ip IN "2001:db8::/32"
 | `banner` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | 最新服务 Banner |
 | `title`、`http.title` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | 最新 HTTP 页面标题 |
 | `http_body`、`http.body` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN` | 截断后的最新 HTTP 正文，仅用于搜索 |
+| `http.header`、`header`、`http_header` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN`、`EXISTS` | 归一化后的 HTTP 响应头行（`name: value`），冒号简写为包含匹配，最少 2 个字符 |
+| `http.header_name`、`header_name`、`http_header_name` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN`、`EXISTS` | 归一化后的 HTTP 响应头名称（小写连字符，如 `x-powered-by`），支持字段值推荐 |
+| `http.header.<name>`、`header.<name>`、`http_header.<name>` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN`、`EXISTS` | 按指定响应头名称匹配其值（大小写不敏感，下划线自动归一为连字符），`EXISTS(http.header.<name>)` 判断该头是否存在 |
 | `icon_md5`、`icon`、`web.icon` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN`、`EXISTS` | favicon 内容 MD5（32 位十六进制，大小写不敏感），与 Hunter `web.icon` / 360 Quake `favicon.hash` 同算法 |
 | `js_name`、`js.name` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN`、`EXISTS` | 页面引用的外部 JS 路径；冒号简写为包含匹配 |
 | `js_md5`、`js.md5` | 文本 | `=`、`!=`、`~`、`!~`、`IN`、`NOT IN`、`EXISTS` | 外部 JS 内容 MD5，与 FOFA `js_md5` 同算法 |
@@ -295,6 +298,10 @@ port >= 8000 AND port <= 8999
 protocol = tcp AND port IN (22, 80, 443)
 service = "https" AND banner ~ "nginx"
 title ~ "camera" AND http.body ~ "hikvision"
+http.header ~ "X-Powered-By: PHP"
+http.header.server ~ "nginx" AND EXISTS(http.header.set-cookie)
+http.header_name = "x-jenkins"
+NOT EXISTS(http.header.strict-transport-security) AND service = "https"
 icon_md5 = "22eeab765346f14faf564a4709f98548"
 js_name ~ "jquery" AND port = 443
 js_md5 = "82ac3f14327a8b7ba49baa208d4eaa15"
@@ -306,8 +313,8 @@ tls.san = "mail.example.com"
 EXISTS(service) AND NOT EXISTS(banner)
 ```
 
-Banner、标题、HTTP Body 和 TLS Subject 查询值最少需要两个字符；其他文本值长度必须在
-1–128 个字符之间。搜索结果列表不会返回完整 HTTP Body。
+Banner、标题、HTTP Body、HTTP 整条响应头（`http.header`）和 TLS Subject 查询值最少需要两个字符；
+`http.header_name`、`http.header.<name>` 及其他文本值长度必须在 1–128 个字符之间。搜索结果列表不会返回完整 HTTP Body 和完整响应头索引字段。
 
 **网页资产字段的数据来源**：`icon_md5`、`js_name`、`js_md5` 来自扫描器的网页内容
 富化（`[service_detection.web_content]`，默认开启，可在扫描器配置页或服务器 CLI
@@ -415,7 +422,7 @@ port = 80 AND has_endpoint(port = 443 AND service = "https")
 `has_endpoint(...)` 内只允许使用端点字段：
 
 ```text
-port, protocol, service, banner, title, http_body, icon_md5, js_name, js_md5, tls.*, source
+port, protocol, service, banner, title, http_body, http.header, http.header_name, http.header.<name>, icon_md5, js_name, js_md5, tls.*, source
 ```
 
 资产字段应写在函数外部：

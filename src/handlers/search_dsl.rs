@@ -22,8 +22,21 @@ pub(crate) enum Expr {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Predicate {
     pub(crate) field: Field,
+    pub(crate) header_name: Option<String>,
     pub(crate) operator: Operator,
     pub(crate) values: Vec<String>,
+}
+
+impl Predicate {
+    fn display_name(&self) -> String {
+        if self.field == Field::HttpHeaderValue
+            && let Some(name) = self.header_name.as_deref()
+        {
+            format!("http.header.{name}")
+        } else {
+            self.field.display_name().to_owned()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -60,6 +73,9 @@ pub(crate) enum Field {
     CdnStatus,
     Title,
     HttpBody,
+    HttpHeader,
+    HttpHeaderName,
+    HttpHeaderValue,
     IconMd5,
     JsName,
     JsMd5,
@@ -288,7 +304,7 @@ impl ElasticsearchCompiler {
                     return Err(SearchSyntaxError::new(
                         format!(
                             "has_endpoint 中不能使用资产字段 {}",
-                            predicate.field.display_name()
+                            predicate.display_name()
                         ),
                         0,
                         0,
@@ -301,8 +317,26 @@ impl ElasticsearchCompiler {
                 {
                     Ok(Some(json!({"bool": {"must_not": [compiled]}})))
                 } else {
+                    let exists_filter = match predicate.field {
+                        Field::HttpHeaderName => json!({
+                            "nested": {
+                                "path": "http_headers",
+                                "query": {"exists": {"field": "http_headers.name"}}
+                            }
+                        }),
+                        Field::HttpHeaderValue => {
+                            let header_name = predicate.header_name.as_deref().unwrap_or_default();
+                            json!({
+                                "nested": {
+                                    "path": "http_headers",
+                                    "query": {"term": {"http_headers.name": header_name}}
+                                }
+                            })
+                        }
+                        _ => json!({"exists": {"field": es_field(predicate.field)}}),
+                    };
                     Ok(Some(json!({"bool": {
-                        "filter": [{"exists": {"field": es_field(predicate.field)}}],
+                        "filter": [exists_filter],
                         "must_not": [compiled]
                     }})))
                 }
@@ -357,7 +391,9 @@ impl ElasticsearchCompiler {
                 0,
             ));
         }
-        if let Some(path) = predicate.field.nested_search_path() {
+        if matches!(predicate.field, Field::Technology | Field::Product)
+            && let Some(path) = predicate.field.nested_search_path()
+        {
             let id_field = es_field(predicate.field);
             let version_field = format!("{path}.version");
             let nested_query = |query: Value| {
@@ -372,6 +408,12 @@ impl ElasticsearchCompiler {
                 };
                 json!({"nested":{"path":path,"query":query}})
             };
+            if predicate.field == Field::HttpHeaderName {
+                return self.compile_http_header_name(operator, &predicate.values);
+            }
+            if predicate.field == Field::HttpHeaderValue {
+                return self.compile_http_header_value(predicate, operator);
+            }
             if operator == Operator::Exists {
                 return Ok(nested_query(json!({"exists":{"field":id_field}})));
             }
@@ -406,6 +448,12 @@ impl ElasticsearchCompiler {
             } else {
                 query
             });
+        }
+        if predicate.field == Field::HttpHeaderName {
+            return self.compile_http_header_name(operator, &predicate.values);
+        }
+        if predicate.field == Field::HttpHeaderValue {
+            return self.compile_http_header_value(predicate, operator);
         }
         if operator == Operator::Exists {
             return Ok(json!({"exists": {"field": es_field(predicate.field)}}));
@@ -690,6 +738,153 @@ impl ElasticsearchCompiler {
         ))
     }
 
+    fn compile_http_header_name(
+        &self,
+        operator: Operator,
+        values: &[String],
+    ) -> Result<Value, SearchSyntaxError> {
+        let has_headers = json!({
+            "nested": {
+                "path": "http_headers",
+                "query": {"exists": {"field": "http_headers.name"}}
+            }
+        });
+        if operator == Operator::Exists {
+            return Ok(has_headers);
+        }
+        if matches!(
+            operator,
+            Operator::Greater | Operator::GreaterEq | Operator::Less | Operator::LessEq
+        ) {
+            return Err(unsupported_operator(Field::HttpHeaderName));
+        }
+        if values.is_empty() {
+            return Err(SearchSyntaxError::new("搜索值不能为空", 0, 0));
+        }
+        let mut normalized = Vec::with_capacity(values.len());
+        for value in values {
+            validate_text_value(Field::HttpHeaderName, value)?;
+            let name =
+                crate::search_content::normalize_http_header_name(value).ok_or_else(|| {
+                    SearchSyntaxError::new("http.header_name 不能为空或包含控制字符", 0, 0)
+                })?;
+            normalized.push(name);
+        }
+        let contains = matches!(operator, Operator::Contains | Operator::NotContains);
+        let inner = if contains {
+            let clauses = normalized
+                .iter()
+                .map(|value| {
+                    let pattern = format!("*{}*", escape_es_wildcard(value));
+                    json!({"wildcard": {"http_headers.name": {"value": pattern, "case_insensitive": true}}})
+                })
+                .collect::<Vec<_>>();
+            if clauses.len() == 1 {
+                clauses.into_iter().next().expect("one wildcard clause")
+            } else {
+                json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+            }
+        } else if normalized.len() == 1 {
+            json!({"term": {"http_headers.name": normalized.remove(0)}})
+        } else {
+            json!({"terms": {"http_headers.name": normalized}})
+        };
+        let positive = json!({"nested": {"path": "http_headers", "query": inner}});
+        if matches!(
+            operator,
+            Operator::NotEq | Operator::NotContains | Operator::NotIn
+        ) {
+            Ok(json!({"bool": {"filter": [has_headers], "must_not": [positive]}}))
+        } else {
+            Ok(positive)
+        }
+    }
+
+    fn compile_http_header_value(
+        &self,
+        predicate: &Predicate,
+        operator: Operator,
+    ) -> Result<Value, SearchSyntaxError> {
+        let Some(header_name) = predicate.header_name.as_deref() else {
+            return Err(SearchSyntaxError::new("HTTP 头部名称不能为空", 0, 0));
+        };
+        let has_header = json!({
+            "nested": {
+                "path": "http_headers",
+                "query": {"term": {"http_headers.name": header_name}}
+            }
+        });
+        if operator == Operator::Exists {
+            return Ok(has_header);
+        }
+        if matches!(
+            operator,
+            Operator::Greater | Operator::GreaterEq | Operator::Less | Operator::LessEq
+        ) {
+            return Err(SearchSyntaxError::new(
+                format!("字段 {} 不支持该操作符", predicate.display_name()),
+                0,
+                0,
+            ));
+        }
+        if predicate.values.is_empty() {
+            return Err(SearchSyntaxError::new("搜索值不能为空", 0, 0));
+        }
+        for value in &predicate.values {
+            let length = value.chars().count();
+            if !(1..=128).contains(&length) {
+                return Err(SearchSyntaxError::new(
+                    format!(
+                        "{} 的长度必须在 1 到 128 个字符之间",
+                        predicate.display_name()
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
+        let contains = matches!(operator, Operator::Contains | Operator::NotContains);
+        let clauses = predicate
+            .values
+            .iter()
+            .map(|value| {
+                let escaped = escape_es_wildcard(value);
+                let pattern = if contains {
+                    format!("*{escaped}*")
+                } else {
+                    escaped
+                };
+                json!({"wildcard": {"http_headers.value": {"value": pattern, "case_insensitive": true}}})
+            })
+            .collect::<Vec<_>>();
+        let value_match = if clauses.len() == 1 {
+            clauses.into_iter().next().expect("one wildcard clause")
+        } else {
+            json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+        };
+        let positive = json!({
+            "nested": {
+                "path": "http_headers",
+                "query": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"http_headers.name": header_name}},
+                            value_match
+                        ]
+                    }
+                }
+            }
+        });
+        if matches!(
+            operator,
+            Operator::NotEq | Operator::NotContains | Operator::NotIn
+        ) {
+            Ok(json!({"bool": {"filter": [has_header], "must_not": [positive]}}))
+        } else {
+            Ok(positive)
+        }
+    }
+
     fn compile_boolean(
         &self,
         field: Field,
@@ -769,6 +964,9 @@ pub(crate) fn es_field(field: Field) -> &'static str {
 
         Field::Title => "title",
         Field::HttpBody => "http_body",
+        Field::HttpHeader => "http_header",
+        Field::HttpHeaderName => "http_headers.name",
+        Field::HttpHeaderValue => "http_headers.value",
         Field::IconMd5 => "icon_md5",
         Field::JsName => "js_name",
         Field::JsMd5 => "js_md5",
@@ -814,6 +1012,7 @@ impl Field {
         match self {
             Self::Technology => Some("web.technologies"),
             Self::Product => Some("products"),
+            Self::HttpHeaderName | Self::HttpHeaderValue => Some("http_headers"),
             _ => None,
         }
     }
@@ -853,6 +1052,8 @@ impl Field {
 
             "title" | "http.title" => Some(Self::Title),
             "http_body" | "http.body" => Some(Self::HttpBody),
+            "http.header" | "header" | "http_header" => Some(Self::HttpHeader),
+            "http.header_name" | "header_name" | "http_header_name" => Some(Self::HttpHeaderName),
             "icon_md5" | "icon" | "web.icon" => Some(Self::IconMd5),
             "js_name" | "js.name" => Some(Self::JsName),
             "js_md5" | "js.md5" => Some(Self::JsMd5),
@@ -910,6 +1111,8 @@ impl Field {
 
             Self::Title => "title",
             Self::HttpBody => "http_body",
+            Self::HttpHeader | Self::HttpHeaderValue => "http.header",
+            Self::HttpHeaderName => "http.header_name",
             Self::IconMd5 => "icon_md5",
             Self::JsName => "js_name",
             Self::JsMd5 => "js_md5",
@@ -954,6 +1157,9 @@ impl Field {
                 | Self::CdnStatus
                 | Self::Title
                 | Self::HttpBody
+                | Self::HttpHeader
+                | Self::HttpHeaderName
+                | Self::HttpHeaderValue
                 | Self::IconMd5
                 | Self::JsName
                 | Self::JsMd5
@@ -978,6 +1184,8 @@ impl Field {
             | Self::Banner
             | Self::Title
             | Self::HttpBody
+            | Self::HttpHeader
+            | Self::HttpHeaderValue
             | Self::JsName
             | Self::TlsSubject
             | Self::TlsIssuer
@@ -1021,6 +1229,7 @@ impl Field {
             | Self::TlsSelfSigned
             | Self::IconMd5
             | Self::JsMd5
+            | Self::HttpHeaderName
             | Self::Source
             | Self::FirstSeen
             | Self::LastSeen => Operator::Eq,
@@ -1044,6 +1253,7 @@ fn parse_expression(query: &str) -> Result<(Expr, &str), SearchSyntaxError> {
     let expression = if let Ok(ip) = IpAddr::from_str(query) {
         Expr::Predicate(Predicate {
             field: Field::Ip,
+            header_name: None,
             operator: Operator::Eq,
             values: vec![ip.to_string()],
         })
@@ -1051,6 +1261,7 @@ fn parse_expression(query: &str) -> Result<(Expr, &str), SearchSyntaxError> {
         match normalize_network(query) {
             Ok(network) => Expr::Predicate(Predicate {
                 field: Field::Ip,
+                header_name: None,
                 operator: Operator::In,
                 values: vec![network],
             }),
@@ -1061,6 +1272,32 @@ fn parse_expression(query: &str) -> Result<(Expr, &str), SearchSyntaxError> {
     };
 
     Ok((expression, query))
+}
+
+fn parse_field_ref(value: &str) -> Option<(Field, Option<String>)> {
+    if let Some(field) = Field::parse(value) {
+        return Some((field, None));
+    }
+    let lower = value.to_ascii_lowercase();
+    let raw_header = lower
+        .strip_prefix("http.header.")
+        .or_else(|| lower.strip_prefix("header."))
+        .or_else(|| lower.strip_prefix("http_header."))?;
+    let normalized = normalize_query_header_name(raw_header)?;
+    Some((Field::HttpHeaderValue, Some(normalized)))
+}
+
+fn normalize_query_header_name(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 128
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || !raw.bytes().any(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(raw.to_ascii_lowercase().replace('_', "-"))
 }
 
 fn tokenize(input: &str) -> Result<Vec<Token>, SearchSyntaxError> {
@@ -1239,12 +1476,13 @@ impl Parser {
         if self.consume_keyword("EXISTS") {
             self.expect_kind(&TokenKind::LeftParen, "EXISTS 后需要左括号 (")?;
             let (field_name, token) = self.expect_word("EXISTS 中需要字段名")?;
-            let field = Field::parse(&field_name).ok_or_else(|| {
+            let (field, header_name) = parse_field_ref(&field_name).ok_or_else(|| {
                 SearchSyntaxError::new(format!("不支持字段 {field_name}"), token.start, token.end)
             })?;
             self.expect_kind(&TokenKind::RightParen, "EXISTS 缺少右括号 )")?;
             return Ok(Expr::Predicate(Predicate {
                 field,
+                header_name,
                 operator: Operator::Exists,
                 values: Vec::new(),
             }));
@@ -1261,7 +1499,7 @@ impl Parser {
     fn parse_predicate(&mut self) -> Result<Expr, SearchSyntaxError> {
         let (first, first_token) = self.expect_word("这里需要字段名")?;
         if let Some((field_name, shorthand_value)) = first.split_once(':')
-            && let Some(field) = Field::parse(field_name)
+            && let Some((field, header_name)) = parse_field_ref(field_name)
         {
             let value = if shorthand_value.is_empty() {
                 self.expect_value("冒号后需要搜索值")?
@@ -1270,12 +1508,13 @@ impl Parser {
             };
             return Ok(Expr::Predicate(Predicate {
                 field,
+                header_name,
                 operator: Operator::Colon,
                 values: vec![value],
             }));
         }
 
-        let field = Field::parse(&first).ok_or_else(|| {
+        let (field, header_name) = parse_field_ref(&first).ok_or_else(|| {
             SearchSyntaxError::new(
                 format!("不支持字段 {first}"),
                 first_token.start,
@@ -1292,6 +1531,7 @@ impl Parser {
         };
         Ok(Expr::Predicate(Predicate {
             field,
+            header_name,
             operator,
             values,
         }))
@@ -1512,7 +1752,7 @@ fn validate_text_value(field: Field, value: &str) -> Result<(), SearchSyntaxErro
     let length = value.chars().count();
     let minimum = if matches!(
         field,
-        Field::Banner | Field::Title | Field::HttpBody | Field::TlsSubject
+        Field::Banner | Field::Title | Field::HttpBody | Field::HttpHeader | Field::TlsSubject
     ) {
         2
     } else {
@@ -2000,5 +2240,129 @@ mod web_tests {
         };
         assert!(expired.to_string().contains(r#""cdn.status":"expired""#));
         assert!(parse_and_compile_elasticsearch("cdn = maybe").is_err());
+    }
+
+    #[test]
+    fn compiles_http_header_line_name_and_specific_header_queries() {
+        let line = match parse_and_compile_elasticsearch(
+            r#"http.header ~ "X-Powered-By: PHP" AND header:nginx AND EXISTS(http_header)"#,
+        )
+        .unwrap()
+        {
+            ElasticsearchCompilation::Supported(q) => q,
+            _ => panic!("expected supported"),
+        };
+        let line_text = line.to_string();
+        assert!(
+            line_text.contains(
+                r#""http_header":{"case_insensitive":true,"value":"*X-Powered-By: PHP*"}"#
+            )
+        );
+        assert!(line_text.contains(r#""http_header":{"case_insensitive":true,"value":"*nginx*"}"#));
+        assert!(line_text.contains(r#""exists":{"field":"http_header"}"#));
+
+        let by_name = match parse_and_compile_elasticsearch(
+            r#"http.header_name = "X_Jenkins" AND header_name != "Strict-Transport-Security" AND http_header_name ~ "x_elastic""#,
+        )
+        .unwrap()
+        {
+            ElasticsearchCompilation::Supported(q) => q,
+            _ => panic!("expected supported"),
+        };
+        let by_name_text = by_name.to_string();
+        assert!(by_name_text.contains(r#""http_headers.name":"x-jenkins""#));
+        assert!(by_name_text.contains(r#""http_headers.name":"strict-transport-security""#));
+        assert!(by_name_text.contains(r#""value":"*x-elastic*""#));
+        assert!(by_name_text.contains(r#""must_not""#));
+
+        let specific = match parse_and_compile_elasticsearch(
+            r#"http.header.Server ~ "nginx" AND header.Content_Type = "application/json" AND header.x-frame-options IN ("DENY", "SAMEORIGIN") AND EXISTS(http.header.x-jenkins)"#,
+        )
+        .unwrap()
+        {
+            ElasticsearchCompilation::Supported(q) => q,
+            _ => panic!("expected supported"),
+        };
+        let specific_text = specific.to_string();
+        assert!(specific_text.contains(r#""path":"http_headers""#));
+        assert!(specific_text.contains(r#""http_headers.name":"server""#));
+        assert!(
+            specific_text
+                .contains(r#""http_headers.value":{"case_insensitive":true,"value":"*nginx*"}"#)
+        );
+        assert!(specific_text.contains(r#""http_headers.name":"content-type""#));
+        assert!(specific_text.contains(
+            r#""http_headers.value":{"case_insensitive":true,"value":"application/json"}"#
+        ));
+        assert!(specific_text.contains(r#""http_headers.name":"x-frame-options""#));
+        assert!(specific_text.contains(r#""http_headers.name":"x-jenkins""#));
+
+        // Negation on specific header scopes existence to endpoints having that header.
+        let negated = match parse_and_compile_elasticsearch(r#"http.header.server != "cloudflare""#)
+            .unwrap()
+        {
+            ElasticsearchCompilation::Supported(q) => q,
+            _ => panic!("expected supported"),
+        };
+        assert_eq!(
+            negated.pointer("/bool/filter/0/nested/query/term/http_headers.name"),
+            Some(&json!("server"))
+        );
+        assert_eq!(
+            negated.pointer("/bool/must_not/0/nested/query/bool/filter/0/term/http_headers.name"),
+            Some(&json!("server"))
+        );
+
+        // NOT wraps nested existence cleanly too.
+        let not_expr =
+            match parse_and_compile_elasticsearch(r#"NOT http.header.server ~ "nginx""#).unwrap() {
+                ElasticsearchCompilation::Supported(q) => q,
+                _ => panic!("expected supported"),
+            };
+        assert_eq!(
+            not_expr.pointer("/bool/filter/0/nested/query/term/http_headers.name"),
+            Some(&json!("server"))
+        );
+
+        // NOT EXISTS checks absence of the header without requiring its presence.
+        let not_exists = match parse_and_compile_elasticsearch(
+            r#"NOT EXISTS(http.header.strict-transport-security)"#,
+        )
+        .unwrap()
+        {
+            ElasticsearchCompilation::Supported(q) => q,
+            _ => panic!("expected supported"),
+        };
+        assert!(not_exists.pointer("/bool/filter").is_none());
+        assert_eq!(
+            not_exists.pointer("/bool/must_not/0/nested/query/term/http_headers.name"),
+            Some(&json!("strict-transport-security"))
+        );
+
+        // Colon shorthand & has_endpoint work for HTTP header fields.
+        assert!(
+            parse_and_compile_elasticsearch(
+                r#"has_endpoint(header.server:nginx AND http.header_name:x-powered-by)"#
+            )
+            .is_ok()
+        );
+        // Single-char value is allowed for specific headers (e.g. x-xss-protection = 0).
+        assert!(parse_and_compile_elasticsearch(r#"http.header.x-xss-protection = "0""#).is_ok());
+
+        // Invalid syntax / operators / bounds are rejected.
+        for invalid in [
+            r#"http.header ~ "a""#,
+            r#"http.header. = "nginx""#,
+            r#"http.header.-- = "nginx""#,
+            r#"http.header.server > 1"#,
+            r#"http.header_name >= "a""#,
+            r#"http.header < "z""#,
+            r#"http.header.a.b = "x""#,
+        ] {
+            assert!(
+                parse_and_compile_elasticsearch(invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }

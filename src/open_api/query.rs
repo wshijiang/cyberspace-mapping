@@ -440,7 +440,7 @@ pub(crate) async fn endpoints(
     ];
     time_filter(&mut filters, p, s, "last_seen");
     filters.extend(extra);
-    let body = json!({"size":s.size()?+1,"track_total_hits":false,"query":{"bool":{"filter":filters}},"sort":[{"last_seen":"desc"},{"ip":"asc"},{"port":"asc"},{"endpoint_key":"asc"}],"_source":{"excludes":["http_body","data"]}});
+    let body = json!({"size":s.size()?+1,"track_total_hits":false,"query":{"bool":{"filter":filters}},"sort":[{"last_seen":"desc"},{"ip":"asc"},{"port":"asc"},{"endpoint_key":"asc"}],"_source":{"excludes":["http_body","http_header","http_headers","data"]}});
     let result = paged(pool, es, p, s, body, false).await?;
     Ok(
         json!({"items":result["items"].as_array().into_iter().flatten().map(|v|p.project_endpoint(v,s.fields.as_ref())).collect::<Vec<_>>(),"next_cursor":result["next_cursor"],"consistency":"live_projection","total_relation":"not_computed"}),

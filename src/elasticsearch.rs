@@ -51,7 +51,7 @@ struct BulkTiming {
 
 const OUTBOX_LOCK_TIMEOUT_MINUTES: i64 = 5;
 const SCAN_INDEX_SCHEMA_VERSION: &str = "5";
-const ENDPOINT_INDEX_SCHEMA_VERSION: &str = "9";
+const ENDPOINT_INDEX_SCHEMA_VERSION: &str = "10";
 // Leave headroom beneath Elasticsearch's default 4 KiB HTTP request-line limit.
 const SCAN_REQUEST_LINE_BUDGET: usize = 3 * 1024;
 const SCAN_INDEX_OPTIONS: &str = "allow_no_indices=true&ignore_unavailable=true";
@@ -2430,7 +2430,7 @@ impl ElasticsearchService {
             "from": offset,
             "size": limit,
             "track_total_hits": true,
-            "_source": {"excludes": ["http_body", "favicon.data_base64"]},
+            "_source": {"excludes": ["http_body", "http_header", "http_headers", "favicon.data_base64"]},
             "query": scoped_asset_query(scope_type, scope_id, filter),
             "sort": sort.clauses()
         });
@@ -4949,6 +4949,8 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "http_body": {"type": "match_only_text", "copy_to": "http_body_contains"},
                 "http_body_contains": {"type": "wildcard"},
                 "http_body_truncated": {"type": "boolean"},
+                "http_header": {"type": "wildcard"},
+                "http_headers": http_headers_mapping(),
                 "tls_mode": {"type": "keyword", "normalizer": "lowercase_normalizer"},
                 "tls_version": {"type": "keyword", "normalizer": "lowercase_normalizer"},
                 "tls_cipher_suite": {"type": "keyword", "normalizer": "lowercase_normalizer"},
@@ -5062,11 +5064,16 @@ fn endpoint_projection_document(
         .pointer("/data/service_detection_status")
         .and_then(Value::as_str)
         == Some("incomplete");
+    let search_http_headers = crate::search_content::extract_http_headers(observation.get("data"));
+    let http_header_lines = search_http_headers
+        .iter()
+        .map(crate::search_content::HttpHeader::formatted_line)
+        .collect::<Vec<_>>();
     // Failed/unidentified probes remain immutable observations, but do not
     // advance the successful-service clock or erase the last useful evidence.
     let is_service = kind.as_str() == Some("service")
         && !incomplete
-        && [
+        && ([
             "service",
             "banner",
             "title",
@@ -5080,7 +5087,7 @@ fn endpoint_projection_document(
                 .get(*field)
                 .and_then(Value::as_str)
                 .is_some_and(|value| !value.trim().is_empty())
-        });
+        }) || !search_http_headers.is_empty());
     let observed_at = DateTime::<Utc>::from_timestamp_millis(observed_at_ms)
         .expect("observed_at was validated")
         .to_rfc3339();
@@ -5194,6 +5201,8 @@ fn endpoint_projection_document(
         "title": observation.get("title").cloned().unwrap_or(Value::Null),
         "http_body": observation.get("http_body").cloned().unwrap_or(Value::Null),
         "http_body_truncated": observation.get("http_body_truncated").cloned().unwrap_or(json!(false)),
+        "http_header": http_header_lines,
+        "http_headers": search_http_headers,
         "tls_mode": observation.get("tls_mode").cloned().unwrap_or(Value::Null),
         "tls_version": observation.get("tls_version").cloned().unwrap_or(Value::Null),
         "tls_cipher_suite": observation.get("tls_cipher_suite").cloned().unwrap_or(Value::Null),
@@ -5381,6 +5390,10 @@ fn append_projection_update(
             for (def f : coalesceFields) {
                 if (ctx._source[f] == null && params.doc[f] != null) { ctx._source[f] = params.doc[f]; }
             }
+            if ((ctx._source.http_headers == null || ctx._source.http_headers.isEmpty()) && params.doc.http_headers != null && !params.doc.http_headers.isEmpty()) {
+                ctx._source.http_header = params.doc.http_header;
+                ctx._source.http_headers = params.doc.http_headers;
+            }
             if (federationFill) {
                 mergeFederationWeb(ctx._source, params.doc.web, params.max_technologies);
             } else {
@@ -5400,6 +5413,8 @@ fn append_projection_update(
             def title = ctx._source.title;
             def httpBody = ctx._source.http_body;
             def httpBodyTruncated = ctx._source.http_body_truncated;
+            def httpHeader = ctx._source.http_header;
+            def httpHeaders = ctx._source.http_headers;
             def tlsMode = ctx._source.tls_mode;
             def tlsVersion = ctx._source.tls_version;
             def tlsCipherSuite = ctx._source.tls_cipher_suite;
@@ -5445,6 +5460,8 @@ fn append_projection_update(
                     ctx._source.title = title;
                     ctx._source.http_body = httpBody;
                     ctx._source.http_body_truncated = httpBodyTruncated;
+                    ctx._source.http_header = httpHeader;
+                    ctx._source.http_headers = httpHeaders;
                     ctx._source.tls_mode = tlsMode;
                     ctx._source.tls_version = tlsVersion;
                     ctx._source.tls_cipher_suite = tlsCipherSuite;
@@ -5469,6 +5486,8 @@ fn append_projection_update(
                 ctx._source.title = params.doc.title;
                 ctx._source.http_body = params.doc.http_body;
                 ctx._source.http_body_truncated = params.doc.http_body_truncated;
+                ctx._source.http_header = params.doc.http_header;
+                ctx._source.http_headers = params.doc.http_headers;
                 ctx._source.tls_mode = params.doc.tls_mode;
                 ctx._source.tls_version = params.doc.tls_version;
                 ctx._source.tls_cipher_suite = params.doc.tls_cipher_suite;
@@ -5576,11 +5595,24 @@ fn index_mapping_update() -> Value {
             "tls_fingerprint_sha256": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 128},
             "tls_self_signed": {"type": "boolean"},
             "cdn_input_keys": {"type": "keyword", "ignore_above": 512},
+            "http_header": {"type": "wildcard"},
+            "http_headers": http_headers_mapping(),
             "tags": {"properties": tag_mapping_properties()}
         }
     });
     merge_web_assets_mapping(update.pointer_mut("/properties"));
     update
+}
+
+fn http_headers_mapping() -> Value {
+    json!({
+        "type": "nested",
+        "dynamic": "strict",
+        "properties": {
+            "name": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 128},
+            "value": {"type": "wildcard"}
+        }
+    })
 }
 
 fn service_fingerprint_mapping() -> Value {
@@ -6462,6 +6494,8 @@ mod tests {
             "products",
             "product_identification",
             "jarm",
+            "http_header",
+            "http_headers",
         ] {
             assert!(
                 definition
@@ -6478,6 +6512,63 @@ mod tests {
             definition.pointer("/mappings/properties/favicon/enabled"),
             Some(&serde_json::json!(false))
         );
+        assert_eq!(
+            definition.pointer("/mappings/properties/http_headers/type"),
+            Some(&serde_json::json!("nested"))
+        );
+        assert_eq!(
+            definition.pointer("/mappings/properties/http_headers/properties/name/type"),
+            Some(&serde_json::json!("keyword"))
+        );
+        assert_eq!(
+            definition.pointer("/mappings/properties/http_headers/properties/value/type"),
+            Some(&serde_json::json!("wildcard"))
+        );
+    }
+
+    #[test]
+    fn endpoint_projection_extracts_http_headers_for_search() {
+        let context = ScanBatchContext {
+            task_id: "task-1".into(),
+            execution_id: "exec-1".into(),
+            user_id: 1,
+            task_source: "manual".into(),
+            scanner_id: "scanner-1".into(),
+            scanner_name: Some("Scanner".into()),
+            upload_id: "upload-1".into(),
+            batch_index: 0,
+            is_final: true,
+        };
+        let observation = serde_json::json!({
+            "observation_key": "obs-1",
+            "kind": "service",
+            "ip_address": "192.0.2.10",
+            "port": 443,
+            "protocol": "tcp",
+            "service": "https",
+            "data": {
+                "schema_version": 2,
+                "evidence": [{
+                    "module": "https",
+                    "result": {
+                        "response": {
+                            "headers": {
+                                "server": ["nginx/1.24.0"],
+                                "content_type": ["text/html"],
+                                "unknown": [{"key": "X-Jenkins", "value": ["2.440"]}]
+                            }
+                        }
+                    }
+                }]
+            }
+        });
+        let doc = endpoint_projection_document(&context, &observation, 1_700_000_000_000);
+        let lines = doc["http_header"].as_array().unwrap();
+        assert!(lines.contains(&serde_json::json!("server: nginx/1.24.0")));
+        assert!(lines.contains(&serde_json::json!("content-type: text/html")));
+        assert!(lines.contains(&serde_json::json!("x-jenkins: 2.440")));
+        let structured = doc["http_headers"].as_array().unwrap();
+        assert!(structured.contains(&serde_json::json!({"name": "x-jenkins", "value": "2.440"})));
     }
 
     #[test]

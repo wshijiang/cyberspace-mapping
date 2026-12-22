@@ -142,6 +142,7 @@ fn negate(p: &Predicate) -> Option<Predicate> {
     };
     Some(Predicate {
         field: p.field,
+        header_name: p.header_name.clone(),
         operator,
         values: p.values.clone(),
     })
@@ -426,6 +427,7 @@ fn shodan_or(l: &Expr, r: &Expr, ctx: &mut Ctx) -> Result<String, String> {
         merged.extend(b.values.iter().cloned());
         let predicate = Predicate {
             field: a.field,
+            header_name: a.header_name.clone(),
             operator: Operator::In,
             values: merged,
         };

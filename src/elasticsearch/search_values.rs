@@ -52,6 +52,7 @@ impl TryFrom<String> for SearchValueField {
                 | Field::CdnProvider
                 | Field::CdnKind
                 | Field::CdnStatus
+                | Field::HttpHeaderName
                 | Field::Technology
                 | Field::Product),
             ) => Ok(Self(field)),
@@ -324,12 +325,23 @@ mod tests {
             serde_json::from_value::<SearchValueField>(json!("tls.cipher")).ok(),
             Some(SearchValueField(Field::TlsCipherSuite))
         );
+        let headers = search_values_body((
+            scope.0,
+            scope.1,
+            serde_json::from_value::<SearchValueField>(json!("http.header_name")).unwrap(),
+        ));
+        assert_eq!(headers["aggs"]["values"]["nested"]["path"], "http_headers");
+        assert_eq!(
+            headers["aggs"]["values"]["aggs"]["terms"]["terms"]["field"],
+            "http_headers.name"
+        );
         for invalid in [
             "ip",
             "domain",
             "port",
             "banner",
             "http.body",
+            "http.header",
             "scope_id",
             "products.id",
         ] {
