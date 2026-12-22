@@ -146,6 +146,9 @@ fn canonical_record_domain(value: &str) -> Result<String, String> {
             } else if !byte.is_ascii_graphic() && byte != b' ' {
                 return Err("DNS record name contains an invalid escape".into());
             }
+        } else if byte == b'*' && label.is_empty() {
+            // Hickory's ASCII name formatter leaves a leading wildcard '*' unescaped.
+            // Accept it as record evidence and emit its canonical decimal escape.
         } else if !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'_') {
             return Err("DNS record name contains an unescaped octet".into());
         }
@@ -434,6 +437,12 @@ fn canonical_rdata(
                 target_domain,
             ))
         }
+        "TXT" => {
+            // RFC 1035 permits empty or whitespace-only TXT character-strings
+            // (e.g. single-octet wire RDATA 0x00), which occur in real zones.
+            let value = answer.value.trim().to_owned();
+            Ok((value.clone(), value, None, None))
+        }
         // For RDATA that is not modelled into typed fields, preserve the scanner's
         // canonical wire/text representation unchanged except surrounding space.
         _ => {
@@ -507,6 +516,7 @@ mod tests {
             (r"\255.Example", r"\255.example", None),
             (r"a\ b.Example", r"a\032b.example", None),
             (r"a\ ", r"a\032", None),
+            ("*.Example.COM.", r"\042.example.com", None),
             (
                 r"\065PI.Example.COM.",
                 "api.example.com",
@@ -704,5 +714,86 @@ mod tests {
                 .unwrap()
                 .id
         );
+    }
+
+    #[test]
+    fn empty_and_whitespace_txt_answers_normalize_without_relaxing_other_records() {
+        let observation = DnsObservation {
+            observed_at: 1_700_000_000_000,
+            question: DnsQuestion {
+                name: "musicarts.com".into(),
+                record_type: "TXT".into(),
+                class: "IN".into(),
+            },
+            response_code: "NOERROR".into(),
+            authoritative: false,
+            truncated: false,
+            dnssec_authenticated: false,
+            answers: vec![
+                DnsAnswer {
+                    record_type: "TXT".into(),
+                    value: "".into(),
+                    ttl: 3600,
+                    priority: None,
+                    weight: None,
+                    port: None,
+                },
+                DnsAnswer {
+                    record_type: "TXT".into(),
+                    value: "   ".into(),
+                    ttl: 3600,
+                    priority: None,
+                    weight: None,
+                    port: None,
+                },
+                DnsAnswer {
+                    record_type: "TXT".into(),
+                    value: "v=spf1 -all".into(),
+                    ttl: 3600,
+                    priority: None,
+                    weight: None,
+                    port: None,
+                },
+            ],
+            authority: vec![],
+            additional: vec![],
+            resolver_ip: None,
+            resolver_id: Some("system".into()),
+            resolver_label: Some("系统 DNS".into()),
+            resolver_port: None,
+            resolver_transport: Some("system".into()),
+            client_subnet: None,
+            latency_ms: Some(42),
+        }
+        .normalize()
+        .unwrap();
+
+        assert_eq!(observation.answers[0].value, "");
+        assert_eq!(observation.answers[1].value, "");
+        assert_eq!(observation.answers[2].value, "v=spf1 -all");
+
+        // Normalization must remain idempotent and produce valid record identities.
+        let second_pass = observation.clone().normalize().unwrap();
+        let records = second_pass.answer_records("default", "system").unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].value, "");
+        assert_eq!(records[0].canonical_rdata, "");
+        assert_eq!(records[0].id, records[1].id);
+        assert_ne!(records[0].id, records[2].id);
+
+        for record_type in ["CAA", "SOA", "SVCB", "HTTPS"] {
+            let mut empty = DnsAnswer {
+                record_type: record_type.into(),
+                value: "   ".into(),
+                ttl: 60,
+                priority: None,
+                weight: None,
+                port: None,
+            };
+            assert!(
+                normalize_answer(&mut empty).is_err(),
+                "expected empty {record_type} value to be rejected"
+            );
+        }
     }
 }
