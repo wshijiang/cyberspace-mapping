@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::future::{Ready, ready};
 
 use actix_web::{
@@ -10,15 +11,51 @@ use futures_util::future::LocalBoxFuture;
 // Browser update checks read public repository tags from the GitHub API.
 // Keep this exception in connect-src so other resources remain same-origin.
 pub(crate) const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self' https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:;";
+const TURNSTILE_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self' https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com;";
 
-pub(crate) fn content_security_policy(req: &actix_web::HttpRequest) -> &'static str {
+pub(crate) fn content_security_policy(req: &actix_web::HttpRequest) -> Cow<'static, str> {
     let provider = crate::human_verification::request_provider_kind(req);
-    match provider {
-        crate::human_verification::config::ProviderKind::None => CONTENT_SECURITY_POLICY,
-        crate::human_verification::config::ProviderKind::Turnstile => {
-            "default-src 'self'; connect-src 'self' https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com;"
+    let analytics_csp = crate::web_analytics::request_csp_origins(req);
+    let turnstile = matches!(
+        provider,
+        crate::human_verification::config::ProviderKind::Turnstile
+    );
+
+    if analytics_csp.is_empty() {
+        return Cow::Borrowed(if turnstile {
+            TURNSTILE_CONTENT_SECURITY_POLICY
+        } else {
+            CONTENT_SECURITY_POLICY
+        });
+    }
+
+    let mut connect_sources: Vec<&str> = vec!["'self'", "https://api.github.com"];
+    for origin in &analytics_csp.connect_origins {
+        if !connect_sources.contains(&origin.as_str()) {
+            connect_sources.push(origin.as_str());
         }
     }
+
+    let mut script_sources: Vec<&str> = vec!["'self'"];
+    if turnstile {
+        script_sources.push("https://challenges.cloudflare.com");
+    }
+    for origin in &analytics_csp.script_origins {
+        if !script_sources.contains(&origin.as_str()) {
+            script_sources.push(origin.as_str());
+        }
+    }
+
+    let mut policy = format!(
+        "default-src 'self'; connect-src {}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src {};",
+        connect_sources.join(" "),
+        script_sources.join(" "),
+    );
+    if turnstile {
+        policy.push_str(" frame-src https://challenges.cloudflare.com;");
+    }
+
+    Cow::Owned(policy)
 }
 
 // There are two steps in middleware processing.
@@ -83,10 +120,13 @@ where
 
             // 在此拦截响应
 
-            res.headers_mut().insert(
-                header::CONTENT_SECURITY_POLICY,
-                header::HeaderValue::from_static(csp),
-            );
+            let csp_header = match csp {
+                Cow::Borrowed(static_policy) => header::HeaderValue::from_static(static_policy),
+                Cow::Owned(dynamic_policy) => header::HeaderValue::from_str(&dynamic_policy)
+                    .unwrap_or_else(|_| header::HeaderValue::from_static(CONTENT_SECURITY_POLICY)),
+            };
+            res.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, csp_header);
             if immutable_asset && res.status().is_success() {
                 res.headers_mut().insert(
                     header::CACHE_CONTROL,

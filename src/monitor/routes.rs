@@ -75,6 +75,8 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/audit/export", "读取审计事件导出"),
     ("GET /api/config/get", "读取系统基础配置"),
     ("GET /api/config/human-verification", "读取登录保护配置"),
+    ("GET /api/config/web-analytics", "读取网站分析配置"),
+    ("GET /api/web-analytics/public", "读取网站分析公开配置"),
     ("GET /api/config/mail", "读取邮件配置"),
     ("GET /api/config/monitor/operations", "慢检测操作目录"),
     ("GET /api/config/runtime/{namespace}", "运行时配置"),
@@ -374,6 +376,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("PUT /api/domain-discovery/settings", "保存域名发现代理"),
     ("PUT /api/federation/sources/{id}", "更新联测数据源"),
     ("PUT /api/config/human-verification", "保存登录保护配置"),
+    ("PUT /api/config/web-analytics", "保存网站分析配置"),
     (
         "PUT /api/mail/templates/{template_key}/draft",
         "更新邮件模板草稿",

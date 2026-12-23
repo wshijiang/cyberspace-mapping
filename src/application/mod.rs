@@ -423,6 +423,11 @@ pub async fn run(args: Clis) -> io::Result<()> {
         .await
         .map_err(|_| io::Error::other("无法加载登录保护配置"))?,
     );
+    let web_analytics = web::Data::new(
+        crate::web_analytics::settings::ManagedWebAnalytics::initialize(db_pool.clone())
+            .await
+            .map_err(|_| io::Error::other("无法加载网站分析配置"))?,
+    );
     let runtime_settings = RuntimeSettings::load(
         &db_pool,
         RuntimeSettingsBootstrap {
@@ -1051,6 +1056,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         App::new()
             .app_data(resource_events.clone())
             .app_data(human_verification.clone())
+            .app_data(web_analytics.clone())
             .app_data(health_state.clone())
             .app_data(tls_config.clone())
             .app_data(web::Data::new(config_check.clone()))

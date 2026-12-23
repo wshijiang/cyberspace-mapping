@@ -60,6 +60,7 @@ fn reports(cfg: &mut web::ServiceConfig) {
 
 fn identity(cfg: &mut web::ServiceConfig) {
     cfg.configure(crate::human_verification::configure);
+    cfg.configure(crate::web_analytics::configure);
     cfg.configure(crate::sso::http::configure);
     cfg.configure(crate::sso::browser::configure);
     cfg.service(

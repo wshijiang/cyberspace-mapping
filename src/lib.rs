@@ -114,6 +114,7 @@ pub(crate) use web_support::{FrontEndErrorInfo, front_end_error_page};
 pub mod http;
 pub mod human_verification;
 pub(crate) mod readiness;
+pub mod web_analytics;
 
 pub mod application;
 

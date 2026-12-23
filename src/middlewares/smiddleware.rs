@@ -118,7 +118,8 @@ where
             || scanner_api_request
             || crate::sso::browser::public_request(req.method(), &path)
             || crate::sso::scim::is_request(&path)
-            || crate::human_verification::is_public_request(req.method(), &path);
+            || crate::human_verification::is_public_request(req.method(), &path)
+            || crate::web_analytics::is_public_request(req.method(), &path);
         let legacy_dashboard = path.starts_with("/dashboard")
             && req
                 .app_data::<web::Data<crate::frontend_deployment::Deployment>>()

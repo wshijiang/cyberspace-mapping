@@ -528,4 +528,46 @@ mod tests {
             );
         }
     }
+
+    #[actix_web::test]
+    async fn web_analytics_origins_are_added_to_csp_when_enabled() {
+        let mut cfg = crate::web_analytics::config::WebAnalyticsConfig {
+            provider: crate::web_analytics::config::ProviderKind::Umami,
+            umami: crate::web_analytics::config::UmamiConfig {
+                script_url: "https://umami.example.com/script.js".into(),
+                website_id: "site-123".into(),
+                host_url: "https://ingest.example.com".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.normalize_and_validate().unwrap();
+        let analytics =
+            web::Data::new(crate::web_analytics::settings::WebAnalyticsState::from_config(cfg));
+
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(analytics)
+                .wrap(SHeaderM)
+                .default_service(web::to(|| async {
+                    HttpResponse::Ok()
+                        .content_type("text/html")
+                        .body("<!doctype html>")
+                })),
+        )
+        .await;
+
+        let request = actix_test::TestRequest::get().uri("/").to_request();
+        let response = actix_test::call_service(&app, request).await;
+        let policy = response
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("script-src 'self' https://umami.example.com;"));
+        assert!(policy.contains(
+            "connect-src 'self' https://api.github.com https://umami.example.com https://ingest.example.com;"
+        ));
+    }
 }

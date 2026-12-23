@@ -113,7 +113,7 @@ where
                 .insert_header((header::STRICT_TRANSPORT_SECURITY, "max-age=315360000;"))
                 .insert_header((
                     header::CONTENT_SECURITY_POLICY,
-                    content_security_policy(req.request()),
+                    content_security_policy(req.request()).as_ref(),
                 ))
                 .json(body);
 
@@ -155,6 +155,11 @@ fn policy_for_path(path: &str) -> Option<RateLimitPolicy> {
                 message: "验证配置请求过于频繁，请稍后再试",
             })
         }
+        crate::web_analytics::PUBLIC_CONFIG_PATH => Some(RateLimitPolicy {
+            max_requests: 120,
+            window: Duration::from_secs(60),
+            message: "网站分析配置请求过于频繁，请稍后再试",
+        }),
         "/api/scanner/diagnostics/chunk"
         | "/api/scanner/diagnostics/upload-status"
         | "/api/scanner/diagnostics/ack"
