@@ -1,20 +1,19 @@
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
-use std::{net::IpAddr, time::Duration};
+use std::net::IpAddr;
 
-use crate::{
-    network_proxy::GlobalProxyState,
-    outbound_proxy::{ProxyConfig, ProxyMode},
-};
+use crate::network_proxy::GlobalProxyState;
 
 use super::{
-    VerificationError,
-    config::{HumanVerificationConfig, ProviderKind, hostname},
-    provider::{PublicConfig, VerificationProvider, WidgetConfig},
+    Proof, VerificationError,
+    config::{HumanVerificationConfig, ProviderKind},
+    provider::{
+        PublicConfig, VerificationProvider, WidgetConfig, build_default_client, hostname_allowed,
+        read_bounded_response, resolve_client,
+    },
 };
 
 const SITEVERIFY: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
-const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
 pub(super) struct Turnstile {
     client: reqwest::Client,
@@ -48,14 +47,7 @@ impl Turnstile {
         config: HumanVerificationConfig,
         network_proxy: Option<GlobalProxyState>,
     ) -> std::io::Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
-            .timeout(Duration::from_millis(config.timeout_ms))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| {
-                std::io::Error::other("cannot initialize human verification HTTP client")
-            })?;
+        let client = build_default_client(&config)?;
         Ok(Self {
             client,
             config,
@@ -92,49 +84,15 @@ impl Turnstile {
         {
             body["remoteip"] = ip.to_string().into();
         }
-        let client = match &self.network_proxy {
-            Some(network_proxy) => {
-                let local = ProxyConfig {
-                    mode: ProxyMode::System,
-                    url: String::new(),
-                };
-                let effective = network_proxy
-                    .resolve(&local)
-                    .await
-                    .map_err(|_| VerificationError::Unavailable("proxy_configuration"))?;
-                let builder = reqwest::Client::builder()
-                    .https_only(true)
-                    .connect_timeout(Duration::from_millis(self.config.connect_timeout_ms))
-                    .timeout(Duration::from_millis(self.config.timeout_ms))
-                    .redirect(reqwest::redirect::Policy::none());
-                effective
-                    .apply_to(builder)
-                    .map_err(|_| VerificationError::Unavailable("proxy_configuration"))?
-                    .build()
-                    .map_err(|_| VerificationError::Unavailable("proxy_configuration"))?
-            }
-            None => self.client.clone(),
-        };
-        let mut response = client
+        let client =
+            resolve_client(&self.client, &self.config, self.network_proxy.as_ref()).await?;
+        let response = client
             .post(&self.endpoint)
             .json(&body)
             .send()
             .await
             .map_err(|_| VerificationError::Unavailable("transport"))?;
-        if !response.status().is_success() {
-            return Err(VerificationError::Unavailable("upstream_status"));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| VerificationError::Unavailable("response_read"))?
-        {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(VerificationError::Unavailable("response_size"));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_bounded_response(response).await?;
         let result: Response = serde_json::from_slice(&bytes)
             .map_err(|_| VerificationError::Unavailable("invalid_response"))?;
         if !result.success {
@@ -152,20 +110,10 @@ impl Turnstile {
                 Err(VerificationError::Rejected("invalid_token"))
             };
         }
-        let actual_hostname = result.hostname.as_deref().and_then(hostname);
-        if actual_hostname.is_none()
-            || !self
-                .config
-                .turnstile
-                .allowed_hostnames
-                .iter()
-                .filter_map(|allowed| hostname(allowed))
-                .any(|allowed| {
-                    actual_hostname.as_ref().is_some_and(|actual| {
-                        actual == &allowed || actual.ends_with(&format!(".{allowed}"))
-                    })
-                })
-        {
+        if !hostname_allowed(
+            result.hostname.as_deref(),
+            &self.config.turnstile.allowed_hostnames,
+        ) {
             return Err(VerificationError::Rejected("hostname_mismatch"));
         }
         if result.action.as_deref() != Some(action) {
@@ -193,12 +141,19 @@ impl VerificationProvider for Turnstile {
         }
     }
 
+    fn validate_proof(&self, proof: &Proof) -> Result<(), VerificationError> {
+        if proof.token.trim().is_empty() || proof.token.len() > 2048 {
+            return Err(VerificationError::InvalidInput);
+        }
+        Ok(())
+    }
+
     fn verify<'a>(
         &'a self,
-        token: &'a str,
+        proof: &'a Proof,
         action: &'static str,
         client_ip: Option<IpAddr>,
     ) -> BoxFuture<'a, Result<(), VerificationError>> {
-        Box::pin(self.validate(token, action, client_ip))
+        Box::pin(self.validate(&proof.token, action, client_ip))
     }
 }

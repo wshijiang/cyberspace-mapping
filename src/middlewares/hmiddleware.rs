@@ -12,24 +12,36 @@ use futures_util::future::LocalBoxFuture;
 // Keep this exception in connect-src so other resources remain same-origin.
 pub(crate) const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self' https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:;";
 const TURNSTILE_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self' https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com;";
+const RECAPTCHA_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self' https://api.github.com https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://www.gstatic.com; script-src 'self' https://www.google.com https://www.gstatic.com; frame-src https://www.google.com https://recaptcha.google.com;";
+const GEETEST_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self' https://api.github.com https://gcaptcha4.geetest.com https://static.geetest.com; style-src 'self' 'unsafe-inline' https://static.geetest.com; img-src 'self' data: https://static.geetest.com; script-src 'self' https://static.geetest.com https://gcaptcha4.geetest.com;";
 
 pub(crate) fn content_security_policy(req: &actix_web::HttpRequest) -> Cow<'static, str> {
+    use crate::human_verification::config::ProviderKind;
+
     let provider = crate::human_verification::request_provider_kind(req);
     let analytics_csp = crate::web_analytics::request_csp_origins(req);
-    let turnstile = matches!(
-        provider,
-        crate::human_verification::config::ProviderKind::Turnstile
-    );
 
     if analytics_csp.is_empty() {
-        return Cow::Borrowed(if turnstile {
-            TURNSTILE_CONTENT_SECURITY_POLICY
-        } else {
-            CONTENT_SECURITY_POLICY
+        return Cow::Borrowed(match provider {
+            ProviderKind::Turnstile => TURNSTILE_CONTENT_SECURITY_POLICY,
+            ProviderKind::Recaptcha => RECAPTCHA_CONTENT_SECURITY_POLICY,
+            ProviderKind::Geetest => GEETEST_CONTENT_SECURITY_POLICY,
+            ProviderKind::None => CONTENT_SECURITY_POLICY,
         });
     }
 
     let mut connect_sources: Vec<&str> = vec!["'self'", "https://api.github.com"];
+    match provider {
+        ProviderKind::Recaptcha => {
+            connect_sources.push("https://www.google.com");
+            connect_sources.push("https://www.gstatic.com");
+        }
+        ProviderKind::Geetest => {
+            connect_sources.push("https://gcaptcha4.geetest.com");
+            connect_sources.push("https://static.geetest.com");
+        }
+        ProviderKind::Turnstile | ProviderKind::None => {}
+    }
     for origin in &analytics_csp.connect_origins {
         if !connect_sources.contains(&origin.as_str()) {
             connect_sources.push(origin.as_str());
@@ -37,8 +49,19 @@ pub(crate) fn content_security_policy(req: &actix_web::HttpRequest) -> Cow<'stat
     }
 
     let mut script_sources: Vec<&str> = vec!["'self'"];
-    if turnstile {
-        script_sources.push("https://challenges.cloudflare.com");
+    match provider {
+        ProviderKind::Turnstile => {
+            script_sources.push("https://challenges.cloudflare.com");
+        }
+        ProviderKind::Recaptcha => {
+            script_sources.push("https://www.google.com");
+            script_sources.push("https://www.gstatic.com");
+        }
+        ProviderKind::Geetest => {
+            script_sources.push("https://static.geetest.com");
+            script_sources.push("https://gcaptcha4.geetest.com");
+        }
+        ProviderKind::None => {}
     }
     for origin in &analytics_csp.script_origins {
         if !script_sources.contains(&origin.as_str()) {
@@ -46,13 +69,32 @@ pub(crate) fn content_security_policy(req: &actix_web::HttpRequest) -> Cow<'stat
         }
     }
 
+    let style_src = if provider == ProviderKind::Geetest {
+        "'self' 'unsafe-inline' https://static.geetest.com"
+    } else {
+        "'self' 'unsafe-inline'"
+    };
+    let img_src = match provider {
+        ProviderKind::Recaptcha => "'self' data: https://www.gstatic.com",
+        ProviderKind::Geetest => "'self' data: https://static.geetest.com",
+        ProviderKind::Turnstile | ProviderKind::None => "'self' data:",
+    };
+
     let mut policy = format!(
-        "default-src 'self'; connect-src {}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src {};",
+        "default-src 'self'; connect-src {}; style-src {}; img-src {}; script-src {};",
         connect_sources.join(" "),
+        style_src,
+        img_src,
         script_sources.join(" "),
     );
-    if turnstile {
-        policy.push_str(" frame-src https://challenges.cloudflare.com;");
+    match provider {
+        ProviderKind::Turnstile => {
+            policy.push_str(" frame-src https://challenges.cloudflare.com;");
+        }
+        ProviderKind::Recaptcha => {
+            policy.push_str(" frame-src https://www.google.com https://recaptcha.google.com;");
+        }
+        ProviderKind::Geetest | ProviderKind::None => {}
     }
 
     Cow::Owned(policy)

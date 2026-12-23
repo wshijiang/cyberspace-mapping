@@ -7,6 +7,8 @@ pub enum ProviderKind {
     #[default]
     None,
     Turnstile,
+    Recaptcha,
+    Geetest,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -19,6 +21,8 @@ pub struct HumanVerificationConfig {
     pub max_in_flight: usize,
     pub send_remote_ip: bool,
     pub turnstile: TurnstileConfig,
+    pub recaptcha: RecaptchaConfig,
+    pub geetest: GeetestConfig,
 }
 
 impl Default for HumanVerificationConfig {
@@ -31,6 +35,8 @@ impl Default for HumanVerificationConfig {
             max_in_flight: 32,
             send_remote_ip: false,
             turnstile: TurnstileConfig::default(),
+            recaptcha: RecaptchaConfig::default(),
+            geetest: GeetestConfig::default(),
         }
     }
 }
@@ -49,6 +55,40 @@ impl fmt::Debug for TurnstileConfig {
             .field("site_key", &self.site_key)
             .field("secret_key", &"[REDACTED]")
             .field("allowed_hostnames", &self.allowed_hostnames)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecaptchaConfig {
+    pub site_key: String,
+    pub secret_key: String,
+    pub allowed_hostnames: Vec<String>,
+}
+
+impl fmt::Debug for RecaptchaConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecaptchaConfig")
+            .field("site_key", &self.site_key)
+            .field("secret_key", &"[REDACTED]")
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeetestConfig {
+    pub captcha_id: String,
+    pub captcha_key: String,
+}
+
+impl fmt::Debug for GeetestConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeetestConfig")
+            .field("captcha_id", &self.captcha_id)
+            .field("captcha_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -83,19 +123,47 @@ impl HumanVerificationConfig {
         if self.actions != ["login"] {
             return Err("human_verification.actions 当前必须为 [\"login\"]".into());
         }
-        if self.provider == ProviderKind::Turnstile
-            && (self.turnstile.site_key.trim().is_empty()
-                || self.turnstile.secret_key.trim().is_empty()
-                || self.turnstile.allowed_hostnames.is_empty()
-                || self
-                    .turnstile
-                    .allowed_hostnames
-                    .iter()
-                    .any(|v| hostname(v).is_none()))
-        {
-            return Err(
-                "启用 Turnstile 必须提供 site_key、secret_key 和有效 allowed_hostnames".into(),
-            );
+        match self.provider {
+            ProviderKind::None => {}
+            ProviderKind::Turnstile => {
+                if self.turnstile.site_key.trim().is_empty()
+                    || self.turnstile.secret_key.trim().is_empty()
+                    || self.turnstile.allowed_hostnames.is_empty()
+                    || self
+                        .turnstile
+                        .allowed_hostnames
+                        .iter()
+                        .any(|v| hostname(v).is_none())
+                {
+                    return Err(
+                        "启用 Turnstile 必须提供 site_key、secret_key 和有效 allowed_hostnames"
+                            .into(),
+                    );
+                }
+            }
+            ProviderKind::Recaptcha => {
+                if self.recaptcha.site_key.trim().is_empty()
+                    || self.recaptcha.secret_key.trim().is_empty()
+                    || self.recaptcha.allowed_hostnames.is_empty()
+                    || self
+                        .recaptcha
+                        .allowed_hostnames
+                        .iter()
+                        .any(|v| hostname(v).is_none())
+                {
+                    return Err(
+                        "启用 Google reCAPTCHA 必须提供 site_key、secret_key 和有效 allowed_hostnames"
+                            .into(),
+                    );
+                }
+            }
+            ProviderKind::Geetest => {
+                if self.geetest.captcha_id.trim().is_empty()
+                    || self.geetest.captcha_key.trim().is_empty()
+                {
+                    return Err("启用极验 Geetest 必须提供 captcha_id 和 captcha_key".into());
+                }
+            }
         }
         Ok(())
     }
@@ -107,7 +175,9 @@ impl HumanVerificationConfig {
             "provider": value.provider, "actions": value.actions,
             "timeout_ms": value.timeout_ms, "connect_timeout_ms": value.connect_timeout_ms,
             "max_in_flight": value.max_in_flight, "send_remote_ip": value.send_remote_ip,
-            "turnstile": {"site_key":"", "allowed_hostnames":[]}
+            "turnstile": {"site_key":"", "allowed_hostnames":[]},
+            "recaptcha": {"site_key":"", "allowed_hostnames":[]},
+            "geetest": {"captcha_id":""}
         })
     }
 }

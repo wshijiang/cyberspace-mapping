@@ -229,6 +229,15 @@ site_key = ""
 secret_key = ""
 allowed_hostnames = []
 
+[human_verification.recaptcha]
+site_key = ""
+secret_key = ""
+allowed_hostnames = []
+
+[human_verification.geetest]
+captcha_id = ""
+captcha_key = ""
+
 [sso_trust]
 issuer = ""
 web_origin = ""

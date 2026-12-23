@@ -75,8 +75,13 @@ elasticsearch.write_wait_for_active_shards
 frontend.directory
 human_verification.actions
 human_verification.connect_timeout_ms
+human_verification.geetest.captcha_id
+human_verification.geetest.captcha_key
 human_verification.max_in_flight
 human_verification.provider
+human_verification.recaptcha.allowed_hostnames
+human_verification.recaptcha.secret_key
+human_verification.recaptcha.site_key
 human_verification.send_remote_ip
 human_verification.timeout_ms
 human_verification.turnstile.allowed_hostnames

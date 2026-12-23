@@ -71,6 +71,7 @@ fn service(config: HumanVerificationConfig, url: String) -> HumanVerificationSer
 fn proof() -> Proof {
     Proof {
         token: "opaque-proof".into(),
+        ..Proof::default()
     }
 }
 
@@ -80,7 +81,13 @@ async fn disabled_needs_neither_proof_nor_network_and_has_no_private_config() {
     assert!(service.verify_login(None, None).await.is_ok());
     assert!(
         service
-            .verify_login(Some(&Proof { token: "".into() }), None)
+            .verify_login(
+                Some(&Proof {
+                    token: "".into(),
+                    ..Proof::default()
+                }),
+                None
+            )
             .await
             .is_ok()
     );
@@ -223,7 +230,15 @@ async fn input_limits_and_concurrency_reject_without_outbound_calls() {
     );
     for token in [" ".into(), "x".repeat(2049)] {
         assert_eq!(
-            service.verify_login(Some(&Proof { token }), None).await,
+            service
+                .verify_login(
+                    Some(&Proof {
+                        token,
+                        ..Proof::default()
+                    }),
+                    None
+                )
+                .await,
             Err(VerificationError::InvalidInput)
         );
     }
@@ -550,4 +565,164 @@ async fn valid_proof_reaches_existing_password_handler_and_disabled_login_remain
         1,
         "disabled login must not make Siteverify calls"
     );
+}
+
+fn mock_form(
+    status: StatusCode,
+    body: String,
+) -> (String, ServerHandle, Arc<Mutex<Vec<(String, String)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/verify", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let server = HttpServer::new(move || {
+        let body = body.clone();
+        let requests = recorded.clone();
+        App::new().route(
+            "/verify",
+            web::post().to(move |req: HttpRequest, raw: String| {
+                let body = body.clone();
+                requests
+                    .lock()
+                    .unwrap()
+                    .push((req.query_string().to_owned(), raw));
+                async move { HttpResponse::build(status).body(body) }
+            }),
+        )
+    })
+    .workers(1)
+    .listen(listener)
+    .unwrap()
+    .run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+    (url, handle, requests)
+}
+
+#[actix_web::test]
+async fn recaptcha_validates_form_payload_hostname_and_errors() {
+    let config = HumanVerificationConfig {
+        provider: ProviderKind::Recaptcha,
+        send_remote_ip: true,
+        recaptcha: config::RecaptchaConfig {
+            site_key: "recaptcha-site-key".into(),
+            secret_key: "recaptcha-secret-key".into(),
+            allowed_hostnames: vec!["console.example.com".into()],
+        },
+        ..HumanVerificationConfig::default()
+    };
+    assert!(config.validate().is_ok());
+    let (url, handle, requests) = mock_form(
+        StatusCode::OK,
+        json!({"success": true, "hostname": "sub.console.example.com"}).to_string(),
+    );
+    let svc = HumanVerificationService {
+        permits: Arc::new(Semaphore::new(config.max_in_flight)),
+        timeout: Duration::from_millis(config.timeout_ms),
+        provider: Some(Arc::new(recaptcha::Recaptcha::with_endpoint(
+            config.clone(),
+            url,
+        ))),
+    };
+    assert!(
+        svc.verify_login(Some(&proof()), Some("192.0.2.9".parse().unwrap()))
+            .await
+            .is_ok()
+    );
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].1.contains("secret=recaptcha-secret-key"));
+    assert!(recorded[0].1.contains("response=opaque-proof"));
+    assert!(recorded[0].1.contains("remoteip=192.0.2.9"));
+    let public = serde_json::to_value(svc.public_config()).unwrap();
+    assert_eq!(public["provider"], "recaptcha");
+    assert_eq!(public["widget"]["site_key"], "recaptcha-site-key");
+    assert!(!public.to_string().contains("recaptcha-secret-key"));
+    actix_web::rt::spawn(handle.stop(false));
+
+    let (bad_host_url, bad_host_handle, _) = mock_form(
+        StatusCode::OK,
+        json!({"success": true, "hostname": "evil.example.com"}).to_string(),
+    );
+    let bad_host_svc = HumanVerificationService {
+        permits: Arc::new(Semaphore::new(config.max_in_flight)),
+        timeout: Duration::from_millis(config.timeout_ms),
+        provider: Some(Arc::new(recaptcha::Recaptcha::with_endpoint(
+            config,
+            bad_host_url,
+        ))),
+    };
+    assert_eq!(
+        bad_host_svc.verify_login(Some(&proof()), None).await,
+        Err(VerificationError::Rejected("hostname_mismatch"))
+    );
+    actix_web::rt::spawn(bad_host_handle.stop(false));
+}
+
+#[actix_web::test]
+async fn geetest_signs_lot_number_and_validates_response() {
+    let config = HumanVerificationConfig {
+        provider: ProviderKind::Geetest,
+        geetest: config::GeetestConfig {
+            captcha_id: "geetest-id-123".into(),
+            captcha_key: "geetest-key-secret".into(),
+        },
+        ..HumanVerificationConfig::default()
+    };
+    assert!(config.validate().is_ok());
+    let (url, handle, requests) = mock_form(
+        StatusCode::OK,
+        json!({"status": "success", "result": "success", "reason": ""}).to_string(),
+    );
+    let svc = HumanVerificationService {
+        permits: Arc::new(Semaphore::new(config.max_in_flight)),
+        timeout: Duration::from_millis(config.timeout_ms),
+        provider: Some(Arc::new(geetest::Geetest::with_endpoint(
+            config.clone(),
+            url,
+        ))),
+    };
+    // Missing geetest fields rejects without calling upstream.
+    assert_eq!(
+        svc.verify_login(Some(&proof()), None).await,
+        Err(VerificationError::InvalidInput)
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    let gt_proof = Proof {
+        token: String::new(),
+        lot_number: Some("lot-001".into()),
+        captcha_output: Some("output-abc".into()),
+        pass_token: Some("pass-xyz".into()),
+        gen_time: Some("1734900000".into()),
+    };
+    assert!(svc.verify_login(Some(&gt_proof), None).await.is_ok());
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "captcha_id=geetest-id-123");
+    assert!(recorded[0].1.contains("lot_number=lot-001"));
+    assert!(recorded[0].1.contains("captcha_output=output-abc"));
+    assert!(recorded[0].1.contains("pass_token=pass-xyz"));
+    assert!(recorded[0].1.contains("gen_time=1734900000"));
+    assert!(recorded[0].1.contains("sign_token="));
+    let public = serde_json::to_value(svc.public_config()).unwrap();
+    assert_eq!(public["provider"], "geetest");
+    assert_eq!(public["widget"]["site_key"], "geetest-id-123");
+    assert!(!public.to_string().contains("geetest-key-secret"));
+    actix_web::rt::spawn(handle.stop(false));
+
+    let (fail_url, fail_handle, _) = mock_form(
+        StatusCode::OK,
+        json!({"status": "success", "result": "fail", "reason": "pass_token"}).to_string(),
+    );
+    let fail_svc = HumanVerificationService {
+        permits: Arc::new(Semaphore::new(config.max_in_flight)),
+        timeout: Duration::from_millis(config.timeout_ms),
+        provider: Some(Arc::new(geetest::Geetest::with_endpoint(config, fail_url))),
+    };
+    assert_eq!(
+        fail_svc.verify_login(Some(&gt_proof), None).await,
+        Err(VerificationError::Rejected("invalid_token"))
+    );
+    actix_web::rt::spawn(fail_handle.stop(false));
 }

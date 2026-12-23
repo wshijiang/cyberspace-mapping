@@ -1,7 +1,10 @@
 //! Administrator policy storage. Credentials never enter the public DTO or audit payload.
 use super::{
     HumanVerificationService,
-    config::{HumanVerificationConfig, ProviderKind, TurnstileConfig, hostname},
+    config::{
+        GeetestConfig, HumanVerificationConfig, ProviderKind, RecaptchaConfig, TurnstileConfig,
+        hostname,
+    },
 };
 use crate::{
     admin::UserBaseI,
@@ -29,10 +32,21 @@ pub struct Policy {
 
 impl Policy {
     fn from_config(config: &HumanVerificationConfig) -> Self {
+        let (site_key, allowed_hostnames) = match config.provider {
+            ProviderKind::Recaptcha => (
+                config.recaptcha.site_key.clone(),
+                config.recaptcha.allowed_hostnames.clone(),
+            ),
+            ProviderKind::Geetest => (config.geetest.captcha_id.clone(), Vec::new()),
+            ProviderKind::Turnstile | ProviderKind::None => (
+                config.turnstile.site_key.clone(),
+                config.turnstile.allowed_hostnames.clone(),
+            ),
+        };
         Self {
             provider: config.provider,
-            site_key: config.turnstile.site_key.clone(),
-            allowed_hostnames: config.turnstile.allowed_hostnames.clone(),
+            site_key,
+            allowed_hostnames,
             timeout_ms: config.timeout_ms,
             connect_timeout_ms: config.connect_timeout_ms,
             max_in_flight: config.max_in_flight,
@@ -41,19 +55,37 @@ impl Policy {
     }
 
     fn config(&self, secret_key: String) -> HumanVerificationConfig {
-        HumanVerificationConfig {
+        let mut config = HumanVerificationConfig {
             provider: self.provider,
             timeout_ms: self.timeout_ms,
             connect_timeout_ms: self.connect_timeout_ms,
             max_in_flight: self.max_in_flight,
             send_remote_ip: self.send_remote_ip,
-            turnstile: TurnstileConfig {
-                site_key: self.site_key.clone(),
-                secret_key,
-                allowed_hostnames: self.allowed_hostnames.clone(),
-            },
             ..HumanVerificationConfig::default()
+        };
+        match self.provider {
+            ProviderKind::Recaptcha => {
+                config.recaptcha = RecaptchaConfig {
+                    site_key: self.site_key.clone(),
+                    secret_key,
+                    allowed_hostnames: self.allowed_hostnames.clone(),
+                };
+            }
+            ProviderKind::Geetest => {
+                config.geetest = GeetestConfig {
+                    captcha_id: self.site_key.clone(),
+                    captcha_key: secret_key,
+                };
+            }
+            ProviderKind::Turnstile | ProviderKind::None => {
+                config.turnstile = TurnstileConfig {
+                    site_key: self.site_key.clone(),
+                    secret_key,
+                    allowed_hostnames: self.allowed_hostnames.clone(),
+                };
+            }
         }
+        config
     }
 
     fn normalize_and_validate(&mut self, secret_configured: bool) -> Result<(), SettingsError> {
@@ -241,12 +273,17 @@ impl ManagedVerification {
         if key.len() != 32 {
             return Err(SettingsError::Unavailable);
         }
+        let bootstrap_secret = match bootstrap.provider {
+            ProviderKind::Recaptcha => &bootstrap.recaptcha.secret_key,
+            ProviderKind::Geetest => &bootstrap.geetest.captcha_key,
+            ProviderKind::Turnstile | ProviderKind::None => &bootstrap.turnstile.secret_key,
+        };
         let stored = StoredSettings {
             policy: Policy::from_config(&bootstrap),
-            secret_ciphertext: if bootstrap.turnstile.secret_key.is_empty() {
+            secret_ciphertext: if bootstrap_secret.is_empty() {
                 None
             } else {
-                Some(encrypt(&bootstrap.turnstile.secret_key, &key)?)
+                Some(encrypt(bootstrap_secret, &key)?)
             },
         };
         let document = serde_json::to_value(stored).map_err(|_| SettingsError::Unavailable)?;

@@ -1,6 +1,8 @@
 //! Optional browser proof validation. The server owns policy; clients only carry tokens.
 pub mod config;
+mod geetest;
 mod provider;
+mod recaptcha;
 mod routes;
 pub mod settings;
 mod turnstile;
@@ -20,9 +22,18 @@ use provider::{PublicConfig, VerificationProvider};
 pub const CONFIG_PATH: &str = "/api/auth/human-verification";
 pub const LOGIN_BODY_LIMIT: usize = 16 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Proof {
+    #[serde(default)]
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captcha_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen_time: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +122,14 @@ impl HumanVerificationService {
                 Some(network_proxy) => turnstile::Turnstile::new_with_proxy(config, network_proxy)?,
                 None => turnstile::Turnstile::new(config)?,
             })),
+            ProviderKind::Recaptcha => Some(Arc::new(match network_proxy {
+                Some(network_proxy) => recaptcha::Recaptcha::new_with_proxy(config, network_proxy)?,
+                None => recaptcha::Recaptcha::new(config)?,
+            })),
+            ProviderKind::Geetest => Some(Arc::new(match network_proxy {
+                Some(network_proxy) => geetest::Geetest::new_with_proxy(config, network_proxy)?,
+                None => geetest::Geetest::new(config)?,
+            })),
         };
         Ok(Self {
             provider,
@@ -150,19 +169,14 @@ impl HumanVerificationService {
             return Ok(());
         };
         let proof = proof.ok_or(VerificationError::Required)?;
-        if proof.token.trim().is_empty() || proof.token.len() > 2048 {
-            return Err(VerificationError::InvalidInput);
-        }
+        provider.validate_proof(proof)?;
         let _permit = self
             .permits
             .try_acquire()
             .map_err(|_| VerificationError::Unavailable("busy"))?;
-        tokio::time::timeout(
-            self.timeout,
-            provider.verify(&proof.token, "login", client_ip),
-        )
-        .await
-        .map_err(|_| VerificationError::Unavailable("timeout"))?
+        tokio::time::timeout(self.timeout, provider.verify(proof, "login", client_ip))
+            .await
+            .map_err(|_| VerificationError::Unavailable("timeout"))?
     }
 }
 
