@@ -11,6 +11,7 @@ pub mod backup;
 pub mod cdn;
 pub mod cli_progress;
 pub mod cli_user;
+pub mod client_device;
 pub mod client_ip;
 pub mod config;
 pub mod config_check;
