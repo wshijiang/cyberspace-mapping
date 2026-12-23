@@ -113,15 +113,20 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 
 | 环境变量 | 类型 | 容器默认值 | 作用与约束 |
 | --- | --- | --- | --- |
-| `NM__HUMAN_VERIFICATION__PROVIDER` | 字符串 | `none` | `none` 或 `turnstile`；关闭时不加载外部组件 |
+| `NM__HUMAN_VERIFICATION__PROVIDER` | 字符串 | `none` | `none`、`turnstile`、`recaptcha` 或 `geetest`；关闭时不加载外部组件 |
 | `NM__HUMAN_VERIFICATION__ACTIONS` | JSON 数组 | `["login"]` | 当前必须为 `["login"]` |
 | `NM__HUMAN_VERIFICATION__TIMEOUT_MS` | 整数，毫秒 | `3000` | 完整验证预算，500–10000 |
 | `NM__HUMAN_VERIFICATION__CONNECT_TIMEOUT_MS` | 整数，毫秒 | `1000` | 大于 0 且不超过总预算 |
 | `NM__HUMAN_VERIFICATION__MAX_IN_FLIGHT` | 整数 | `32` | 所有 HTTP worker 共享的单进程并发上限，1–256 |
-| `NM__HUMAN_VERIFICATION__SEND_REMOTE_IP` | 布尔 | `false` | 是否向 Siteverify 发送可信解析的客户端 IP |
-| `NM__HUMAN_VERIFICATION__TURNSTILE__SITE_KEY` | 字符串 | 未设置 | 启用时必填；公开 widget 参数 |
-| `NM__HUMAN_VERIFICATION__TURNSTILE__SECRET_KEY` | 密钥字符串 | 未设置 | 启用时必填，仅服务端保存；支持 `_FILE` |
-| `NM__HUMAN_VERIFICATION__TURNSTILE__ALLOWED_HOSTNAMES` | JSON 数组 | `[]` | 启用时必填；DNS 名及其所有层级子域，不含协议、端口、路径或通配符 |
+| `NM__HUMAN_VERIFICATION__SEND_REMOTE_IP` | 布尔 | `false` | 是否向验证服务发送可信解析的客户端 IP |
+| `NM__HUMAN_VERIFICATION__TURNSTILE__SITE_KEY` | 字符串 | 未设置 | 启用 Turnstile 时必填；公开 widget 参数 |
+| `NM__HUMAN_VERIFICATION__TURNSTILE__SECRET_KEY` | 密钥字符串 | 未设置 | 启用 Turnstile 时必填，仅服务端保存；支持 `_FILE` |
+| `NM__HUMAN_VERIFICATION__TURNSTILE__ALLOWED_HOSTNAMES` | JSON 数组 | `[]` | 启用 Turnstile 时必填；DNS 名及其所有层级子域，不含协议、端口、路径或通配符 |
+| `NM__HUMAN_VERIFICATION__RECAPTCHA__SITE_KEY` | 字符串 | 未设置 | 启用 Google reCAPTCHA 时必填；公开 widget 参数 |
+| `NM__HUMAN_VERIFICATION__RECAPTCHA__SECRET_KEY` | 密钥字符串 | 未设置 | 启用 Google reCAPTCHA 时必填，仅服务端保存；支持 `_FILE` |
+| `NM__HUMAN_VERIFICATION__RECAPTCHA__ALLOWED_HOSTNAMES` | JSON 数组 | `[]` | 启用 Google reCAPTCHA 时必填；DNS 名及其所有层级子域，不含协议、端口、路径或通配符 |
+| `NM__HUMAN_VERIFICATION__GEETEST__CAPTCHA_ID` | 字符串 | 未设置 | 启用极验 Geetest v4 时必填；公开 Captcha ID |
+| `NM__HUMAN_VERIFICATION__GEETEST__CAPTCHA_KEY` | 密钥字符串 | 未设置 | 启用极验 Geetest v4 时必填，仅服务端保存；支持 `_FILE` |
 
 数组使用 JSON 编码：`NM__HUMAN_VERIFICATION__ACTIONS='["login"]'`。密钥文件输入例如 `NM__HUMAN_VERIFICATION__TURNSTILE__SECRET_KEY_FILE=/run/secrets/turnstile_secret`，需先只读挂载且不得同时提供直接值。
 
