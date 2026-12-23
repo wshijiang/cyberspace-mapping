@@ -20,6 +20,7 @@ pub struct TaskItem {
     pub task_create_time: i64,
     pub task_level: i32,
     pub scanner_id: Option<String>,
+    pub scanner_name: Option<String>,
     pub task_status: String,
     pub lease_expires_at: Option<i64>,
     pub attempt_count: i32,
@@ -237,6 +238,7 @@ pub async fn get_task_item(
             task_port: r.get::<_, String>("task_port"),
             task_create_time: r.get::<_, i64>("task_create_time"),
             scanner_id: r.get::<_, Option<String>>("assigned_scanner_id"),
+            scanner_name: None,
             task_status: r.get::<_, String>("task_status"),
             lease_expires_at: r.get::<_, Option<i64>>("lease_expires_at"),
             attempt_count: r.get::<_, i32>("attempt_count"),
@@ -282,7 +284,8 @@ pub async fn get_filtered_task_page(
     let (page_filter, mut page_params) = task_list_filter(filters, &owner_id, true);
     page_params.push(&fetch_limit);
     let page_sql = format!(
-        "SELECT t.*, CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::TEXT[] END AS display_targets FROM scan_task t{page_filter} \
+        "SELECT t.*, s.name AS scanner_name, CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::TEXT[] END AS display_targets \
+         FROM scan_task t LEFT JOIN scanner_info s ON s.scanner_id = t.assigned_scanner_id{page_filter} \
          ORDER BY t.id DESC LIMIT ${}",
         page_params.len()
     );
@@ -310,6 +313,7 @@ pub async fn get_filtered_task_page(
                 task_create_time: row.get("task_create_time"),
                 task_level: row.get("task_level"),
                 scanner_id: row.get("assigned_scanner_id"),
+                scanner_name: row.get("scanner_name"),
                 task_status: row.get("task_status"),
                 lease_expires_at: row.get("lease_expires_at"),
                 attempt_count: row.get("attempt_count"),
