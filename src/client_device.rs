@@ -70,7 +70,7 @@ pub fn parse_headers(headers: &RequestHeaders<'_>) -> ClientDevice {
     let ua_lower = ua.to_ascii_lowercase();
 
     let (mut browser_name, mut browser_version, mut browser_icon, cli_or_bot) =
-        detect_browser(&ua, &ua_lower);
+        detect_browser(ua, &ua_lower);
 
     if let Some(ch_ua) = headers.sec_ch_ua
         && let Some((name, version, icon)) = parse_sec_ch_ua(ch_ua)
@@ -81,7 +81,7 @@ pub fn parse_headers(headers: &RequestHeaders<'_>) -> ClientDevice {
         browser_icon = icon;
     }
 
-    let (mut os_name, mut os_version, mut os_icon) = detect_os(&ua, &ua_lower);
+    let (mut os_name, mut os_version, mut os_icon) = detect_os(ua, &ua_lower);
 
     if let Some(platform) = headers.sec_ch_ua_platform.and_then(unquote_ch) {
         apply_ch_platform(
@@ -98,7 +98,7 @@ pub fn parse_headers(headers: &RequestHeaders<'_>) -> ClientDevice {
         .and_then(unquote_ch)
         .and_then(sanitize_model);
     if device_model.is_none() {
-        device_model = detect_device_model(&ua, &ua_lower);
+        device_model = detect_device_model(ua, &ua_lower);
     }
 
     let ch_mobile = headers.sec_ch_ua_mobile.map(|v| v.trim() == "?1");
@@ -479,11 +479,9 @@ fn apply_ch_platform(
             *os_name = "ChromeOS".to_owned();
             *os_icon = "chromeos";
         }
-        "linux" => {
-            if *os_icon == "unknown" {
-                *os_name = "Linux".to_owned();
-                *os_icon = "linux";
-            }
+        "linux" if *os_icon == "unknown" => {
+            *os_name = "Linux".to_owned();
+            *os_icon = "linux";
         }
         _ => {}
     }

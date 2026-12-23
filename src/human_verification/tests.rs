@@ -567,10 +567,9 @@ async fn valid_proof_reaches_existing_password_handler_and_disabled_login_remain
     );
 }
 
-fn mock_form(
-    status: StatusCode,
-    body: String,
-) -> (String, ServerHandle, Arc<Mutex<Vec<(String, String)>>>) {
+type RecordedFormRequests = Arc<Mutex<Vec<(String, String)>>>;
+
+fn mock_form(status: StatusCode, body: String) -> (String, ServerHandle, RecordedFormRequests) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/verify", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -629,11 +628,13 @@ async fn recaptcha_validates_form_payload_hostname_and_errors() {
             .await
             .is_ok()
     );
-    let recorded = requests.lock().unwrap();
-    assert_eq!(recorded.len(), 1);
-    assert!(recorded[0].1.contains("secret=recaptcha-secret-key"));
-    assert!(recorded[0].1.contains("response=opaque-proof"));
-    assert!(recorded[0].1.contains("remoteip=192.0.2.9"));
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].1.contains("secret=recaptcha-secret-key"));
+        assert!(recorded[0].1.contains("response=opaque-proof"));
+        assert!(recorded[0].1.contains("remoteip=192.0.2.9"));
+    }
     let public = serde_json::to_value(svc.public_config()).unwrap();
     assert_eq!(public["provider"], "recaptcha");
     assert_eq!(public["widget"]["site_key"], "recaptcha-site-key");
@@ -697,14 +698,16 @@ async fn geetest_signs_lot_number_and_validates_response() {
         gen_time: Some("1734900000".into()),
     };
     assert!(svc.verify_login(Some(&gt_proof), None).await.is_ok());
-    let recorded = requests.lock().unwrap();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].0, "captcha_id=geetest-id-123");
-    assert!(recorded[0].1.contains("lot_number=lot-001"));
-    assert!(recorded[0].1.contains("captcha_output=output-abc"));
-    assert!(recorded[0].1.contains("pass_token=pass-xyz"));
-    assert!(recorded[0].1.contains("gen_time=1734900000"));
-    assert!(recorded[0].1.contains("sign_token="));
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "captcha_id=geetest-id-123");
+        assert!(recorded[0].1.contains("lot_number=lot-001"));
+        assert!(recorded[0].1.contains("captcha_output=output-abc"));
+        assert!(recorded[0].1.contains("pass_token=pass-xyz"));
+        assert!(recorded[0].1.contains("gen_time=1734900000"));
+        assert!(recorded[0].1.contains("sign_token="));
+    }
     let public = serde_json::to_value(svc.public_config()).unwrap();
     assert_eq!(public["provider"], "geetest");
     assert_eq!(public["widget"]["site_key"], "geetest-id-123");
