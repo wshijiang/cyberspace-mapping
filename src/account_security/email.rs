@@ -44,20 +44,30 @@ fn escape_html(input: &str) -> String {
     escaped
 }
 
-pub(crate) fn build_verification_code_mail(code: &str, device: &str) -> RenderedMailTemplate {
+pub(crate) fn build_verification_code_mail(
+    code: &str,
+    device: &str,
+    user_agent: &str,
+) -> RenderedMailTemplate {
     let device_label = if device.trim().is_empty() {
         "未知设备"
     } else {
         device.trim()
     };
+    let ua_label = if user_agent.trim().is_empty() {
+        "未知"
+    } else {
+        user_agent.trim()
+    };
     let escaped_device = escape_html(device_label);
+    let escaped_ua = escape_html(ua_label);
     RenderedMailTemplate {
         subject: "Cyberspace Mapping 验证码".into(),
         text_body: format!(
-            "你的验证码是 {code}，5 分钟内有效。\n请求设备：{device_label}\nYour verification code is {code}. It expires in 5 minutes.\nRequest device: {device_label}"
+            "你的验证码是 {code}，5 分钟内有效。\n请求设备：{device_label}\n请求头：{ua_label}\nYour verification code is {code}. It expires in 5 minutes.\nRequest device: {device_label}\nRequest User-Agent: {ua_label}"
         ),
         html_body: format!(
-            "<p>你的验证码是 <strong>{code}</strong>，5 分钟内有效。</p><p>请求设备：{escaped_device}</p><p>Your verification code is <strong>{code}</strong>. It expires in 5 minutes.</p><p>Request device: {escaped_device}</p>"
+            "<p>你的验证码是 <strong>{code}</strong>，5 分钟内有效。</p><p>请求设备：{escaped_device}</p><p>请求头：<code>{escaped_ua}</code></p><p>Your verification code is <strong>{code}</strong>. It expires in 5 minutes.</p><p>Request device: {escaped_device}</p><p>Request User-Agent: <code>{escaped_ua}</code></p>"
         ),
     }
 }
@@ -70,11 +80,12 @@ pub(crate) async fn send_code(
     key: &str,
     network_proxy: &GlobalProxyState,
     device: &str,
+    user_agent: &str,
 ) -> Result<()> {
     let code = format!("{:06}", ::rand::random_range(0..1_000_000));
     let (address, fingerprint) =
         reserve_code(pool, user.id, session_token, purpose, key, &code).await?;
-    let message = build_verification_code_mail(&code, device);
+    let message = build_verification_code_mail(&code, device, user_agent);
     if crate::mail_template::send_rendered_mail(
         pool,
         key,
@@ -183,8 +194,12 @@ mod tests {
     use super::build_verification_code_mail;
 
     #[test]
-    fn verification_code_mail_includes_escaped_device_info() {
-        let mail = build_verification_code_mail("123456", "Chrome 128.0 · Windows 10/11 (<test>)");
+    fn verification_code_mail_includes_escaped_device_and_user_agent_info() {
+        let mail = build_verification_code_mail(
+            "123456",
+            "Chrome 128.0 · Windows 10/11 (<test>)",
+            "Mozilla/5.0 (<script>alert(1)</script>)",
+        );
         assert!(mail.text_body.contains("123456"));
         assert!(
             mail.text_body
@@ -192,15 +207,29 @@ mod tests {
         );
         assert!(
             mail.text_body
+                .contains("请求头：Mozilla/5.0 (<script>alert(1)</script>)")
+        );
+        assert!(
+            mail.text_body
                 .contains("Request device: Chrome 128.0 · Windows 10/11 (<test>)")
+        );
+        assert!(
+            mail.text_body
+                .contains("Request User-Agent: Mozilla/5.0 (<script>alert(1)</script>)")
         );
         assert!(
             mail.html_body
                 .contains("请求设备：Chrome 128.0 · Windows 10/11 (&lt;test&gt;)")
         );
-        assert!(!mail.html_body.contains("<test>"));
+        assert!(
+            mail.html_body.contains(
+                "请求头：<code>Mozilla/5.0 (&lt;script&gt;alert(1)&lt;/script&gt;)</code>"
+            )
+        );
+        assert!(!mail.html_body.contains("<script>"));
 
-        let fallback = build_verification_code_mail("654321", "  ");
+        let fallback = build_verification_code_mail("654321", "  ", "");
         assert!(fallback.text_body.contains("请求设备：未知设备"));
+        assert!(fallback.text_body.contains("请求头：未知"));
     }
 }

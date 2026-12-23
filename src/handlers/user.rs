@@ -111,6 +111,7 @@ pub(crate) fn queue_login_notification(
     username: String,
     source_ip: String,
     device: String,
+    user_agent: String,
 ) {
     tokio::spawn(async move {
         if let Err(error_value) = send_login_notification(
@@ -120,6 +121,7 @@ pub(crate) fn queue_login_notification(
             &username,
             &source_ip,
             &device,
+            &user_agent,
         )
         .await
         {
@@ -332,7 +334,8 @@ pub(crate) async fn user_login_h(
             login_result.user_id,
             receiveinfo.username.clone(),
             request_source_ip(&req),
-            crate::client_device::parse_from_request(&req).summary,
+            request_device.summary.clone(),
+            crate::client_device::request_user_agent(&req),
         );
     }
 
@@ -480,6 +483,7 @@ async fn send_verification_email(
     input: web::Json<EmailVerificationRequest>,
 ) -> HttpResponse {
     let device = crate::client_device::parse_from_request(&req).summary;
+    let user_agent = crate::client_device::request_user_agent(&req);
     let result = account_security::email::send_code(
         &pool,
         &user,
@@ -488,6 +492,7 @@ async fn send_verification_email(
         &config.encrypt_key,
         &network_proxy,
         &device,
+        &user_agent,
     )
     .await
     .map(|()| json!({"expires_in":300,"resend_in":60}));
@@ -784,7 +789,8 @@ async fn verify_totp_h(
                 user_base_i.id,
                 user_base_i.username.clone(),
                 request_source_ip(&req),
-                crate::client_device::parse_from_request(&req).summary,
+                request_device.summary,
+                crate::client_device::request_user_agent(&req),
             );
             HttpResponse::Ok().finish()
         }

@@ -545,6 +545,7 @@ async fn callback(
                     crate::client_ip::display_ip(crate::client_ip::request_ip(&req))
                         .unwrap_or_default(),
                     crate::client_device::parse_from_request(&req).summary,
+                    crate::client_device::request_user_agent(&req),
                 );
             }
             Ok((format!("{web_origin}/login?oidc=complete"), Some(login)))

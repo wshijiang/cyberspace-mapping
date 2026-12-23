@@ -828,6 +828,7 @@ async fn login_producer_uses_channel_subscriptions_and_shared_template_context()
         "admin",
         "192.0.2.99",
         "Chrome 128.0 · Windows 10/11",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0",
     )
     .await
     .unwrap();
@@ -2639,6 +2640,7 @@ async fn bot_real_event_variables_match_mail_and_report_snapshot() {
         "real-user",
         "198.51.100.72",
         "Chrome 128.0 · Windows 10/11",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0",
     );
     let resolved = super::template_context::resolve(
         &pool,

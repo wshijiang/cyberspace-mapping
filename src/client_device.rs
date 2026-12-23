@@ -41,6 +41,21 @@ fn header_str<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
+pub fn request_user_agent(req: &HttpRequest) -> String {
+    req.headers()
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(truncate_utf8)
+        .map(|value| {
+            value
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect::<String>()
+        })
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default()
+}
+
 pub fn parse_from_request(req: &HttpRequest) -> ClientDevice {
     let user_agent = req
         .headers()

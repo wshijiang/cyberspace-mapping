@@ -18,6 +18,7 @@
     <p class="detail">登录时间：{{ login_time }}</p>
     <p class="detail">来源地址：{{ source_ip }}</p>
     <p class="detail">登录设备：{{ device | default(value="未知设备") }}</p>
+    <p class="detail">请求头：<code>{{ user_agent | default(value="未知") }}</code></p>
     <p class="footer">如果这不是您预期的操作，请立即检查账号安全设置。</p>
   </div>
 </body>

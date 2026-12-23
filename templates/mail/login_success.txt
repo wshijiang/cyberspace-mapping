@@ -4,5 +4,6 @@
 登录时间：{{ login_time }}
 来源地址：{{ source_ip }}
 登录设备：{{ device | default(value="未知设备") }}
+请求头：{{ user_agent | default(value="未知") }}
 
 如果这不是您预期的操作，请立即检查账号安全设置。
