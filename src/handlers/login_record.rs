@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent, write as write_audit, write_standalone};
+use crate::client_device::{ClientDevice, parse_from_user_agent};
 use crate::client_ip::display_ip;
 use crate::clock::get_unix_epoch_ms;
 use crate::logs::write::error_diagnostics;
@@ -60,6 +61,7 @@ struct LoginRecord {
     outcome: String,
     source_ip: Option<String>,
     user_agent: Option<String>,
+    device: ClientDevice,
     reason_code: Option<String>,
     auth_method: String,
 }
@@ -110,6 +112,7 @@ pub(crate) async fn record_completed_login(
     username: &str,
     auth_method: &str,
     pending_oidc_session: Option<&str>,
+    client_device: Option<&ClientDevice>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
@@ -118,8 +121,15 @@ pub(crate) async fn record_completed_login(
             .await
             .map_err(|error| std::io::Error::other(error.code))?;
     }
-    record_completed_login_in_transaction(&transaction, context, user_id, username, auth_method)
-        .await?;
+    record_completed_login_in_transaction(
+        &transaction,
+        context,
+        user_id,
+        username,
+        auth_method,
+        client_device,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -130,6 +140,7 @@ pub(crate) async fn record_completed_login_in_transaction(
     user_id: i32,
     username: &str,
     auth_method: &str,
+    client_device: Option<&ClientDevice>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let occurred_at = get_unix_epoch_ms();
     let source_ip: Option<IpAddr> = context.source_ip;
@@ -152,7 +163,13 @@ pub(crate) async fn record_completed_login_in_transaction(
     event.actor_id = Some(user_id.to_string());
     event.actor_name = Some(username.to_owned());
     event.response_status = Some(200);
-    event.metadata = json!({"auth_method": auth_method});
+    let mut metadata = json!({"auth_method": auth_method});
+    if let Some(device) = client_device
+        && let Ok(value) = serde_json::to_value(device)
+    {
+        metadata["client_device"] = value;
+    }
+    event.metadata = metadata;
     write_audit(transaction, context, &event).await?;
     Ok(())
 }
@@ -234,6 +251,7 @@ async fn list_login_records(
     let offset = i64::from((page - 1) * page_size);
     let list_sql = format!(
         "SELECT event_id, occurred_at, outcome, source_ip, user_agent, \
+         metadata->'client_device' AS client_device, \
          reason_code, COALESCE(metadata->>'auth_method', 'password') AS auth_method \
          FROM audit_event WHERE {filter_sql} ORDER BY occurred_at DESC, id DESC \
          LIMIT ${} OFFSET ${};",
@@ -260,14 +278,22 @@ async fn list_login_records(
     };
     let records = rows
         .into_iter()
-        .map(|row| LoginRecord {
-            event_id: row.get("event_id"),
-            occurred_at: row.get("occurred_at"),
-            outcome: row.get("outcome"),
-            source_ip: display_ip(row.get("source_ip")),
-            user_agent: row.get("user_agent"),
-            reason_code: row.get("reason_code"),
-            auth_method: row.get("auth_method"),
+        .map(|row| {
+            let user_agent: Option<String> = row.get("user_agent");
+            let stored_device: Option<serde_json::Value> = row.get("client_device");
+            let device = stored_device
+                .and_then(|value| serde_json::from_value::<ClientDevice>(value).ok())
+                .unwrap_or_else(|| parse_from_user_agent(user_agent.as_deref()));
+            LoginRecord {
+                event_id: row.get("event_id"),
+                occurred_at: row.get("occurred_at"),
+                outcome: row.get("outcome"),
+                source_ip: display_ip(row.get("source_ip")),
+                user_agent,
+                device,
+                reason_code: row.get("reason_code"),
+                auth_method: row.get("auth_method"),
+            }
         })
         .collect::<Vec<_>>();
     let total_pages = if total == 0 {

@@ -110,10 +110,18 @@ pub(crate) fn queue_login_notification(
     user_id: i32,
     username: String,
     source_ip: String,
+    device: String,
 ) {
     tokio::spawn(async move {
-        if let Err(error_value) =
-            send_login_notification(&pool, &encryption_key, user_id, &username, &source_ip).await
+        if let Err(error_value) = send_login_notification(
+            &pool,
+            &encryption_key,
+            user_id,
+            &username,
+            &source_ip,
+            &device,
+        )
+        .await
         {
             warn!(
                 event = "SendLoginNotificationError",
@@ -188,6 +196,11 @@ pub(crate) async fn user_login_h(
                 set_reason(&req, reason);
                 let mut audit_event =
                     login_failure_event(None, &receiveinfo.username, reason, "password");
+                if let Ok(device_val) =
+                    serde_json::to_value(crate::client_device::parse_from_request(&req))
+                {
+                    audit_event.metadata["client_device"] = device_val;
+                }
                 if !invalid_credentials && ip_denied.is_none() {
                     audit_event.response_status = Some(500);
                 }
@@ -243,6 +256,7 @@ pub(crate) async fn user_login_h(
     let session_ttl_seconds = login_result.session_ttl_seconds;
     let login_context = AuditContext::from_request(&req);
 
+    let request_device = crate::client_device::parse_from_request(&req);
     if enable_twofa {
         let mut audit_event =
             AuditEvent::anonymous("authentication", "auth.password_verify", "success");
@@ -260,6 +274,7 @@ pub(crate) async fn user_login_h(
         &receiveinfo.username,
         "password",
         None,
+        Some(&request_device),
     )
     .await
     {
@@ -317,6 +332,7 @@ pub(crate) async fn user_login_h(
             login_result.user_id,
             receiveinfo.username.clone(),
             request_source_ip(&req),
+            crate::client_device::parse_from_request(&req).summary,
         );
     }
 
@@ -463,6 +479,7 @@ async fn send_verification_email(
     network_proxy: web::Data<crate::network_proxy::GlobalProxyState>,
     input: web::Json<EmailVerificationRequest>,
 ) -> HttpResponse {
+    let device = crate::client_device::parse_from_request(&req).summary;
     let result = account_security::email::send_code(
         &pool,
         &user,
@@ -470,6 +487,7 @@ async fn send_verification_email(
         input.purpose,
         &config.encrypt_key,
         &network_proxy,
+        &device,
     )
     .await
     .map(|()| json!({"expires_in":300,"resend_in":60}));
@@ -724,6 +742,7 @@ async fn verify_totp_h(
                 &audit_event,
             )
             .await;
+            let request_device = crate::client_device::parse_from_request(&req);
             if let Err(error_value) = record_completed_login(
                 database_conn,
                 &AuditContext::from_request(&req),
@@ -731,6 +750,7 @@ async fn verify_totp_h(
                 &user_base_i.username,
                 auth_method,
                 (auth_method == "oidc_totp").then_some(session.session.as_str()),
+                Some(&request_device),
             )
             .await
             {
@@ -764,6 +784,7 @@ async fn verify_totp_h(
                 user_base_i.id,
                 user_base_i.username.clone(),
                 request_source_ip(&req),
+                crate::client_device::parse_from_request(&req).summary,
             );
             HttpResponse::Ok().finish()
         }

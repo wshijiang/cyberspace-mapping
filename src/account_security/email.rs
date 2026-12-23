@@ -29,6 +29,39 @@ pub(super) fn purpose_key(purpose: Option<Purpose>) -> &'static str {
     purpose.map_or("console", Purpose::name)
 }
 
+fn escape_html(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+pub(crate) fn build_verification_code_mail(code: &str, device: &str) -> RenderedMailTemplate {
+    let device_label = if device.trim().is_empty() {
+        "未知设备"
+    } else {
+        device.trim()
+    };
+    let escaped_device = escape_html(device_label);
+    RenderedMailTemplate {
+        subject: "Cyberspace Mapping 验证码".into(),
+        text_body: format!(
+            "你的验证码是 {code}，5 分钟内有效。\n请求设备：{device_label}\nYour verification code is {code}. It expires in 5 minutes.\nRequest device: {device_label}"
+        ),
+        html_body: format!(
+            "<p>你的验证码是 <strong>{code}</strong>，5 分钟内有效。</p><p>请求设备：{escaped_device}</p><p>Your verification code is <strong>{code}</strong>. It expires in 5 minutes.</p><p>Request device: {escaped_device}</p>"
+        ),
+    }
+}
+
 pub(crate) async fn send_code(
     pool: &Pool,
     user: &UserBaseI,
@@ -36,19 +69,12 @@ pub(crate) async fn send_code(
     purpose: Option<Purpose>,
     key: &str,
     network_proxy: &GlobalProxyState,
+    device: &str,
 ) -> Result<()> {
     let code = format!("{:06}", ::rand::random_range(0..1_000_000));
     let (address, fingerprint) =
         reserve_code(pool, user.id, session_token, purpose, key, &code).await?;
-    let message = RenderedMailTemplate {
-        subject: "Cyberspace Mapping 验证码".into(),
-        text_body: format!(
-            "你的验证码是 {code}，5 分钟内有效。\nYour verification code is {code}. It expires in 5 minutes."
-        ),
-        html_body: format!(
-            "<p>你的验证码是 <strong>{code}</strong>，5 分钟内有效。</p><p>Your verification code is <strong>{code}</strong>. It expires in 5 minutes.</p>"
-        ),
-    };
+    let message = build_verification_code_mail(&code, device);
     if crate::mail_template::send_rendered_mail(
         pool,
         key,
@@ -150,4 +176,31 @@ pub(super) async fn consume(
     )
     .await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_verification_code_mail;
+
+    #[test]
+    fn verification_code_mail_includes_escaped_device_info() {
+        let mail = build_verification_code_mail("123456", "Chrome 128.0 · Windows 10/11 (<test>)");
+        assert!(mail.text_body.contains("123456"));
+        assert!(
+            mail.text_body
+                .contains("请求设备：Chrome 128.0 · Windows 10/11 (<test>)")
+        );
+        assert!(
+            mail.text_body
+                .contains("Request device: Chrome 128.0 · Windows 10/11 (<test>)")
+        );
+        assert!(
+            mail.html_body
+                .contains("请求设备：Chrome 128.0 · Windows 10/11 (&lt;test&gt;)")
+        );
+        assert!(!mail.html_body.contains("<test>"));
+
+        let fallback = build_verification_code_mail("654321", "  ");
+        assert!(fallback.text_body.contains("请求设备：未知设备"));
+    }
 }

@@ -821,9 +821,16 @@ async fn login_producer_uses_channel_subscriptions_and_shared_template_context()
     }
     let c = pool.get().await.unwrap();
     c.batch_execute("UPDATE users SET email='admin@example.com' WHERE id=1; INSERT INTO setting(item_type,key,value) VALUES('notification','login_notify_enabled','false') ON CONFLICT(item_type,key) DO UPDATE SET value='false'").await.unwrap();
-    crate::mail_template::send_login_notification(&pool, &key(), 1, "admin", "192.0.2.99")
-        .await
-        .unwrap();
+    crate::mail_template::send_login_notification(
+        &pool,
+        &key(),
+        1,
+        "admin",
+        "192.0.2.99",
+        "Chrome 128.0 · Windows 10/11",
+    )
+    .await
+    .unwrap();
     let row = c
         .query_one(
             "SELECT body,context FROM notification_event WHERE event_type='user.login'",
@@ -2628,7 +2635,11 @@ async fn bot_template_tests_queue_unsaved_snapshot_and_validate_targets_and_rate
 #[ignore = "requires disposable NOTIFICATION_TEST_DATABASE_URL"]
 async fn bot_real_event_variables_match_mail_and_report_snapshot() {
     let (pool, schema) = database().await;
-    let login = crate::mail_template::login_context("real-user", "198.51.100.72");
+    let login = crate::mail_template::login_context(
+        "real-user",
+        "198.51.100.72",
+        "Chrome 128.0 · Windows 10/11",
+    );
     let resolved = super::template_context::resolve(
         &pool,
         "user.login",

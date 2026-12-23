@@ -544,6 +544,7 @@ async fn callback(
                     login.username.clone(),
                     crate::client_ip::display_ip(crate::client_ip::request_ip(&req))
                         .unwrap_or_default(),
+                    crate::client_device::parse_from_request(&req).summary,
                 );
             }
             Ok((format!("{web_origin}/login?oidc=complete"), Some(login)))
@@ -779,8 +780,14 @@ pub(super) async fn make_session(
         if let Some(email) = verified_email {
             super::email::refresh(&tx, context, user_id, email, identity.issued_at).await?;
         }
+        let request_device = crate::client_device::parse_from_request(req);
         crate::handlers::login_record::record_completed_login_in_transaction(
-            &tx, context, user_id, &username, "oidc",
+            &tx,
+            context,
+            user_id,
+            &username,
+            "oidc",
+            Some(&request_device),
         )
         .await
         .map_err(|_| ApiError::unavailable())?;
