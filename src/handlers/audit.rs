@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::access::{Access, Permission};
 use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent, write_standalone};
+use crate::client_device::{ClientDevice, parse_from_user_agent};
 use crate::client_ip::display_ip;
 use crate::logs::write::error_logs_error;
 
@@ -47,6 +48,8 @@ struct AuditEventResponse {
     request_id: Option<Uuid>,
     source_ip: Option<String>,
     user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<ClientDevice>,
     http_method: Option<String>,
     request_path: Option<String>,
     response_status: Option<i16>,
@@ -56,6 +59,22 @@ struct AuditEventResponse {
 }
 
 fn event_from_row(row: tokio_postgres::Row, scoped: bool) -> AuditEventResponse {
+    let user_agent: Option<String> = row.get("user_agent");
+    let metadata: Value = row.get("metadata");
+    let device = if scoped {
+        None
+    } else {
+        metadata
+            .get("client_device")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<ClientDevice>(value).ok())
+            .or_else(|| {
+                user_agent
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| parse_from_user_agent(Some(value)))
+            })
+    };
     let mut event = AuditEventResponse {
         event_id: row.get("event_id"),
         occurred_at: row.get("occurred_at"),
@@ -70,17 +89,19 @@ fn event_from_row(row: tokio_postgres::Row, scoped: bool) -> AuditEventResponse 
         resource_id: row.get("resource_id"),
         request_id: row.get("request_id"),
         source_ip: display_ip(row.get("source_ip")),
-        user_agent: row.get("user_agent"),
+        user_agent,
+        device,
         http_method: row.get("http_method"),
         request_path: row.get("request_path"),
         response_status: row.get("response_status"),
         reason_code: row.get("reason_code"),
         changes: row.get("changes"),
-        metadata: row.get("metadata"),
+        metadata,
     };
     if scoped {
         event.source_ip = None;
         event.user_agent = None;
+        event.device = None;
         event.request_path = None;
         event.metadata = json!({});
         event.changes = match event.action.as_str() {

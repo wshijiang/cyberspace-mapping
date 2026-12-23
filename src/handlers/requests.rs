@@ -462,6 +462,11 @@ fn resolve_granularity(
 }
 
 fn row_to_value(row: tokio_postgres::Row) -> Value {
+    let user_agent: Option<String> = row.get("user_agent");
+    let device = user_agent
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| crate::client_device::parse_from_user_agent(Some(value)));
     json!({
         "id": row.get::<_, i64>("id"),
         "request_id": row.get::<_, Uuid>("request_id"),
@@ -471,7 +476,8 @@ fn row_to_value(row: tokio_postgres::Row) -> Value {
         "status_code": row.get::<_, i16>("status_code"),
         "duration_ms": row.get::<_, Option<i32>>("duration_ms"),
         "client_ip": display_ip(row.get("client_ip")),
-        "user_agent": row.get::<_, Option<String>>("user_agent"),
+        "user_agent": user_agent,
+        "device": device,
         "actor_id": row.get::<_, Option<i32>>("actor_id"),
         "actor_name": row.get::<_, Option<String>>("actor_name"),
         "error_level": row.get::<_, String>("error_level"),
