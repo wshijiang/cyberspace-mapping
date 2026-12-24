@@ -1229,13 +1229,13 @@ CREATE TABLE IF NOT EXISTS elasticsearch_restore_mode_history (
 CREATE INDEX IF NOT EXISTS idx_es_restore_mode_history_started_at
 	ON elasticsearch_restore_mode_history (started_at DESC, id DESC);
 
--- Elasticsearch 手动快照与仓库校验记录（只增不删；真实快照列表以 ES 仓库为准）。
+-- Elasticsearch 手动快照、仓库校验与在线恢复记录（只增不删；真实快照列表以 ES 仓库为准）。
 CREATE TABLE IF NOT EXISTS elasticsearch_backup_job (
 	id UUID PRIMARY KEY,
-	operation TEXT NOT NULL CHECK (operation IN ('snapshot', 'verify')),
+	operation TEXT NOT NULL CHECK (operation IN ('snapshot', 'verify', 'restore')),
 	repository TEXT NOT NULL,
 	snapshot_name TEXT,
-	scope TEXT NOT NULL DEFAULT 'managed' CHECK (scope IN ('managed', 'all')),
+	scope TEXT NOT NULL DEFAULT 'managed' CHECK (scope IN ('managed', 'all', 'selected')),
 	status TEXT NOT NULL CHECK (status IN ('submitted', 'succeeded', 'failed')),
 	requested_by INT REFERENCES users(id) ON DELETE SET NULL,
 	remark TEXT,
@@ -1244,6 +1244,18 @@ CREATE TABLE IF NOT EXISTS elasticsearch_backup_job (
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	finished_at TIMESTAMPTZ
 );
+
+DO $$
+BEGIN
+	ALTER TABLE elasticsearch_backup_job DROP CONSTRAINT IF EXISTS elasticsearch_backup_job_operation_check;
+	ALTER TABLE elasticsearch_backup_job
+		ADD CONSTRAINT elasticsearch_backup_job_operation_check
+		CHECK (operation IN ('snapshot', 'verify', 'restore'));
+	ALTER TABLE elasticsearch_backup_job DROP CONSTRAINT IF EXISTS elasticsearch_backup_job_scope_check;
+	ALTER TABLE elasticsearch_backup_job
+		ADD CONSTRAINT elasticsearch_backup_job_scope_check
+		CHECK (scope IN ('managed', 'all', 'selected'));
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_es_backup_job_created_at
 	ON elasticsearch_backup_job (created_at DESC);

@@ -602,10 +602,12 @@ pub fn restore_mode_response(snapshot: Option<&RestoreModeSnapshot>) -> HttpResp
 /// routes intentionally remain reachable during Elasticsearch restore mode.
 pub fn is_elasticsearch_blocked_route(method: &Method, path: &str) -> bool {
     let path = path.trim_end_matches('/');
-    // Always allow restore-mode controls, job history (PG), and ES backup summary (returns blocked state cleanly).
+    // Always allow restore-mode controls, job history (PG), ES backup read-only inspection,
+    // online restore (which requires restore mode), and recovery status details.
     if path == "/api/admin/backups/elasticsearch/summary"
         || path == "/api/admin/backups/elasticsearch/jobs"
         || path == "/api/admin/backups/elasticsearch/jobs/events"
+        || path == "/api/admin/backups/elasticsearch/recovery"
         || path == "/api/admin/backups/elasticsearch/restore-mode"
         || path.starts_with("/api/admin/backups/elasticsearch/restore-mode/")
         || path == "/api/search/elasticsearch/status"
@@ -613,8 +615,16 @@ pub fn is_elasticsearch_blocked_route(method: &Method, path: &str) -> bool {
         return false;
     }
 
-    // ES backup repository / snapshot operations touch ES directly.
+    // In ES backup repositories scope: allow read-only snapshot browsing (GET) and online
+    // restore (POST .../restore, which strictly requires restore mode), while still blocking
+    // snapshot creation and repository verification during restore mode.
     if path.starts_with("/api/admin/backups/elasticsearch/repositories") {
+        if *method == Method::GET {
+            return false;
+        }
+        if *method == Method::POST && path.ends_with("/restore") {
+            return false;
+        }
         return true;
     }
 
@@ -829,8 +839,20 @@ mod tests {
             "/api/admin/backups/elasticsearch/repositories/repo1/snapshots"
         ));
         assert!(is_elasticsearch_blocked_route(
+            &Method::POST,
+            "/api/admin/backups/elasticsearch/repositories/repo1/verify"
+        ));
+        assert!(!is_elasticsearch_blocked_route(
             &Method::GET,
             "/api/admin/backups/elasticsearch/repositories/repo1/snapshots"
+        ));
+        assert!(!is_elasticsearch_blocked_route(
+            &Method::POST,
+            "/api/admin/backups/elasticsearch/repositories/repo1/snapshots/snap-1/restore"
+        ));
+        assert!(!is_elasticsearch_blocked_route(
+            &Method::GET,
+            "/api/admin/backups/elasticsearch/recovery"
         ));
         assert!(is_elasticsearch_blocked_route(
             &Method::POST,
@@ -984,9 +1006,7 @@ mod tests {
         assert!(service.is_restore_mode());
         assert!(!service.can_read());
         assert!(service.health_check().await.is_err());
-        assert!(service.list_snapshot_repositories().await.is_err());
-        assert!(service.list_snapshots("repo1").await.is_err());
-        assert!(service.get_snapshot("repo1", "snap1").await.is_err());
+        assert!(service.verify_snapshot_repository("repo1").await.is_err());
         assert!(
             service
                 .create_snapshot("repo1", "snap1", &json!({}))
@@ -1005,6 +1025,21 @@ mod tests {
         service.set_restore_mode_active(false);
         assert!(!service.is_restore_mode());
         assert!(service.health_check().await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Online restore primitives must be rejected when restore mode is OFF.
+        assert!(
+            service
+                .close_indices_for_restore(&["idx-a".to_owned()])
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .restore_snapshot_in_restore_mode("repo1", "snap1", &json!({}))
+                .await
+                .is_err()
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         handle.stop(true).await;

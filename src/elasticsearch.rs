@@ -664,14 +664,294 @@ impl ElasticsearchService {
         Ok(())
     }
 
-    pub(crate) async fn list_snapshot_repositories(&self) -> Result<Value, String> {
-        self.send_json_request(
+    fn ensure_restore_mode_active(&self) -> Result<(), String> {
+        if !self.is_restore_mode() {
+            return Err(crate::elasticsearch_backup::ES_RESTORE_MODE_REQUIRED_MESSAGE.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Dedicated admin-only ES JSON request path for snapshot inspection and online restore
+    /// workflow while business ES traffic remains blocked during restore mode.
+    async fn send_backup_admin_json_request<F>(
+        &self,
+        method: Method,
+        path: &str,
+        configure: F,
+    ) -> Result<Value, String>
+    where
+        F: FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    {
+        let (trace_id, traceparent) = new_trace_context();
+        let started = Instant::now();
+        let response = configure(self.request(
+            method.clone(),
+            path,
             ElasticsearchOperation::SnapshotBackup,
+            &traceparent,
+        ))
+        .send()
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.observe_elasticsearch(
+                    ElasticsearchOperation::SnapshotBackup,
+                    started,
+                    trace_id,
+                    None,
+                    None,
+                    Some("network"),
+                );
+                return Err(elasticsearch_request_error(error, &method, path, started));
+            }
+        };
+        let status = response.status();
+        let result = response_json(response).await;
+        let failure_kind = if !status.is_success() {
+            Some("http")
+        } else if result.is_err() {
+            Some("response_decode")
+        } else {
+            None
+        };
+        self.observe_elasticsearch(
+            ElasticsearchOperation::SnapshotBackup,
+            started,
+            trace_id,
+            Some(status.as_u16()),
+            result.as_ref().ok(),
+            failure_kind,
+        );
+        result
+    }
+
+    pub(crate) async fn list_snapshot_repositories_admin(&self) -> Result<Value, String> {
+        self.send_backup_admin_json_request(Method::GET, "/_snapshot", |request| request)
+            .await
+    }
+
+    pub(crate) async fn list_snapshots_admin(&self, repository: &str) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        self.send_backup_admin_json_request(
             Method::GET,
-            "/_snapshot",
+            &format!("/_snapshot/{encoded_repo}/_all?ignore_unavailable=true"),
             |request| request,
         )
         .await
+    }
+
+    pub(crate) async fn get_snapshot_admin(
+        &self,
+        repository: &str,
+        snapshot: &str,
+    ) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        let encoded_snapshot =
+            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
+        self.send_backup_admin_json_request(
+            Method::GET,
+            &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}"),
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_snapshot_status_admin(
+        &self,
+        repository: &str,
+        snapshot: &str,
+    ) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        let encoded_snapshot =
+            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
+        self.send_backup_admin_json_request(
+            Method::GET,
+            &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}/_status"),
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_running_snapshots_status_admin(&self) -> Result<Value, String> {
+        self.send_backup_admin_json_request(Method::GET, "/_snapshot/_status", |request| request)
+            .await
+    }
+
+    pub(crate) async fn list_slm_policies_admin(&self) -> Result<Value, String> {
+        self.send_backup_admin_json_request(Method::GET, "/_slm/policy", |request| request)
+            .await
+    }
+
+    /// Lists existing indices and their open/close status for target index pre-checks.
+    pub(crate) async fn list_existing_indices_admin(
+        &self,
+        indices: &[String],
+    ) -> Result<Vec<(String, String)>, String> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target = indices
+            .iter()
+            .map(|name| {
+                percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let path = format!(
+            "/_cat/indices/{target}?format=json&h=index,status&expand_wildcards=all&ignore_unavailable=true"
+        );
+        let (trace_id, traceparent) = new_trace_context();
+        let started = Instant::now();
+        let response = self
+            .request(
+                Method::GET,
+                &path,
+                ElasticsearchOperation::SnapshotBackup,
+                &traceparent,
+            )
+            .send()
+            .await
+            .map_err(|error| elasticsearch_request_error(error, &Method::GET, &path, started))?;
+        let status = response.status();
+        self.observe_elasticsearch(
+            ElasticsearchOperation::SnapshotBackup,
+            started,
+            trace_id,
+            Some(status.as_u16()),
+            None,
+            (!status.is_success() && status != StatusCode::NOT_FOUND).then_some("http"),
+        );
+        if status == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let value = response_json(response).await?;
+        let Some(rows) = value.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let index = row.get("index").and_then(Value::as_str)?.to_owned();
+                let state = row
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("open")
+                    .to_owned();
+                Some((index, state))
+            })
+            .collect())
+    }
+
+    /// Closes existing open indices immediately before a close-and-restore operation.
+    /// Strictly requires ES backup restore mode to be active.
+    pub(crate) async fn close_indices_for_restore(
+        &self,
+        indices: &[String],
+    ) -> Result<Value, String> {
+        self.ensure_restore_mode_active()?;
+        if indices.is_empty() {
+            return Ok(json!({"acknowledged": true}));
+        }
+        let target = indices
+            .iter()
+            .map(|name| {
+                percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        self.send_backup_admin_json_request(
+            Method::POST,
+            &format!("/{target}/_close?ignore_unavailable=true&allow_no_indices=true&wait_for_active_shards=0"),
+            |request| request,
+        )
+        .await
+    }
+
+    /// Triggers an asynchronous Elasticsearch snapshot restore.
+    /// Strictly requires ES backup restore mode to be active.
+    pub(crate) async fn restore_snapshot_in_restore_mode(
+        &self,
+        repository: &str,
+        snapshot: &str,
+        body: &Value,
+    ) -> Result<Value, String> {
+        self.ensure_restore_mode_active()?;
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        let encoded_snapshot =
+            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
+        self.send_backup_admin_json_request(
+            Method::POST,
+            &format!(
+                "/_snapshot/{encoded_repo}/{encoded_snapshot}/_restore?wait_for_completion=false"
+            ),
+            |request| request.json(body),
+        )
+        .await
+    }
+
+    /// Reads shard-level recovery progress from Elasticsearch `/_recovery`.
+    pub(crate) async fn get_recovery_status_admin(
+        &self,
+        indices: Option<&[String]>,
+        active_only: bool,
+    ) -> Result<Value, String> {
+        let query = if active_only {
+            "detailed=true&active_only=true"
+        } else {
+            "detailed=true"
+        };
+        let path = match indices {
+            Some(list) if !list.is_empty() => {
+                let target = list
+                    .iter()
+                    .map(|name| {
+                        percent_encoding::utf8_percent_encode(
+                            name,
+                            percent_encoding::NON_ALPHANUMERIC,
+                        )
+                        .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("/{target}/_recovery?{query}&ignore_unavailable=true&allow_no_indices=true")
+            }
+            _ => format!("/_recovery?{query}"),
+        };
+        self.send_backup_admin_json_request(Method::GET, &path, |request| request)
+            .await
+    }
+
+    /// Reads cluster/index health for recovery status presentation.
+    pub(crate) async fn get_indices_health_admin(
+        &self,
+        indices: Option<&[String]>,
+    ) -> Result<Value, String> {
+        let path = match indices {
+            Some(list) if !list.is_empty() => {
+                let target = list
+                    .iter()
+                    .map(|name| {
+                        percent_encoding::utf8_percent_encode(
+                            name,
+                            percent_encoding::NON_ALPHANUMERIC,
+                        )
+                        .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("/_cluster/health/{target}?level=indices")
+            }
+            _ => "/_cluster/health?level=indices".to_owned(),
+        };
+        self.send_backup_admin_json_request(Method::GET, &path, |request| request)
+            .await
     }
 
     pub(crate) async fn verify_snapshot_repository(
@@ -684,64 +964,6 @@ impl ElasticsearchService {
             ElasticsearchOperation::SnapshotBackup,
             Method::POST,
             &format!("/_snapshot/{encoded_repo}/_verify"),
-            |request| request,
-        )
-        .await
-    }
-
-    pub(crate) async fn list_snapshots(&self, repository: &str) -> Result<Value, String> {
-        let encoded_repo =
-            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
-        self.send_json_request(
-            ElasticsearchOperation::SnapshotBackup,
-            Method::GET,
-            &format!("/_snapshot/{encoded_repo}/_all?ignore_unavailable=true"),
-            |request| request,
-        )
-        .await
-    }
-
-    pub(crate) async fn get_snapshot(
-        &self,
-        repository: &str,
-        snapshot: &str,
-    ) -> Result<Value, String> {
-        let encoded_repo =
-            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
-        let encoded_snapshot =
-            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
-        self.send_json_request(
-            ElasticsearchOperation::SnapshotBackup,
-            Method::GET,
-            &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}"),
-            |request| request,
-        )
-        .await
-    }
-
-    pub(crate) async fn get_snapshot_status(
-        &self,
-        repository: &str,
-        snapshot: &str,
-    ) -> Result<Value, String> {
-        let encoded_repo =
-            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
-        let encoded_snapshot =
-            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
-        self.send_json_request(
-            ElasticsearchOperation::SnapshotBackup,
-            Method::GET,
-            &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}/_status"),
-            |request| request,
-        )
-        .await
-    }
-
-    pub(crate) async fn get_running_snapshots_status(&self) -> Result<Value, String> {
-        self.send_json_request(
-            ElasticsearchOperation::SnapshotBackup,
-            Method::GET,
-            "/_snapshot/_status",
             |request| request,
         )
         .await
@@ -762,16 +984,6 @@ impl ElasticsearchService {
             Method::PUT,
             &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}?wait_for_completion=false"),
             |request| request.json(body),
-        )
-        .await
-    }
-
-    pub(crate) async fn list_slm_policies(&self) -> Result<Value, String> {
-        self.send_json_request(
-            ElasticsearchOperation::SnapshotBackup,
-            Method::GET,
-            "/_slm/policy",
-            |request| request,
         )
         .await
     }

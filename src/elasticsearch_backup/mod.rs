@@ -12,8 +12,411 @@ use serde_json::{Map, Value, json};
 use crate::config::ElasticsearchConfig;
 
 pub const ES_RESTORE_MODE_CODE: &str = "elasticsearch_restore_mode";
+pub const ES_RESTORE_MODE_REQUIRED_CODE: &str = "elasticsearch_restore_mode_required";
 pub const ES_RESTORE_MODE_HEADER: &str = "NM-ES-Restore-Mode";
-pub const ES_RESTORE_MODE_MESSAGE: &str = "Elasticsearch 当前处于备份恢复模式，所有与 Elasticsearch 相关的操作已被禁止，请待退出该模式后重试。";
+pub const ES_RESTORE_MODE_MESSAGE: &str = "Elasticsearch 当前处于备份恢复模式，所有与 Elasticsearch 相关的业务操作已被禁止，请待退出该模式后重试。";
+pub const ES_RESTORE_MODE_REQUIRED_MESSAGE: &str =
+    "执行在线恢复前必须先进入 Elasticsearch 备份恢复模式。";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnlineRestoreMode {
+    CloseAndRestore,
+    RenameRestore,
+}
+
+impl OnlineRestoreMode {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        match value.trim() {
+            "close_and_restore" => Ok(Self::CloseAndRestore),
+            "rename_restore" => Ok(Self::RenameRestore),
+            _ => Err(
+                "在线恢复仅支持 close_and_restore（关闭索引后恢复）或 rename_restore（重命名恢复）",
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CloseAndRestore => "close_and_restore",
+            Self::RenameRestore => "rename_restore",
+        }
+    }
+}
+
+pub fn validate_index_name(value: &str) -> Result<&str, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('_')
+        || trimmed.starts_with('+')
+        || trimmed.chars().any(|ch| {
+            ch.is_ascii_uppercase()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|' | ',' | '#' | ':'
+                )
+        })
+    {
+        return Err("索引名称格式无效，必须为合法小写 Elasticsearch 索引名");
+    }
+    Ok(trimmed)
+}
+
+/// Validates regex pattern/replacement and computes `(original, renamed)` pairs for every
+/// target index before calling Elasticsearch `_restore`.
+pub fn compute_renamed_indices(
+    indices: &[String],
+    pattern: &str,
+    replacement: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let pattern = pattern.trim();
+    let replacement = replacement.trim();
+    if pattern.is_empty() || pattern.len() > 200 {
+        return Err("rename_pattern 不能为空且长度不能超过 200 字符".to_owned());
+    }
+    if replacement.is_empty() || replacement.len() > 200 {
+        return Err("rename_replacement 不能为空且长度不能超过 200 字符".to_owned());
+    }
+    let regex = regex::Regex::new(pattern)
+        .map_err(|error| format!("rename_pattern 正则表达式无效：{error}"))?;
+    let mut pairs = Vec::with_capacity(indices.len());
+    let mut seen_targets = std::collections::HashSet::with_capacity(indices.len());
+    for original in indices {
+        let renamed = regex.replace_all(original, replacement).into_owned();
+        if renamed == *original {
+            return Err(format!(
+                "索引 {original} 重命名后名称未发生变化，请调整 rename_pattern / rename_replacement 以避免覆盖原索引"
+            ));
+        }
+        if renamed.starts_with(".ds-") {
+            return Err(format!(
+                "重命名目标索引 {renamed} 不能以 .ds- 开头，请使用常规前缀（例如 restored-$1）"
+            ));
+        }
+        validate_index_name(&renamed)
+            .map_err(|_| format!("重命名后的目标索引名称无效：{renamed}"))?;
+        if !seen_targets.insert(renamed.clone()) {
+            return Err(format!("多个源索引重命名后冲突为同一目标索引：{renamed}"));
+        }
+        pairs.push((original.clone(), renamed));
+    }
+    Ok(pairs)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryShardView {
+    pub id: i64,
+    pub primary: bool,
+    pub recovery_type: String,
+    pub stage: String,
+    pub start_time: Option<String>,
+    pub start_time_in_millis: Option<i64>,
+    pub stop_time: Option<String>,
+    pub stop_time_in_millis: Option<i64>,
+    pub total_time_in_millis: i64,
+    pub source_repository: Option<String>,
+    pub source_snapshot: Option<String>,
+    pub source_index: Option<String>,
+    pub target_node_name: Option<String>,
+    pub target_node_host: Option<String>,
+    pub bytes_total: i64,
+    pub bytes_recovered: i64,
+    pub bytes_percent: String,
+    pub files_total: i64,
+    pub files_recovered: i64,
+    pub files_percent: String,
+    pub translog_recovered: i64,
+    pub translog_total: i64,
+    pub translog_percent: String,
+    pub verify_index_time_in_millis: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryIndexView {
+    pub index: String,
+    pub health_status: Option<String>,
+    pub shards_total: usize,
+    pub shards_done: usize,
+    pub shards_active: usize,
+    pub stage_summary: String,
+    pub bytes_total: i64,
+    pub bytes_recovered: i64,
+    pub bytes_percent: f64,
+    pub files_total: i64,
+    pub files_recovered: i64,
+    pub total_time_in_millis: i64,
+    pub source_repository: Option<String>,
+    pub source_snapshot: Option<String>,
+    pub shards: Vec<RecoveryShardView>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverySummaryView {
+    pub total_indices: usize,
+    pub total_shards: usize,
+    pub done_shards: usize,
+    pub active_shards: usize,
+    pub total_bytes: i64,
+    pub recovered_bytes: i64,
+    pub bytes_percent: f64,
+    pub total_files: i64,
+    pub recovered_files: i64,
+    pub files_percent: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryStatusResponse {
+    pub cluster_status: Option<String>,
+    pub snapshot_only: bool,
+    pub summary: RecoverySummaryView,
+    pub indices: Vec<RecoveryIndexView>,
+}
+
+fn calc_percent(recovered: i64, total: i64, done: bool) -> f64 {
+    if total <= 0 {
+        return if done { 100.0 } else { 0.0 };
+    }
+    ((recovered as f64 / total as f64) * 1000.0).round() / 10.0
+}
+
+pub fn parse_recovery_status(
+    raw_recovery: &Value,
+    raw_health: Option<&Value>,
+    snapshot_only: bool,
+) -> RecoveryStatusResponse {
+    let cluster_status = raw_health
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let health_indices = raw_health
+        .and_then(|value| value.get("indices"))
+        .and_then(Value::as_object);
+
+    let mut indices = Vec::new();
+    let mut total_shards = 0usize;
+    let mut done_shards = 0usize;
+    let mut total_bytes = 0i64;
+    let mut recovered_bytes = 0i64;
+    let mut total_files = 0i64;
+    let mut recovered_files = 0i64;
+
+    if let Some(map) = raw_recovery.as_object() {
+        for (index_name, info) in map {
+            let Some(raw_shards) = info.get("shards").and_then(Value::as_array) else {
+                continue;
+            };
+            let mut shards = Vec::new();
+            for shard in raw_shards {
+                let recovery_type = shard
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("UNKNOWN")
+                    .to_owned();
+                if snapshot_only && !recovery_type.eq_ignore_ascii_case("SNAPSHOT") {
+                    continue;
+                }
+                let stage = shard
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("UNKNOWN")
+                    .to_owned();
+                let bytes_total = shard
+                    .pointer("/index/size/total_in_bytes")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let bytes_recovered = shard
+                    .pointer("/index/size/recovered_in_bytes")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let files_total = shard
+                    .pointer("/index/files/total")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let files_recovered = shard
+                    .pointer("/index/files/recovered")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                shards.push(RecoveryShardView {
+                    id: shard.get("id").and_then(Value::as_i64).unwrap_or(0),
+                    primary: shard
+                        .get("primary")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    recovery_type,
+                    stage,
+                    start_time: shard
+                        .get("start_time")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    start_time_in_millis: shard.get("start_time_in_millis").and_then(Value::as_i64),
+                    stop_time: shard
+                        .get("stop_time")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    stop_time_in_millis: shard.get("stop_time_in_millis").and_then(Value::as_i64),
+                    total_time_in_millis: shard
+                        .get("total_time_in_millis")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    source_repository: shard
+                        .pointer("/source/repository")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    source_snapshot: shard
+                        .pointer("/source/snapshot")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    source_index: shard
+                        .pointer("/source/index")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    target_node_name: shard
+                        .pointer("/target/name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    target_node_host: shard
+                        .pointer("/target/host")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    bytes_total,
+                    bytes_recovered,
+                    bytes_percent: shard
+                        .pointer("/index/size/percent")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0.0%")
+                        .to_owned(),
+                    files_total,
+                    files_recovered,
+                    files_percent: shard
+                        .pointer("/index/files/percent")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0.0%")
+                        .to_owned(),
+                    translog_recovered: shard
+                        .pointer("/translog/recovered")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    translog_total: shard
+                        .pointer("/translog/total")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    translog_percent: shard
+                        .pointer("/translog/percent")
+                        .and_then(Value::as_str)
+                        .unwrap_or("100.0%")
+                        .to_owned(),
+                    verify_index_time_in_millis: shard
+                        .pointer("/verify_index/total_time_in_millis")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                });
+            }
+            if shards.is_empty() {
+                continue;
+            }
+            shards.sort_by_key(|item| (item.id, !item.primary));
+            let idx_shards_total = shards.len();
+            let idx_shards_done = shards
+                .iter()
+                .filter(|item| item.stage.eq_ignore_ascii_case("DONE"))
+                .count();
+            let idx_shards_active = idx_shards_total.saturating_sub(idx_shards_done);
+            let idx_bytes_total: i64 = shards.iter().map(|item| item.bytes_total).sum();
+            let idx_bytes_recovered: i64 = shards.iter().map(|item| item.bytes_recovered).sum();
+            let idx_files_total: i64 = shards.iter().map(|item| item.files_total).sum();
+            let idx_files_recovered: i64 = shards.iter().map(|item| item.files_recovered).sum();
+            let idx_time_ms: i64 = shards
+                .iter()
+                .map(|item| item.total_time_in_millis)
+                .max()
+                .unwrap_or(0);
+            let source_repository = shards
+                .iter()
+                .find_map(|item| item.source_repository.clone());
+            let source_snapshot = shards.iter().find_map(|item| item.source_snapshot.clone());
+            let stage_summary = if idx_shards_active == 0 {
+                "DONE".to_owned()
+            } else {
+                shards
+                    .iter()
+                    .find(|item| !item.stage.eq_ignore_ascii_case("DONE"))
+                    .map(|item| item.stage.clone())
+                    .unwrap_or_else(|| "IN_PROGRESS".to_owned())
+            };
+            let health_status = health_indices
+                .and_then(|map| map.get(index_name))
+                .and_then(|entry| entry.get("status"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            total_shards += idx_shards_total;
+            done_shards += idx_shards_done;
+            total_bytes += idx_bytes_total;
+            recovered_bytes += idx_bytes_recovered;
+            total_files += idx_files_total;
+            recovered_files += idx_files_recovered;
+
+            indices.push(RecoveryIndexView {
+                index: index_name.clone(),
+                health_status,
+                shards_total: idx_shards_total,
+                shards_done: idx_shards_done,
+                shards_active: idx_shards_active,
+                stage_summary,
+                bytes_total: idx_bytes_total,
+                bytes_recovered: idx_bytes_recovered,
+                bytes_percent: calc_percent(
+                    idx_bytes_recovered,
+                    idx_bytes_total,
+                    idx_shards_active == 0,
+                ),
+                files_total: idx_files_total,
+                files_recovered: idx_files_recovered,
+                total_time_in_millis: idx_time_ms,
+                source_repository,
+                source_snapshot,
+                shards,
+            });
+        }
+    }
+
+    // Active recoveries first, then newest/alphabetical.
+    indices.sort_by(|left, right| {
+        right
+            .shards_active
+            .cmp(&left.shards_active)
+            .then_with(|| left.index.cmp(&right.index))
+    });
+
+    let active_shards = total_shards.saturating_sub(done_shards);
+    let all_done = total_shards > 0 && active_shards == 0;
+    RecoveryStatusResponse {
+        cluster_status,
+        snapshot_only,
+        summary: RecoverySummaryView {
+            total_indices: indices.len(),
+            total_shards,
+            done_shards,
+            active_shards,
+            total_bytes,
+            recovered_bytes,
+            bytes_percent: calc_percent(recovered_bytes, total_bytes, all_done),
+            total_files,
+            recovered_files,
+            files_percent: calc_percent(recovered_files, total_files, all_done),
+        },
+        indices,
+    }
+}
 
 pub fn validate_repository_name(value: &str) -> Result<&str, &'static str> {
     let trimmed = value.trim();
@@ -756,5 +1159,90 @@ mod tests {
             .filter(|item| item.covered)
             .count();
         assert_eq!(covered, 5);
+    }
+
+    #[test]
+    fn online_restore_mode_only_allows_close_or_rename() {
+        assert_eq!(
+            OnlineRestoreMode::parse("close_and_restore"),
+            Ok(OnlineRestoreMode::CloseAndRestore)
+        );
+        assert_eq!(
+            OnlineRestoreMode::parse("rename_restore"),
+            Ok(OnlineRestoreMode::RenameRestore)
+        );
+        assert!(OnlineRestoreMode::parse("delete_and_restore").is_err());
+        assert!(OnlineRestoreMode::parse("overwrite").is_err());
+    }
+
+    #[test]
+    fn compute_renamed_indices_validates_pattern_conflicts_and_identity() {
+        let indices = vec![
+            "network-mapping-endpoints-current-v3".to_owned(),
+            "network-mapping-dns-records-v1".to_owned(),
+        ];
+        let pairs = compute_renamed_indices(&indices, "(.+)", "restored-$1").unwrap();
+        assert_eq!(
+            pairs[0],
+            (
+                "network-mapping-endpoints-current-v3".to_owned(),
+                "restored-network-mapping-endpoints-current-v3".to_owned()
+            )
+        );
+        // Identity rename must be rejected to avoid overwriting live indices.
+        assert!(compute_renamed_indices(&indices, "(.+)", "$1").is_err());
+        // Colliding rename targets must be rejected.
+        assert!(compute_renamed_indices(&indices, "(.+)", "same-index").is_err());
+        // Invalid uppercase rename target must be rejected.
+        assert!(compute_renamed_indices(&indices, "(.+)", "RESTORED-$1").is_err());
+    }
+
+    #[test]
+    fn parses_recovery_status_with_snapshot_filter() {
+        let raw = json!({
+            "restored-idx": {
+                "shards": [
+                    {
+                        "id": 0,
+                        "type": "SNAPSHOT",
+                        "stage": "INDEX",
+                        "primary": true,
+                        "total_time_in_millis": 1200,
+                        "source": { "repository": "backup-test", "snapshot": "snap-1", "index": "orig-idx" },
+                        "target": { "name": "es-node-1", "host": "127.0.0.1" },
+                        "index": {
+                            "size": { "total_in_bytes": 1000, "recovered_in_bytes": 500, "percent": "50.0%" },
+                            "files": { "total": 10, "recovered": 5, "percent": "50.0%" }
+                        },
+                        "translog": { "recovered": 0, "total": 0, "percent": "100.0%" },
+                        "verify_index": { "total_time_in_millis": 0 }
+                    },
+                    {
+                        "id": 1,
+                        "type": "EXISTING_STORE",
+                        "stage": "DONE",
+                        "primary": true,
+                        "total_time_in_millis": 50
+                    }
+                ]
+            }
+        });
+        let health = json!({
+            "status": "yellow",
+            "indices": { "restored-idx": { "status": "yellow" } }
+        });
+        let snapshot_only = parse_recovery_status(&raw, Some(&health), true);
+        assert_eq!(snapshot_only.cluster_status.as_deref(), Some("yellow"));
+        assert_eq!(snapshot_only.summary.total_shards, 1);
+        assert_eq!(snapshot_only.summary.active_shards, 1);
+        assert_eq!(snapshot_only.summary.bytes_percent, 50.0);
+        assert_eq!(
+            snapshot_only.indices[0].source_repository.as_deref(),
+            Some("backup-test")
+        );
+
+        let all = parse_recovery_status(&raw, Some(&health), false);
+        assert_eq!(all.summary.total_shards, 2);
+        assert_eq!(all.summary.done_shards, 1);
     }
 }

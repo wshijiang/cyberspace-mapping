@@ -42,6 +42,54 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/admin/backups/jobs", "读取备份任务"),
     ("GET /api/admin/backups/jobs/{job_id}", "读取备份任务详情"),
     ("GET /api/admin/backups/summary", "读取备份状态汇总"),
+    (
+        "GET /api/admin/backups/elasticsearch/summary",
+        "读取 ES 备份状态汇总",
+    ),
+    (
+        "GET /api/admin/backups/elasticsearch/repositories/{repository}/snapshots",
+        "读取 ES 快照列表",
+    ),
+    (
+        "GET /api/admin/backups/elasticsearch/repositories/{repository}/snapshots/{snapshot}",
+        "读取 ES 快照明细",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/repositories/{repository}/verify",
+        "校验 ES 快照仓库",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/repositories/{repository}/snapshots",
+        "创建 ES 快照",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/repositories/{repository}/snapshots/{snapshot}/restore",
+        "在线恢复 ES 快照",
+    ),
+    (
+        "GET /api/admin/backups/elasticsearch/recovery",
+        "读取 ES 恢复状态明细",
+    ),
+    (
+        "GET /api/admin/backups/elasticsearch/jobs",
+        "读取 ES 备份操作记录",
+    ),
+    (
+        "GET /api/admin/backups/elasticsearch/restore-mode",
+        "读取 ES 恢复模式状态",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/restore-mode/enter",
+        "进入 ES 恢复模式",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/restore-mode/exit",
+        "退出 ES 恢复模式",
+    ),
+    (
+        "GET /api/admin/backups/elasticsearch/restore-mode/history",
+        "读取 ES 恢复模式历史",
+    ),
     ("GET /api/admin/system-maintenance", "读取维护状态"),
     ("GET /api/admin/system-maintenance/history", "读取维护历史"),
     ("GET /api/admin/users", "读取用户"),

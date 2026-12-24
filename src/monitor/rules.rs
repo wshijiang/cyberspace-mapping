@@ -96,6 +96,22 @@ pub struct OperationDescriptor {
     pub operation: String,
     pub label: String,
     pub description: String,
+    pub default_enabled: bool,
+}
+
+/// Elasticsearch backup/restore endpoints talk to external snapshot repositories (e.g. S3/FS)
+/// and can legitimately take longer than normal API requests, so they are excluded from
+/// slow-request detection by default unless an administrator explicitly overrides them.
+pub fn default_excluded_from_slow_detection(service: MonitorService, operation: &str) -> bool {
+    if service != MonitorService::WebApi {
+        return false;
+    }
+    let path = operation
+        .split_once(' ')
+        .map(|(_, path)| path)
+        .unwrap_or(operation);
+    path == "/api/admin/backups/elasticsearch"
+        || path.starts_with("/api/admin/backups/elasticsearch/")
 }
 
 pub const ES_OPERATIONS: &[(MonitorService, &str, &str)] = &[
@@ -154,11 +170,20 @@ pub const ES_OPERATIONS: &[(MonitorService, &str, &str)] = &[
 pub fn static_catalogue() -> Vec<OperationDescriptor> {
     let mut items: Vec<_> = super::routes::WEB_OPERATIONS
         .iter()
-        .map(|(operation, label)| OperationDescriptor {
-            service: MonitorService::WebApi,
-            operation: (*operation).to_owned(),
-            label: (*label).to_owned(),
-            description: "按请求方法和匹配路由模板统计响应耗时；不同资源 ID 共用一条规则。".into(),
+        .map(|(operation, label)| {
+            let excluded = default_excluded_from_slow_detection(MonitorService::WebApi, operation);
+            OperationDescriptor {
+                service: MonitorService::WebApi,
+                operation: (*operation).to_owned(),
+                label: (*label).to_owned(),
+                description: if excluded {
+                    "ES 备份管理路径默认排除在慢请求检测外；如需监控，可通过操作覆盖手动开启。"
+                        .into()
+                } else {
+                    "按请求方法和匹配路由模板统计响应耗时；不同资源 ID 共用一条规则。".into()
+                },
+                default_enabled: !excluded,
+            }
         })
         .collect();
     items.extend(
@@ -171,6 +196,7 @@ pub fn static_catalogue() -> Vec<OperationDescriptor> {
                 description:
                     "使用应用侧操作总耗时，包含网络与响应处理耗时；关闭慢检测不关闭失败告警。"
                         .into(),
+                default_enabled: true,
             }),
     );
     items
@@ -230,6 +256,14 @@ impl MonitorConfig {
                 item.rule.clone(),
                 format!("操作覆盖：{} / {}", service.label(), operation),
             ),
+            None if default_excluded_from_slow_detection(service, operation) => {
+                let mut rule = self.default_rule(service);
+                rule.enabled = false;
+                (
+                    rule,
+                    "默认排除（ES 备份路径；可通过操作覆盖手动开启）".to_owned(),
+                )
+            }
             None => (
                 self.default_rule(service),
                 format!("继承{}默认", service.label()),
@@ -355,6 +389,41 @@ mod tests {
         assert!(config.validate_rules().is_err());
         assert!(!valid_operation(MonitorService::Postgresql, "1 OR TRUE"));
         assert!(valid_operation(MonitorService::Postgresql, "-123"));
+    }
+
+    #[test]
+    fn es_backup_routes_are_excluded_by_default_and_can_be_manually_enabled() {
+        let mut config = MonitorConfig::default();
+        let op = "GET /api/admin/backups/elasticsearch/summary";
+        assert!(valid_operation(MonitorService::WebApi, op));
+        assert!(default_excluded_from_slow_detection(
+            MonitorService::WebApi,
+            op
+        ));
+        assert!(!default_excluded_from_slow_detection(
+            MonitorService::WebApi,
+            "GET /api/admin/backups/summary"
+        ));
+
+        let default_applied = config.resolve_rule(MonitorService::WebApi, op, 1);
+        assert!(!default_applied.rule.enabled);
+        assert_eq!(default_applied.rule.severity(60_000.0), None);
+
+        config.operation_rules.push(OperationRule {
+            service: MonitorService::WebApi,
+            operation: op.to_owned(),
+            rule: SlowRule {
+                enabled: true,
+                warning_threshold_ms: 5000,
+                critical_threshold_ms: Some(15000),
+                cooldown_seconds: 60,
+            },
+        });
+        assert!(config.validate_rules().is_ok());
+        let overridden = config.resolve_rule(MonitorService::WebApi, op, 2);
+        assert!(overridden.rule.enabled);
+        assert_eq!(overridden.rule.severity(6000.0), Some("warning"));
+        assert_eq!(overridden.rule.severity(16000.0), Some("critical"));
     }
 
     #[test]

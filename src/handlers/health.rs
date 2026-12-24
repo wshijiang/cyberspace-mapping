@@ -55,6 +55,7 @@ pub(crate) async fn monitor_operations(
         label: format!("SQL 查询 #{operation}"),
         operation,
         description: "按 pg_stat_statements 查询标识匹配，以采样窗口内的平均执行耗时判定；不是单次查询耗时。".into(),
+        default_enabled: true,
     }));
     let defaults = MonitorService::ALL
         .into_iter()

@@ -13,13 +13,15 @@ use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent, write_standalone};
 use crate::elasticsearch::ElasticsearchService;
 use crate::elasticsearch_backup::{
-    ES_RESTORE_MODE_MESSAGE, generate_snapshot_name, normalize_remark, parse_repositories,
-    parse_running_snapshots, parse_slm_policies, parse_snapshot_detail, parse_snapshot_list,
+    ES_RESTORE_MODE_MESSAGE, ES_RESTORE_MODE_REQUIRED_CODE, ES_RESTORE_MODE_REQUIRED_MESSAGE,
+    OnlineRestoreMode, compute_renamed_indices, generate_snapshot_name, is_managed_index,
+    normalize_remark, parse_recovery_status, parse_repositories, parse_running_snapshots,
+    parse_slm_policies, parse_snapshot_detail, parse_snapshot_list,
     restore_mode::{
         ElasticsearchRestoreModeState, RestoreModeTransitionError, enter_runtime_restore_mode,
         exit_runtime_restore_mode, load_restore_mode_history, restore_mode_response,
     },
-    validate_repository_name, validate_snapshot_name,
+    validate_index_name, validate_repository_name, validate_snapshot_name,
 };
 use crate::logs::write::error_logs_error;
 
@@ -34,6 +36,8 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
             .service(get_es_snapshot_detail)
             .service(verify_es_repository)
             .service(create_es_snapshot)
+            .service(restore_es_snapshot)
+            .service(get_es_recovery_status)
             .service(list_es_backup_jobs)
             .service(get_es_restore_mode)
             .service(enter_es_restore_mode)
@@ -68,6 +72,31 @@ pub(crate) struct CreateEsSnapshotRequest {
     include_global_state: Option<bool>,
     #[serde(default)]
     remark: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RestoreEsSnapshotRequest {
+    mode: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    indices: Vec<String>,
+    #[serde(default)]
+    rename_pattern: Option<String>,
+    #[serde(default)]
+    rename_replacement: Option<String>,
+    #[serde(default)]
+    include_aliases: Option<bool>,
+    #[serde(default)]
+    remark: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RecoveryStatusQuery {
+    indices: Option<String>,
+    snapshot_only: Option<bool>,
+    active_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -139,38 +168,27 @@ pub(crate) async fn es_backup_summary(
         "managedIndices": elasticsearch.managed_index_patterns(),
     });
 
-    if restore_snapshot.active {
-        return HttpResponse::Ok().json(json!({
-            "success": true,
-            "available": false,
-            "blockedByRestoreMode": true,
-            "deleteAllowed": false,
-            "message": ES_RESTORE_MODE_MESSAGE,
-            "restoreMode": restore_snapshot,
-            "elasticsearch": es_info,
-            "repositories": [],
-            "runningSnapshots": [],
-            "slmPolicies": [],
-        }));
-    }
-
-    match elasticsearch.list_snapshot_repositories().await {
+    match elasticsearch.list_snapshot_repositories_admin().await {
         Ok(raw_repos) => {
             let repositories = parse_repositories(&raw_repos);
             let running_snapshots = elasticsearch
-                .get_running_snapshots_status()
+                .get_running_snapshots_status_admin()
                 .await
                 .map(|raw| parse_running_snapshots(&raw))
                 .unwrap_or_default();
-            let (slm_policies, slm_available) = match elasticsearch.list_slm_policies().await {
+            let (slm_policies, slm_available) = match elasticsearch.list_slm_policies_admin().await
+            {
                 Ok(raw) => (parse_slm_policies(&raw), true),
                 Err(_) => (Vec::new(), false),
             };
             HttpResponse::Ok().json(json!({
                 "success": true,
                 "available": true,
-                "blockedByRestoreMode": false,
+                "blockedByRestoreMode": restore_snapshot.active,
+                "canOnlineRestore": restore_snapshot.active,
+                "canCreateSnapshot": !restore_snapshot.active,
                 "deleteAllowed": false,
+                "message": if restore_snapshot.active { Some(ES_RESTORE_MODE_MESSAGE) } else { None },
                 "restoreMode": restore_snapshot,
                 "elasticsearch": es_info,
                 "repositories": repositories,
@@ -182,7 +200,9 @@ pub(crate) async fn es_backup_summary(
         Err(message) => HttpResponse::Ok().json(json!({
             "success": true,
             "available": false,
-            "blockedByRestoreMode": false,
+            "blockedByRestoreMode": restore_snapshot.active,
+            "canOnlineRestore": restore_snapshot.active,
+            "canCreateSnapshot": false,
             "deleteAllowed": false,
             "message": message,
             "restoreMode": restore_snapshot,
@@ -200,17 +220,12 @@ pub(crate) async fn list_es_snapshots(
     req: HttpRequest,
     pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
-    restore_mode: web::Data<ElasticsearchRestoreModeState>,
     repository: web::Path<String>,
     user: UserBaseI,
 ) -> impl Responder {
     if !require_admin(&req, pool.get_ref(), &user, "backup.es.query") {
         return HttpResponse::Forbidden()
             .json(json!({"success": false, "message": "仅管理员可以查看 Elasticsearch 快照"}));
-    }
-    if restore_mode.is_active() {
-        let snapshot = restore_mode.snapshot().await;
-        return restore_mode_response(Some(&snapshot));
     }
     let repo_raw = repository.into_inner();
     let repo = match validate_repository_name(&repo_raw) {
@@ -219,7 +234,7 @@ pub(crate) async fn list_es_snapshots(
             return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
         }
     };
-    match elasticsearch.list_snapshots(repo).await {
+    match elasticsearch.list_snapshots_admin(repo).await {
         Ok(raw) => {
             let items = parse_snapshot_list(repo, &raw);
             HttpResponse::Ok().json(json!({
@@ -241,17 +256,12 @@ pub(crate) async fn get_es_snapshot_detail(
     req: HttpRequest,
     pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
-    restore_mode: web::Data<ElasticsearchRestoreModeState>,
     path: web::Path<(String, String)>,
     user: UserBaseI,
 ) -> impl Responder {
     if !require_admin(&req, pool.get_ref(), &user, "backup.es.query") {
         return HttpResponse::Forbidden()
             .json(json!({"success": false, "message": "仅管理员可以查看 Elasticsearch 快照明细"}));
-    }
-    if restore_mode.is_active() {
-        let snapshot = restore_mode.snapshot().await;
-        return restore_mode_response(Some(&snapshot));
     }
     let (repo_raw, snap_raw) = path.into_inner();
     let repo = match validate_repository_name(&repo_raw) {
@@ -267,7 +277,7 @@ pub(crate) async fn get_es_snapshot_detail(
         }
     };
 
-    let raw = match elasticsearch.get_snapshot(repo, snap).await {
+    let raw = match elasticsearch.get_snapshot_admin(repo, snap).await {
         Ok(value) => value,
         Err(message) => {
             return HttpResponse::BadGateway().json(json!({
@@ -276,7 +286,10 @@ pub(crate) async fn get_es_snapshot_detail(
             }));
         }
     };
-    let status_raw = elasticsearch.get_snapshot_status(repo, snap).await.ok();
+    let status_raw = elasticsearch
+        .get_snapshot_status_admin(repo, snap)
+        .await
+        .ok();
     let Some(detail) = parse_snapshot_detail(
         elasticsearch.config_summary(),
         repo,
@@ -535,6 +548,359 @@ pub(crate) async fn create_es_snapshot(
     write_standalone(pool.get_ref(), &context, &event).await;
 
     response
+}
+
+#[post("/repositories/{repository}/snapshots/{snapshot}/restore")]
+pub(crate) async fn restore_es_snapshot(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    restore_mode: web::Data<ElasticsearchRestoreModeState>,
+    path: web::Path<(String, String)>,
+    body: web::Json<RestoreEsSnapshotRequest>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.snapshot.restore") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以执行 Elasticsearch 在线恢复"}));
+    }
+    let restore_snapshot = restore_mode
+        .refresh_from_database(pool.get_ref())
+        .await
+        .unwrap_or(restore_mode.snapshot().await);
+    if !restore_snapshot.active {
+        return HttpResponse::Conflict().json(json!({
+            "success": false,
+            "code": ES_RESTORE_MODE_REQUIRED_CODE,
+            "message": ES_RESTORE_MODE_REQUIRED_MESSAGE,
+        }));
+    }
+
+    let (repo_raw, snap_raw) = path.into_inner();
+    let repo = match validate_repository_name(&repo_raw) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let snap = match validate_snapshot_name(&snap_raw) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let mode = match OnlineRestoreMode::parse(&body.mode) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let scope = match body.scope.as_deref().unwrap_or("managed") {
+        "managed" => "managed",
+        "selected" => "selected",
+        _ => {
+            return HttpResponse::BadRequest()
+                .json(json!({"success": false, "message": "scope 必须是 managed 或 selected"}));
+        }
+    };
+    let remark = match normalize_remark(body.remark.as_deref()) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let include_aliases = body.include_aliases.unwrap_or(false);
+
+    // Load actual snapshot metadata from ES to validate state and exact index list.
+    let raw_snapshot = match elasticsearch.get_snapshot_admin(repo, snap).await {
+        Ok(value) => value,
+        Err(error) => {
+            return HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "message": format!("读取快照 {snap} 信息失败：{error}")
+            }));
+        }
+    };
+    let Some(detail) =
+        parse_snapshot_detail(elasticsearch.config_summary(), repo, &raw_snapshot, None)
+    else {
+        return HttpResponse::NotFound()
+            .json(json!({"success": false, "message": "快照不存在或未返回有效元数据"}));
+    };
+    if !matches!(detail.state.as_str(), "SUCCESS" | "PARTIAL") {
+        return HttpResponse::Conflict().json(json!({
+            "success": false,
+            "message": format!("快照状态为 {}，仅允许恢复 SUCCESS 或 PARTIAL 状态的快照", detail.state)
+        }));
+    }
+
+    let snapshot_indices_set: std::collections::HashSet<&str> =
+        detail.indices.iter().map(String::as_str).collect();
+    let mut skipped_data_stream_indices = Vec::new();
+    let target_indices: Vec<String> = if scope == "selected" {
+        if body.indices.is_empty() {
+            return HttpResponse::BadRequest()
+                .json(json!({"success": false, "message": "请至少选择一个要恢复的索引"}));
+        }
+        let mut selected = Vec::with_capacity(body.indices.len());
+        let mut seen = std::collections::HashSet::with_capacity(body.indices.len());
+        for raw_idx in &body.indices {
+            let idx = match validate_index_name(raw_idx) {
+                Ok(value) => value,
+                Err(message) => {
+                    return HttpResponse::BadRequest()
+                        .json(json!({"success": false, "message": message}));
+                }
+            };
+            if !snapshot_indices_set.contains(idx) {
+                return HttpResponse::BadRequest().json(json!({
+                    "success": false,
+                    "message": format!("索引 {idx} 不在快照 {snap} 中")
+                }));
+            }
+            if mode == OnlineRestoreMode::CloseAndRestore && idx.starts_with(".ds-") {
+                return HttpResponse::BadRequest().json(json!({
+                    "success": false,
+                    "message": format!("索引 {idx} 是数据流底层索引，Elasticsearch 不支持关闭后原位恢复；请改用「重命名恢复」")
+                }));
+            }
+            if seen.insert(idx.to_owned()) {
+                selected.push(idx.to_owned());
+            }
+        }
+        selected
+    } else {
+        let mut managed = Vec::new();
+        for idx in &detail.indices {
+            if !is_managed_index(elasticsearch.config_summary(), idx) {
+                continue;
+            }
+            if idx.starts_with(".ds-") {
+                skipped_data_stream_indices.push(idx.clone());
+                continue;
+            }
+            managed.push(idx.clone());
+        }
+        managed
+    };
+
+    if target_indices.is_empty() {
+        return HttpResponse::BadRequest().json(json!({
+            "success": false,
+            "message": "快照中未找到可恢复的目标常规索引（数据流底层索引请使用「重命名恢复」并手动勾选）"
+        }));
+    }
+
+    let mut closed_indices = Vec::new();
+    let mut restored_indices = target_indices.clone();
+    let mut restore_payload = json!({
+        "indices": target_indices.join(","),
+        "ignore_unavailable": true,
+        "include_global_state": false,
+        "include_aliases": include_aliases,
+    });
+
+    match mode {
+        OnlineRestoreMode::CloseAndRestore => {
+            let existing = match elasticsearch
+                .list_existing_indices_admin(&target_indices)
+                .await
+            {
+                Ok(list) => list,
+                Err(error) => {
+                    return HttpResponse::BadGateway().json(json!({
+                        "success": false,
+                        "message": format!("检查目标索引当前状态失败：{error}")
+                    }));
+                }
+            };
+            let open_indices: Vec<String> = existing
+                .into_iter()
+                .filter(|(_, status)| status.eq_ignore_ascii_case("open"))
+                .map(|(index, _)| index)
+                .collect();
+            if !open_indices.is_empty() {
+                if let Err(error) = elasticsearch.close_indices_for_restore(&open_indices).await {
+                    return HttpResponse::BadGateway().json(json!({
+                        "success": false,
+                        "message": format!("关闭现有索引失败，已中止恢复：{error}")
+                    }));
+                }
+                closed_indices = open_indices;
+            }
+        }
+        OnlineRestoreMode::RenameRestore => {
+            let pattern = body.rename_pattern.as_deref().unwrap_or("");
+            let replacement = body.rename_replacement.as_deref().unwrap_or("");
+            let pairs = match compute_renamed_indices(&target_indices, pattern, replacement) {
+                Ok(pairs) => pairs,
+                Err(message) => {
+                    return HttpResponse::BadRequest()
+                        .json(json!({"success": false, "message": message}));
+                }
+            };
+            let renamed_targets: Vec<String> =
+                pairs.iter().map(|(_, renamed)| renamed.clone()).collect();
+            let existing = match elasticsearch
+                .list_existing_indices_admin(&renamed_targets)
+                .await
+            {
+                Ok(list) => list,
+                Err(error) => {
+                    return HttpResponse::BadGateway().json(json!({
+                        "success": false,
+                        "message": format!("检查重命名目标索引是否存在失败：{error}")
+                    }));
+                }
+            };
+            if !existing.is_empty() {
+                let conflicts: Vec<String> = existing.into_iter().map(|(name, _)| name).collect();
+                return HttpResponse::Conflict().json(json!({
+                    "success": false,
+                    "message": format!("重命名目标索引已存在，为避免覆盖已中止恢复：{}", conflicts.join(", "))
+                }));
+            }
+            restored_indices = renamed_targets;
+            restore_payload["rename_pattern"] = Value::String(pattern.trim().to_owned());
+            restore_payload["rename_replacement"] = Value::String(replacement.trim().to_owned());
+        }
+    }
+
+    let job_id = Uuid::now_v7();
+    let result = elasticsearch
+        .restore_snapshot_in_restore_mode(repo, snap, &restore_payload)
+        .await;
+    let (status, job_detail, error_message, response) = match result {
+        Ok(value) => {
+            let detail_json = json!({
+                "mode": mode.as_str(),
+                "accepted": value.get("accepted").and_then(Value::as_bool).unwrap_or(true),
+                "targetIndices": target_indices,
+                "restoredIndices": restored_indices,
+                "closedIndices": closed_indices,
+                "skippedDataStreamIndices": skipped_data_stream_indices,
+                "renamePattern": restore_payload.get("rename_pattern"),
+                "renameReplacement": restore_payload.get("rename_replacement"),
+                "includeAliases": include_aliases,
+            });
+            let resp = HttpResponse::Accepted().json(json!({
+                "success": true,
+                "jobId": job_id,
+                "repository": repo,
+                "snapshot": snap,
+                "mode": mode.as_str(),
+                "targetIndices": detail_json["targetIndices"],
+                "restoredIndices": detail_json["restoredIndices"],
+                "closedIndices": detail_json["closedIndices"],
+                "skippedDataStreamIndices": detail_json["skippedDataStreamIndices"],
+                "message": "Elasticsearch 在线恢复任务已提交，请在「恢复状态明细」中跟踪分片恢复进度",
+            }));
+            ("submitted", detail_json, String::new(), resp)
+        }
+        Err(error) => {
+            let detail_json = json!({
+                "mode": mode.as_str(),
+                "targetIndices": target_indices,
+                "restoredIndices": restored_indices,
+                "closedIndices": closed_indices,
+                "skippedDataStreamIndices": skipped_data_stream_indices,
+            });
+            let resp = HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "jobId": job_id,
+                "message": format!("提交 Elasticsearch 在线恢复失败：{error}")
+            }));
+            ("failed", detail_json, error, resp)
+        }
+    };
+
+    record_es_backup_job(
+        pool.get_ref(),
+        job_id,
+        "restore",
+        repo,
+        Some(snap),
+        scope,
+        status,
+        user.id,
+        remark.as_deref(),
+        &job_detail,
+        &error_message,
+    )
+    .await;
+
+    let context = AuditContext::from_request(&req);
+    let mut event = AuditEvent::user(
+        "backup",
+        "backup.es.snapshot.restore",
+        if status == "submitted" {
+            "success"
+        } else {
+            "failure"
+        },
+        &user,
+    )
+    .resource("es_snapshot", format!("{repo}/{snap}"));
+    event.response_status = Some(response.status().as_u16());
+    event.changes = Some(job_detail);
+    write_standalone(pool.get_ref(), &context, &event).await;
+
+    response
+}
+
+#[get("/recovery")]
+pub(crate) async fn get_es_recovery_status(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    query: web::Query<RecoveryStatusQuery>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.query") {
+        return HttpResponse::Forbidden().json(
+            json!({"success": false, "message": "仅管理员可以查看 Elasticsearch 恢复状态明细"}),
+        );
+    }
+    let snapshot_only = query.snapshot_only.unwrap_or(true);
+    let active_only = query.active_only.unwrap_or(false);
+    let mut parsed_indices = Vec::new();
+    if let Some(raw_indices) = query.indices.as_deref() {
+        for item in raw_indices
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match validate_index_name(item) {
+                Ok(valid) => parsed_indices.push(valid.to_owned()),
+                Err(message) => {
+                    return HttpResponse::BadRequest()
+                        .json(json!({"success": false, "message": message}));
+                }
+            }
+        }
+    }
+    let filter_slice = (!parsed_indices.is_empty()).then_some(parsed_indices.as_slice());
+    let raw_recovery = match elasticsearch
+        .get_recovery_status_admin(filter_slice, active_only)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "message": format!("读取 Elasticsearch 恢复状态明细失败：{error}")
+            }));
+        }
+    };
+    let raw_health = elasticsearch
+        .get_indices_health_admin(filter_slice)
+        .await
+        .ok();
+    let data = parse_recovery_status(&raw_recovery, raw_health.as_ref(), snapshot_only);
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": data,
+    }))
 }
 
 #[get("/jobs")]
@@ -939,6 +1305,7 @@ mod tests {
         // ES backup routes must be matched by the ES scope (not 404, not PG backup_management_unavailable).
         for path in [
             "/api/admin/backups/elasticsearch/summary",
+            "/api/admin/backups/elasticsearch/recovery",
             "/api/admin/backups/elasticsearch/restore-mode",
             "/api/admin/backups/elasticsearch/restore-mode/history",
             "/api/admin/backups/elasticsearch/jobs",
