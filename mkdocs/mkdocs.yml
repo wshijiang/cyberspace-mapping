@@ -58,6 +58,7 @@ nav:
       - 命令行使用: CLI.md
       - 组配置: CONFIG_GROUPS.md
       - 威胁情报与 AI 审核: THREAT_INTELLIGENCE.md
+      - 自动标签策略规划: AUTO_TAGGING_POLICY.md
       - LLM 配置与调试: LLM.md
       - 操作系统识别: OS_DETECTION.md
       - 技术栈识别: WEB_DETECTION.md
