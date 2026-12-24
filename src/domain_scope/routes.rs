@@ -408,7 +408,10 @@ async fn search(
             body["search_after"] = after;
         }
         let started = std::time::Instant::now();
+        let es_started = std::time::Instant::now();
         let result = es.domain_asset_search(&body).await.map_err(es_error)?;
+        let es_wall_ms = es_started.elapsed().as_millis() as i64;
+        let es_took_ms = result.get("took").and_then(Value::as_i64);
         let hits = result.pointer("/hits/hits").and_then(Value::as_array).cloned().unwrap_or_default();
         let next = (hits.len() == size).then(|| hits.last().and_then(|hit| hit.get("sort").cloned())).flatten();
         let items: Vec<Value> = hits
@@ -424,13 +427,21 @@ async fn search(
             .collect();
         let total = result.pointer("/hits/total/value").and_then(Value::as_i64);
         if query.after.as_deref().is_none_or(str::is_empty) && !query.q.trim().is_empty() {
+            let took_ms = started.elapsed().as_millis() as i64;
             crate::handlers::search_history::record_search_history(
+                &req,
                 pool.get_ref(),
                 user.id,
                 "domains",
                 &query.q,
                 total,
-                Some(started.elapsed().as_millis() as i64),
+                crate::handlers::search_history::SearchTimingDetails {
+                    took_ms: Some(took_ms),
+                    es_took_ms,
+                    es_wall_ms: Some(es_wall_ms),
+                    dns_took_ms: None,
+                    intel_took_ms: None,
+                },
             )
             .await;
         }

@@ -8,6 +8,8 @@ use tracing::{error, warn};
 
 use crate::admin::UserBaseI;
 use crate::audit::{AuditContext, AuditEvent, write_standalone};
+use crate::client_device::{ClientDevice, parse_from_request, parse_from_user_agent};
+use crate::client_ip::display_ip;
 
 const DEFAULT_PAGE_SIZE: u32 = 10;
 const MAX_PAGE_SIZE: u32 = 100;
@@ -25,6 +27,31 @@ const ALLOWED_SEARCH_TYPES: &[&str] = &[
     "banner",
 ];
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchTimingDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub took_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub es_took_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub es_wall_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_took_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intel_took_ms: Option<i64>,
+}
+
+impl SearchTimingDetails {
+    fn is_empty(&self) -> bool {
+        self.took_ms.is_none()
+            && self.es_took_ms.is_none()
+            && self.es_wall_ms.is_none()
+            && self.dns_took_ms.is_none()
+            && self.intel_took_ms.is_none()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHistoryQuery {
@@ -32,6 +59,13 @@ pub struct SearchHistoryQuery {
     page_size: Option<u32>,
     search_type: Option<String>,
     query: Option<String>,
+}
+
+struct NormalizedSearchHistoryQuery {
+    page: u32,
+    page_size: u32,
+    search_type: Option<String>,
+    keyword: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -42,6 +76,14 @@ struct SearchHistoryItem {
     search_type: String,
     result_count: Option<i64>,
     took_ms: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing_details: Option<SearchTimingDetails>,
+    device: ClientDevice,
+    user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
     created_at: DateTime<Utc>,
 }
 
@@ -52,13 +94,6 @@ struct SearchHistoryPagination {
     page_size: u32,
     total: i64,
     total_pages: u32,
-}
-
-struct NormalizedSearchHistoryQuery {
-    page: u32,
-    page_size: u32,
-    search_type: Option<String>,
-    keyword: Option<String>,
 }
 
 fn normalize_query(
@@ -140,12 +175,13 @@ fn log_search_history_error(
 /// Record a completed user search into `user_search_history`.
 /// Errors are logged and never fail the search response.
 pub(crate) async fn record_search_history(
+    req: &HttpRequest,
     pool: &Pool,
     user_id: i32,
     search_type: &str,
     query: &str,
     result_count: Option<i64>,
-    took_ms: Option<i64>,
+    timing: SearchTimingDetails,
 ) {
     let trimmed = query.trim();
     if trimmed.is_empty() || user_id <= 0 {
@@ -157,7 +193,15 @@ pub(crate) async fn record_search_history(
     } else {
         "advanced"
     };
-    let took_ms = took_ms.and_then(|value| i32::try_from(value.max(0)).ok());
+    let took_ms = timing
+        .took_ms
+        .and_then(|value| i32::try_from(value.max(0)).ok());
+    let timing_json = (!timing.is_empty())
+        .then(|| serde_json::to_value(&timing).ok())
+        .flatten();
+    let context = AuditContext::from_request(req);
+    let request_id = context.request_id.to_string();
+    let device_json = serde_json::to_value(parse_from_request(req)).ok();
     let client = match pool.get().await {
         Ok(client) => client,
         Err(error_value) => {
@@ -173,14 +217,20 @@ pub(crate) async fn record_search_history(
     };
     if let Err(error_value) = client
         .execute(
-            "INSERT INTO user_search_history (user_id, query, search_type, result_count, took_ms) \
-             VALUES ($1, $2, $3, $4, $5);",
+            "INSERT INTO user_search_history \
+             (user_id, query, search_type, result_count, took_ms, source_ip, request_id, user_agent, client_device, timing_details) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);",
             &[
                 &user_id,
                 &stored_query,
                 &normalized_type,
                 &result_count,
                 &took_ms,
+                &context.source_ip,
+                &request_id,
+                &context.user_agent,
+                &device_json,
+                &timing_json,
             ],
         )
         .await
@@ -254,7 +304,8 @@ async fn list_search_history(
     let limit = i64::from(page_size);
     let offset = i64::from((page - 1) * page_size);
     let list_sql = format!(
-        "SELECT id, query, search_type, result_count, took_ms, created_at \
+        "SELECT id, query, search_type, result_count, took_ms, timing_details, \
+         source_ip, request_id, user_agent, client_device, created_at \
          FROM user_search_history WHERE {filter_sql} \
          ORDER BY created_at DESC, id DESC \
          LIMIT ${} OFFSET ${};",
@@ -279,15 +330,35 @@ async fn list_search_history(
                 .json(json!({"success": false, "message": "搜索历史服务暂时不可用"}));
         }
     };
+    let include_admin_fields = actor.role == crate::access::ADMIN;
     let records = rows
         .into_iter()
-        .map(|row| SearchHistoryItem {
-            id: row.get("id"),
-            query: row.get("query"),
-            search_type: row.get("search_type"),
-            result_count: row.get("result_count"),
-            took_ms: row.get("took_ms"),
-            created_at: row.get("created_at"),
+        .map(|row| {
+            let user_agent: Option<String> = row.get("user_agent");
+            let stored_device: Option<serde_json::Value> = row.get("client_device");
+            let device = stored_device
+                .and_then(|value| serde_json::from_value::<ClientDevice>(value).ok())
+                .unwrap_or_else(|| parse_from_user_agent(user_agent.as_deref()));
+            let timing_details = row
+                .get::<_, Option<serde_json::Value>>("timing_details")
+                .and_then(|value| serde_json::from_value::<SearchTimingDetails>(value).ok());
+            SearchHistoryItem {
+                id: row.get("id"),
+                query: row.get("query"),
+                search_type: row.get("search_type"),
+                result_count: row.get("result_count"),
+                took_ms: row.get("took_ms"),
+                timing_details,
+                device,
+                user_agent,
+                source_ip: include_admin_fields
+                    .then(|| display_ip(row.get("source_ip")))
+                    .flatten(),
+                request_id: include_admin_fields
+                    .then(|| row.get::<_, Option<String>>("request_id"))
+                    .flatten(),
+                created_at: row.get("created_at"),
+            }
         })
         .collect::<Vec<_>>();
     let total_pages = if total == 0 {

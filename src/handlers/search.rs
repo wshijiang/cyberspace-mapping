@@ -268,6 +268,7 @@ pub async fn search_v2(
     let may_generate = crate::access::Access::from_request(&req)
         .is_some_and(|access| access.allows_automatic_scan());
     respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -341,13 +342,22 @@ pub(crate) async fn search_statistics(
     {
         Ok((statistics, es_took_ms, dns_elapsed)) => {
             let took_ms = started.elapsed().as_millis() as i64;
+            let es_wall_ms = es_started.elapsed().as_millis() as i64;
+            let dns_took_ms = dns_elapsed.as_millis() as i64;
             crate::handlers::search_history::record_search_history(
+                &req,
                 pool.get_ref(),
                 user.id,
                 "statistics",
                 query,
                 i64::try_from(statistics.total()).ok(),
-                Some(took_ms),
+                crate::handlers::search_history::SearchTimingDetails {
+                    took_ms: Some(took_ms),
+                    es_took_ms: Some(es_took_ms),
+                    es_wall_ms: Some(es_wall_ms),
+                    dns_took_ms: Some(dns_took_ms),
+                    intel_took_ms: None,
+                },
             )
             .await;
             HttpResponse::Ok()
@@ -358,8 +368,8 @@ pub(crate) async fn search_statistics(
                     "data": statistics,
                     "took_ms": took_ms,
                     "es_took_ms": es_took_ms,
-                    "es_wall_ms": es_started.elapsed().as_millis() as i64,
-                    "dns_took_ms": dns_elapsed.as_millis() as i64,
+                    "es_wall_ms": es_wall_ms,
+                    "dns_took_ms": dns_took_ms,
                 }))
         }
         Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
@@ -390,6 +400,7 @@ struct GenerationContext<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn respond_search_elasticsearch(
+    req: &HttpRequest,
     pool: &Pool,
     elasticsearch: &ElasticsearchService,
     user: &UserBaseI,
@@ -592,12 +603,19 @@ async fn respond_search_elasticsearch(
             let took_ms = started.elapsed().as_millis() as i64;
             if offset == 0 {
                 crate::handlers::search_history::record_search_history(
+                    req,
                     pool,
                     user.id,
                     query_type,
                     &query,
                     Some(total),
-                    Some(took_ms),
+                    crate::handlers::search_history::SearchTimingDetails {
+                        took_ms: Some(took_ms),
+                        es_took_ms: Some(es_took_ms),
+                        es_wall_ms: Some(es_wall_ms),
+                        dns_took_ms: Some(dns_took_ms),
+                        intel_took_ms: Some(intel_took_ms),
+                    },
                 )
                 .await;
             }
@@ -837,6 +855,7 @@ pub async fn search_ip(
     };
 
     return respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -877,6 +896,7 @@ pub async fn search_network(
     };
 
     return respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -1165,6 +1185,7 @@ pub async fn search_port(
     };
 
     return respond_search_elasticsearch(
+        &req,
         pool.get_ref(),
         elasticsearch.get_ref(),
         &user,
@@ -1208,6 +1229,7 @@ pub async fn search_service(
         .replace('*', "\\*")
         .replace('?', "\\?");
     return respond_search_elasticsearch(
+            &req,
             pool.get_ref(), elasticsearch.get_ref(), &user, search_scope_role(&req, &user), "service", q.to_owned(),
             serde_json::json!({"wildcard": {"service": {"value": format!("*{escaped}*"), "case_insensitive": true}}}),
             (limit, offset), sort,
@@ -1244,6 +1266,7 @@ pub async fn search_banner(
         .replace('*', "\\*")
         .replace('?', "\\?");
     return respond_search_elasticsearch(
+            &req,
             pool.get_ref(), elasticsearch.get_ref(), &user, search_scope_role(&req, &user), "banner", q.to_owned(),
             serde_json::json!({"wildcard": {"banner": {"value": format!("*{escaped}*"), "case_insensitive": true}}}),
             (limit, offset), sort,

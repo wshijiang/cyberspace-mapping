@@ -362,6 +362,8 @@ struct ManagedUserDetail {
     deleted_at: Option<DateTime<Utc>>,
     is_self: bool,
     login_ip_allowlist_count: i32,
+    access_policy: Option<serde_json::Value>,
+    legacy_user: bool,
 }
 
 #[get("/api/admin/users/{user_id}")]
@@ -387,6 +389,7 @@ pub async fn get_user_detail(
         .query_opt(
             "SELECT u.id, u.username, u.email, u.role, u.enable_2fa, u.limit_login, u.sso_only, \
              u.create_time, u.update_at, u.last_login_at, u.last_login_ip, u.disabled_at, u.deleted_at, \
+             u.access_policy, \
              (cardinality(u.login_ip_allowlist) + cardinality(u.login_ip_group_ids)) AS login_ip_allowlist_count, \
              CASE WHEN u.deleted_at IS NOT NULL THEN 'deleted' \
                   WHEN u.disabled_at IS NOT NULL THEN 'disabled' \
@@ -404,11 +407,14 @@ pub async fn get_user_detail(
         Ok(None) => return error_response("GetManagedUserNotFound", ManagementError::NotFound),
         Err(error_value) => return error_response("GetManagedUserError", error_value.into()),
     };
+    let role: i32 = row.get("role");
+    let access_policy: Option<serde_json::Value> = row.get("access_policy");
+    let legacy_user = role != crate::access::ADMIN && access_policy.is_none();
     let detail = ManagedUserDetail {
         id: row.get("id"),
         username: row.get("username"),
         email: row.get("email"),
-        role: row.get("role"),
+        role,
         status: row.get("status"),
         enable_2fa: row.get("enable_2fa"),
         limit_login: row.get("limit_login"),
@@ -422,6 +428,8 @@ pub async fn get_user_detail(
         deleted_at: row.get("deleted_at"),
         is_self: row.get::<_, i32>("id") == user.id,
         login_ip_allowlist_count: row.get("login_ip_allowlist_count"),
+        access_policy,
+        legacy_user,
     };
     HttpResponse::Ok().json(json!({
         "success": true,
