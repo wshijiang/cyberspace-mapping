@@ -719,6 +719,49 @@ async fn save_scanner_results_inner(
     }
     stage.finish(true);
     if !observation_rows.is_empty() {
+        let auto_tag_stage = WriteStage::new("apply_auto_tags");
+        let mut by_ip: HashMap<std::net::IpAddr, crate::auto_tag::AutoTagTarget> = HashMap::new();
+        for row in &observation_rows {
+            let Some(ip_str) = row.get("ip_address").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let asn = row
+                .get("asn")
+                .and_then(Value::as_str)
+                .and_then(crate::auto_tag::matcher::parse_asn_str);
+            let is_cdn = row
+                .pointer("/cdn/is_cdn")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let entry = by_ip
+                .entry(ip)
+                .or_insert_with(|| crate::auto_tag::AutoTagTarget {
+                    ip,
+                    asn,
+                    domains: Vec::new(),
+                    is_cdn,
+                });
+            if entry.asn.is_none() {
+                entry.asn = asn;
+            }
+            entry.is_cdn |= is_cdn;
+            if let Some(names) = row.get("tls_names").and_then(Value::as_array) {
+                for name in names.iter().filter_map(Value::as_str) {
+                    if !entry.domains.iter().any(|existing| existing == name) {
+                        entry.domains.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        let targets = by_ip.into_values().collect::<Vec<_>>();
+        if let Err(error) = crate::auto_tag::apply_for_observations(&transaction, &targets).await {
+            tracing::warn!(event = "ApplyAutoTagsError", %error);
+        }
+        auto_tag_stage.finish(true);
+
         let stage = WriteStage::new("load_asset_tags");
         let addresses = observation_rows
             .iter()

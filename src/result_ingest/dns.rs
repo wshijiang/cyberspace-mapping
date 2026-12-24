@@ -502,6 +502,49 @@ pub(crate) async fn save_dns_scanner_results(
                 .map_err(scanner_result_database_error)?;
         }
     }
+    {
+        let mut dns_targets: std::collections::HashMap<IpAddr, crate::auto_tag::AutoTagTarget> =
+            std::collections::HashMap::new();
+        let cdn_matcher = crate::cdn::active_matcher();
+        for observation in observations
+            .iter()
+            .filter(|obs| obs.response_code.eq_ignore_ascii_case("NOERROR"))
+        {
+            let domain = observation.question.name.trim();
+            if domain.is_empty() {
+                continue;
+            }
+            for answer in observation
+                .answers
+                .iter()
+                .filter(|ans| matches!(ans.record_type.as_str(), "A" | "AAAA"))
+            {
+                if let Ok(ip) = answer.value.parse::<IpAddr>() {
+                    let is_cdn = cdn_matcher.match_ip(ip).is_some();
+                    let entry =
+                        dns_targets
+                            .entry(ip)
+                            .or_insert_with(|| crate::auto_tag::AutoTagTarget {
+                                ip,
+                                asn: None,
+                                domains: Vec::new(),
+                                is_cdn,
+                            });
+                    if !entry.domains.iter().any(|existing| existing == domain) {
+                        entry.domains.push(domain.to_owned());
+                    }
+                }
+            }
+        }
+        if !dns_targets.is_empty() {
+            let targets = dns_targets.into_values().collect::<Vec<_>>();
+            if let Err(error) =
+                crate::auto_tag::apply_for_dns_resolutions(&transaction, &targets).await
+            {
+                tracing::warn!(event = "ApplyDnsAutoTagsError", %error);
+            }
+        }
+    }
     if is_final {
         upload_stream::validate_final(
             &transaction,

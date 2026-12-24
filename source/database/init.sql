@@ -281,6 +281,31 @@ WHERE category.is_active AND LOWER(category.name) = LOWER('威胁情报')
 ORDER BY category.id
 LIMIT 1;
 
+-- 自动标签策略：按 IP/CIDR 段、ASN/ASN 段或域名后缀自动为资产打标。
+CREATE TABLE IF NOT EXISTS asset_tag_rule (
+	id BIGSERIAL PRIMARY KEY,
+	name VARCHAR(64) NOT NULL,
+	description VARCHAR(256),
+	enabled BOOLEAN NOT NULL DEFAULT TRUE,
+	priority INT NOT NULL DEFAULT 100,
+	match_kind TEXT NOT NULL CHECK (match_kind IN ('ip_cidr', 'asn_range', 'domain_suffix')),
+	match_values JSONB NOT NULL,
+	options JSONB NOT NULL DEFAULT '{}'::JSONB,
+	tag_id BIGINT NOT NULL REFERENCES asset_tag(id) ON DELETE CASCADE,
+	ttl_months INT NOT NULL DEFAULT 6 CHECK (ttl_months BETWEEN 0 AND 120),
+	revision BIGINT NOT NULL DEFAULT 1,
+	created_by INT REFERENCES users(id) ON DELETE SET NULL,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_asset_tag_rule_enabled_priority
+	ON asset_tag_rule (enabled, priority, id);
+CREATE INDEX IF NOT EXISTS idx_asset_tag_rule_tag_id
+	ON asset_tag_rule (tag_id);
+
+ALTER TABLE asset_ip_tag ADD COLUMN IF NOT EXISTS rule_id BIGINT REFERENCES asset_tag_rule(id) ON DELETE SET NULL;
+
 -- Versioned, idempotent scanner uploads. A retry with the same execution/upload/batch
 -- identity is acknowledged without inserting observations again.
 CREATE TABLE IF NOT EXISTS scan_result_batch (

@@ -703,6 +703,7 @@ pub(crate) async fn delete_tag_category(
     if let Err(error_value) = transaction.commit().await {
         return database_error(&req, "DeleteTagCategoryCommitError", &error_value);
     }
+    crate::auto_tag::invalidate_cache();
     HttpResponse::Ok().json(json!({"success": true}))
 }
 
@@ -991,6 +992,7 @@ pub(crate) async fn update_tag(
     if let Err(error_value) = transaction.commit().await {
         return database_error(&req, "UpdateTagCommitError", &error_value);
     }
+    crate::auto_tag::invalidate_cache();
     if let Err(error) =
         refresh_elasticsearch_tag_ips(pool.get_ref(), elasticsearch.get_ref(), &assigned_ips).await
     {
@@ -1080,6 +1082,7 @@ pub(crate) async fn delete_tag(
     if let Err(error_value) = transaction.commit().await {
         return database_error(&req, "DeleteTagCommitError", &error_value);
     }
+    crate::auto_tag::invalidate_cache();
     if let Err(error) =
         refresh_elasticsearch_tag_ips(pool.get_ref(), elasticsearch.get_ref(), &assigned_ips).await
     {

@@ -235,6 +235,11 @@ fn assets(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::tags::get_asset_tags);
     cfg.service(handlers::tags::assign_tag);
     cfg.service(handlers::tags::remove_tag);
+    cfg.service(crate::auto_tag::handlers::list_tag_rules);
+    cfg.service(crate::auto_tag::handlers::create_tag_rule);
+    cfg.service(crate::auto_tag::handlers::update_tag_rule);
+    cfg.service(crate::auto_tag::handlers::delete_tag_rule);
+    cfg.service(crate::auto_tag::handlers::preview_tag_rules);
 }
 
 fn scanning(cfg: &mut web::ServiceConfig) {
