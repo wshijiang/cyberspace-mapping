@@ -25,7 +25,6 @@ fn search_scope_role(req: &HttpRequest, user: &UserBaseI) -> i32 {
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 100;
-const MAX_RESULT_WINDOW: i64 = 10_000;
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
@@ -151,8 +150,8 @@ fn pagination(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), &'s
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err("limit 必须在 1 到 100 之间");
     }
-    if !(0..MAX_RESULT_WINDOW).contains(&offset) || offset + limit > MAX_RESULT_WINDOW {
-        return Err("offset 与 limit 超出前 10000 条结果窗口");
+    if offset < 0 || offset.checked_add(limit).is_none() {
+        return Err("offset 必须为非负整数");
     }
     Ok((limit, offset))
 }
@@ -894,10 +893,11 @@ mod tests {
     }
 
     #[test]
-    fn search_pagination_stays_within_elasticsearch_result_window() {
+    fn search_pagination_allows_deep_offsets_and_rejects_negative_offsets() {
         assert_eq!(pagination(Some(50), Some(9950)), Ok((50, 9950)));
-        assert!(pagination(Some(50), Some(10000)).is_err());
-        assert!(pagination(Some(100), Some(9950)).is_err());
+        assert_eq!(pagination(Some(50), Some(10000)), Ok((50, 10000)));
+        assert_eq!(pagination(Some(100), Some(9950)), Ok((100, 9950)));
+        assert!(pagination(Some(50), Some(-1)).is_err());
     }
 
     fn local_item(ip: &str, port: i32, scan_time: i64) -> super::SearchItem {
