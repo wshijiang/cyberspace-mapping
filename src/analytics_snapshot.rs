@@ -138,7 +138,7 @@ pub async fn run_worker(
                 reconcile_at = next_due;
             }
         }
-        if !settings.mode.runs_worker() {
+        if !settings.mode.runs_worker() || elasticsearch.is_restore_mode() {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 changed = changes.changed() => if changed.is_err() { return; }

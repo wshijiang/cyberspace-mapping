@@ -24,6 +24,7 @@ use crate::login_allowlist::{display_login_allowlist, normalize_login_allowlist}
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     command: &ServerCommand,
     pool: &Pool,
@@ -33,6 +34,9 @@ pub(crate) async fn execute(
     data_export: &crate::data_export::DataExportConfig,
     frontend: (&crate::frontend_deployment::Overrides, &'static str),
     sso_trust: &crate::sso::provider::TrustConfig,
+    startup_es_restore_source: Option<
+        crate::elasticsearch_backup::restore_mode::StartupRestoreSource,
+    >,
 ) -> CliResult {
     match command {
         ServerCommand::Sso { command } => {
@@ -81,6 +85,10 @@ pub(crate) async fn execute(
         ServerCommand::Cdn { command } => crate::cdn::cli::execute(command, pool, encrypt_key)
             .await
             .map_err(|error| error.into()),
+        ServerCommand::EsBackup { command } => {
+            crate::elasticsearch_backup::cli::execute(command, pool, startup_es_restore_source)
+                .await
+        }
     }
 }
 

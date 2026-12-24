@@ -1188,6 +1188,66 @@ CREATE INDEX IF NOT EXISTS idx_backup_job_created_at
 CREATE UNIQUE INDEX IF NOT EXISTS idx_backup_job_single_active
 	ON backup_job ((1)) WHERE status IN ('queued', 'running');
 
+-- Elasticsearch 备份恢复模式运行时状态。启用后禁用所有与 ES 相关的操作，直至显式退出。
+CREATE TABLE IF NOT EXISTS elasticsearch_restore_mode_state (
+	singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+	enabled BOOLEAN NOT NULL DEFAULT FALSE,
+	session_id UUID,
+	source TEXT NOT NULL DEFAULT 'none' CHECK (source IN ('none', 'web', 'cli')),
+	reason TEXT NOT NULL DEFAULT '',
+	started_at TIMESTAMPTZ,
+	started_by INT REFERENCES users(id) ON DELETE SET NULL,
+	started_by_name VARCHAR(200),
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	exited_at TIMESTAMPTZ,
+	exited_by INT REFERENCES users(id) ON DELETE SET NULL,
+	exited_by_name VARCHAR(200),
+	revision BIGINT NOT NULL DEFAULT 0
+);
+
+INSERT INTO elasticsearch_restore_mode_state (singleton)
+VALUES (TRUE)
+ON CONFLICT (singleton) DO NOTHING;
+
+-- Elasticsearch 备份恢复模式变更历史。
+CREATE TABLE IF NOT EXISTS elasticsearch_restore_mode_history (
+	id BIGSERIAL PRIMARY KEY,
+	session_id UUID NOT NULL UNIQUE,
+	source TEXT NOT NULL CHECK (source IN ('web', 'cli')),
+	reason TEXT NOT NULL DEFAULT '',
+	started_at TIMESTAMPTZ NOT NULL,
+	ended_at TIMESTAMPTZ,
+	started_by_user_id INT REFERENCES users(id) ON DELETE SET NULL,
+	started_by_username VARCHAR(200) NOT NULL,
+	ended_by_user_id INT REFERENCES users(id) ON DELETE SET NULL,
+	ended_by_username VARCHAR(200),
+	ended_source TEXT CHECK (ended_source IS NULL OR ended_source IN ('web', 'cli')),
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	CHECK (ended_at IS NULL OR ended_at >= started_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_es_restore_mode_history_started_at
+	ON elasticsearch_restore_mode_history (started_at DESC, id DESC);
+
+-- Elasticsearch 手动快照与仓库校验记录（只增不删；真实快照列表以 ES 仓库为准）。
+CREATE TABLE IF NOT EXISTS elasticsearch_backup_job (
+	id UUID PRIMARY KEY,
+	operation TEXT NOT NULL CHECK (operation IN ('snapshot', 'verify')),
+	repository TEXT NOT NULL,
+	snapshot_name TEXT,
+	scope TEXT NOT NULL DEFAULT 'managed' CHECK (scope IN ('managed', 'all')),
+	status TEXT NOT NULL CHECK (status IN ('submitted', 'succeeded', 'failed')),
+	requested_by INT REFERENCES users(id) ON DELETE SET NULL,
+	remark TEXT,
+	detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+	error_message TEXT NOT NULL DEFAULT '',
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	finished_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_es_backup_job_created_at
+	ON elasticsearch_backup_job (created_at DESC);
+
 -- 搜索读模型：按用户权限范围和管理员全局范围预先维护每个 IP:port 的当前状态。
 -- 历史 observation 仍是权威事实；此表和 Elasticsearch 索引均可重建。
 CREATE TABLE IF NOT EXISTS search_index_outbox (

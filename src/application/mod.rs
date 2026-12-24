@@ -15,6 +15,11 @@ use crate::cli_user;
 use crate::client_ip::request_ip;
 use crate::config::{Clis, SelfChecking};
 use crate::elasticsearch::{ElasticsearchService, run_worker as run_elasticsearch_worker};
+use crate::elasticsearch_backup::restore_mode::{
+    ElasticsearchRestoreModeMiddleware, ElasticsearchRestoreModeState,
+    load_runtime_record as load_es_restore_mode_record, parse_env_restore_mode,
+    resolve_startup_restore_source, run_reconciler as run_es_restore_mode_reconciler,
+};
 use crate::frontend::{self, FrontendAssets};
 use crate::logs::write::error_diagnostics;
 use crate::logs::{self, LogRollingMode};
@@ -65,6 +70,15 @@ pub async fn run(args: Clis) -> io::Result<()> {
         config::ConfigSource::File => config::Config::from_file_with_check(&args.config)?,
         config::ConfigSource::Env => config::Config::from_env_with_check()?,
     };
+    let env_es_restore_mode = parse_env_restore_mode()?;
+    let startup_es_restore_source = resolve_startup_restore_source(
+        args.elasticsearch_restore_mode,
+        config.elasticsearch.restore_mode,
+        env_es_restore_mode,
+    );
+    if startup_es_restore_source.is_some() {
+        config.elasticsearch.restore_mode = true;
+    }
     let docker = config::is_docker_deployment();
     let config_source = match args.config_source {
         config::ConfigSource::File => "file",
@@ -260,6 +274,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             &config.data_export,
             (&config.frontend.deployment, config_source),
             &config.sso_trust,
+            startup_es_restore_source,
         )
         .await
         .map_err(|error| io::Error::other(format!("管理命令失败：{error}")))?;
@@ -289,6 +304,20 @@ pub async fn run(args: Clis) -> io::Result<()> {
     };
     let elasticsearch_service = ElasticsearchService::new(elasticsearch_config)
         .map_err(|error| io::Error::other(format!("创建 Elasticsearch 客户端失败：{error}")))?;
+    if args.rebuild_transport_endpoints
+        || args.migrate_scan_data_to_elasticsearch
+        || args.rebuild_analytics_snapshots
+    {
+        let db_restore_active = load_es_restore_mode_record(&db_pool)
+            .await
+            .map(|record| record.enabled)
+            .unwrap_or(false);
+        if startup_es_restore_source.is_some() || db_restore_active {
+            return Err(io::Error::other(
+                crate::elasticsearch_backup::ES_RESTORE_MODE_MESSAGE,
+            ));
+        }
+    }
     if args.rebuild_transport_endpoints {
         let mode = args.rebuild_transport_mode.ok_or_else(|| {
             io::Error::new(
@@ -382,10 +411,30 @@ pub async fn run(args: Clis) -> io::Result<()> {
         );
         return Ok(());
     }
-    elasticsearch_service
-        .validate_scan_cutover(&db_pool)
+    let es_restore_mode_state = web::Data::new(
+        ElasticsearchRestoreModeState::from_database(
+            &db_pool,
+            startup_es_restore_source,
+            elasticsearch_service.clone(),
+        )
         .await
-        .map_err(|error| io::Error::other(format!("扫描存储切换检查失败：{error}")))?;
+        .map_err(|error| {
+            io::Error::other(format!("加载 Elasticsearch 备份恢复模式失败：{error}"))
+        })?,
+    );
+    if es_restore_mode_state.is_active() {
+        tracing::warn!(
+            target: "server::startup",
+            event = "ElasticsearchRestoreModeStartupActive",
+            startup_source = ?startup_es_restore_source,
+            "服务以 Elasticsearch 备份恢复模式启动，已跳过 ES 索引校验；所有与 Elasticsearch 相关的操作将被禁止，待退出该模式后恢复"
+        );
+    } else {
+        elasticsearch_service
+            .validate_scan_cutover(&db_pool)
+            .await
+            .map_err(|error| io::Error::other(format!("扫描存储切换检查失败：{error}")))?;
+    }
     if args.rebuild_analytics_snapshots {
         let processed = crate::analytics_snapshot::rebuild_all(
             &db_pool,
@@ -549,6 +598,10 @@ pub async fn run(args: Clis) -> io::Result<()> {
     background.spawn(
         "maintenance",
         run_system_maintenance_reconciler(system_maintenance_state.clone(), db_pool.clone()),
+    );
+    background.spawn(
+        "es-restore-mode",
+        run_es_restore_mode_reconciler(es_restore_mode_state.clone(), db_pool.clone()),
     );
     background.spawn(
         "scanner-outage",
@@ -1076,6 +1129,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .app_data(open_source_catalog.clone())
             .app_data(backup_manager.clone())
             .app_data(elasticsearch_data.clone())
+            .app_data(es_restore_mode_state.clone())
             .app_data(web::Data::new(network_proxy.clone()))
             .app_data(trusted_proxy_state.clone())
             .app_data(system_maintenance_state.clone())
@@ -1095,6 +1149,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .app_data(export_storage.clone())
             .app_data(federation_service.clone())
             .app_data(web::JsonConfig::default().limit(server_max_body))
+            .wrap(ElasticsearchRestoreModeMiddleware)
             .wrap(CsrfMiddleware)
             .wrap(SHeaderM)
             .wrap(AuthMiddleware)
@@ -1231,7 +1286,10 @@ pub async fn run(args: Clis) -> io::Result<()> {
                                 monitor.classify_request(&method, monitor_route, i64::from(value))
                             });
                             let is_expected_maintenance =
-                                response.headers().contains_key("nm-maintenance-version");
+                                response.headers().contains_key("nm-maintenance-version")
+                                    || response.headers().contains_key(
+                                        crate::elasticsearch_backup::ES_RESTORE_MODE_HEADER,
+                                    );
                             let is_server_error = monitor.server_error_enabled()
                                 && status >= 500
                                 && !is_expected_maintenance;

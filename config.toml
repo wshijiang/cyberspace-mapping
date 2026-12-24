@@ -136,6 +136,8 @@ max_output_bytes = 1048576
 # Elasticsearch 9.5.x / 9.6.x 搜索和扫描事实存储。首次接入使用 dual，完成迁移校验后再切换读取。
 enabled = false
 read_enabled = false
+# 备份恢复模式：为 true 时启动即禁止所有与 Elasticsearch 相关的操作，直至设为 false 并重启。
+restore_mode = false
 # postgres: 仅 PostgreSQL；dual: 双写核对；elasticsearch: ES 保存扫描事实，PG 仅保存控制面和上传回执。
 scan_storage = "postgres"
 url = "https://127.0.0.1:9200"

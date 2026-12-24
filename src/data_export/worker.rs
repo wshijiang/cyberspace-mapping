@@ -79,7 +79,7 @@ pub async fn run_worker(
                 }
             }
         }
-        if maintenance.snapshot().await.blocks_new_work() {
+        if maintenance.snapshot().await.blocks_new_work() || elasticsearch.is_restore_mode() {
             continue;
         }
         let limit = match settings::read(&pool, &config).await {

@@ -19,6 +19,9 @@ const SPA_ROUTES: &[&str] = &[
     "/data/export/settings",
     "/data/export/settings/s3",
     "/data/federation",
+    "/data/backups",
+    "/data/backups/postgresql",
+    "/data/backups/elasticsearch",
     "/analysis",
     "/analysis/scan",
     "/analysis/statistics",
@@ -462,6 +465,9 @@ mod tests {
         assert!(is_spa_path("/data/import"));
         assert!(is_spa_path("/data/export"));
         assert!(is_spa_path("/data/federation"));
+        assert!(is_spa_path("/data/backups"));
+        assert!(is_spa_path("/data/backups/postgresql"));
+        assert!(is_spa_path("/data/backups/elasticsearch"));
         assert!(is_spa_path("/setting/maintenance"));
         assert!(is_spa_path("/setting/runtime"));
         assert!(!is_spa_path("/asset"));

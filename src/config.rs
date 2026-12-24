@@ -489,6 +489,8 @@ impl BackupConfig {
 pub struct ElasticsearchConfig {
     pub enabled: bool,
     pub read_enabled: bool,
+    /// 进入 Elasticsearch 备份恢复模式；开启后所有与 ES 相关的操作均不被允许。
+    pub restore_mode: bool,
     /// 仅接受 elasticsearch；旧 PG 数据通过独立迁移命令导入。
     pub scan_storage: ScanStorageMode,
     pub url: String,
@@ -549,6 +551,7 @@ impl fmt::Debug for ElasticsearchConfig {
             .debug_struct("ElasticsearchConfig")
             .field("enabled", &self.enabled)
             .field("read_enabled", &self.read_enabled)
+            .field("restore_mode", &self.restore_mode)
             .field("scan_storage", &self.scan_storage)
             .field("url", &self.url)
             .field("observation_index_prefix", &self.observation_index_prefix)
@@ -610,6 +613,7 @@ impl Default for ElasticsearchConfig {
         Self {
             enabled: true,
             read_enabled: true,
+            restore_mode: false,
             scan_storage: ScanStorageMode::Elasticsearch,
             url: "https://127.0.0.1:9200".to_owned(),
             observation_index_prefix: "network-mapping-scan-observations-v1".to_owned(),
@@ -2941,6 +2945,17 @@ pub struct Clis {
     #[arg(short = 'v', long = "verbose")]
     pub terminal_verbose: bool,
 
+    /// 以 Elasticsearch 备份恢复模式启动服务；该模式下所有与 Elasticsearch 相关的操作将不被允许
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "migrate_scan_data_to_elasticsearch",
+            "rebuild_analytics_snapshots",
+            "rebuild_transport_endpoints",
+        ]
+    )]
+    pub elasticsearch_restore_mode: bool,
+
     /// 执行管理命令后退出；省略时启动服务
     #[command(subcommand)]
     pub command: Option<ServerCommand>,
@@ -3074,6 +3089,12 @@ pub enum ServerCommand {
     Cdn {
         #[command(subcommand)]
         command: crate::cdn::cli::CdnCommand,
+    },
+    /// 数据管理 · Elasticsearch 备份恢复模式管理（仅需 PostgreSQL，不连接 Elasticsearch）
+    #[command(name = "es-backup", alias = "elasticsearch-backup")]
+    EsBackup {
+        #[command(subcommand)]
+        command: crate::elasticsearch_backup::cli::EsBackupCommand,
     },
 }
 
@@ -3356,6 +3377,47 @@ mod cli_tests {
             panic!("unexpected command tree");
         };
         assert_eq!(users, ["alice", "bob"]);
+    }
+
+    #[test]
+    fn parses_elasticsearch_restore_mode_flag_and_subcommands() {
+        let startup = Clis::try_parse_from(["networkm", "--elasticsearch-restore-mode"]).unwrap();
+        assert!(startup.elasticsearch_restore_mode);
+        assert!(
+            Clis::try_parse_from([
+                "networkm",
+                "--elasticsearch-restore-mode",
+                "--migrate-scan-data-to-elasticsearch",
+            ])
+            .is_err()
+        );
+
+        for args in [
+            vec!["networkm", "es-backup", "restore-mode", "status"],
+            vec![
+                "networkm",
+                "elasticsearch-backup",
+                "restore-mode",
+                "enter",
+                "--reason",
+                "snapshot restore",
+            ],
+            vec!["networkm", "es-backup", "restore-mode", "exit", "--yes"],
+            vec![
+                "networkm",
+                "es-backup",
+                "restore-mode",
+                "history",
+                "--limit",
+                "10",
+            ],
+        ] {
+            let parsed = Clis::try_parse_from(args).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(ServerCommand::EsBackup { .. })
+            ));
+        }
     }
 }
 

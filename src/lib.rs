@@ -26,6 +26,7 @@ pub mod dns_resolvers;
 pub mod domain_discovery;
 pub mod domain_scope;
 pub mod elasticsearch;
+pub mod elasticsearch_backup;
 pub mod federation;
 pub mod frontend;
 mod frontend_deployment;

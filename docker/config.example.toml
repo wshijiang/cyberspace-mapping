@@ -97,6 +97,8 @@ enabled = false
 # 必须启用 ES 与读取，scan_storage 只接受 elasticsearch，不能启用 PG 回退。
 enabled = true
 read_enabled = true
+# 备份恢复模式：开启后所有与 ES 相关的操作均不被允许，直至关闭并重启。
+# restore_mode = false
 scan_storage = "elasticsearch"
 fallback_to_postgres = false
 url = "http://elasticsearch:9200"

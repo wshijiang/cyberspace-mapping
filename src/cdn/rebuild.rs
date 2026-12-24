@@ -118,6 +118,10 @@ pub(crate) async fn run_worker(pool: Pool, es: ElasticsearchService) {
             }
             last_refresh = Some(Instant::now());
         }
+        if es.is_restore_mode() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
         match process_one_tick(&pool, &es).await {
             Ok(true) => tokio::task::yield_now().await,
             Ok(false) => tokio::time::sleep(Duration::from_secs(10)).await,

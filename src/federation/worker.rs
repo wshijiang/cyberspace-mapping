@@ -60,7 +60,7 @@ pub async fn run_worker(
         if tick.is_multiple_of(quota_ticks) {
             refresh_quotas(&pool, &network_proxy, &encrypt_key).await;
         }
-        if maintenance.snapshot().await.blocks_new_work() {
+        if maintenance.snapshot().await.blocks_new_work() || elasticsearch.is_restore_mode() {
             sleep(Duration::from_secs(5)).await;
             continue;
         }

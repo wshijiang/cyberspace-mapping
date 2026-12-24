@@ -229,6 +229,7 @@ struct ElasticsearchInner {
     scan_indices_ready: AtomicBool,
     observation_compatibility_ready: AtomicBool,
     domain_asset_index_ready: AtomicBool,
+    restore_mode: AtomicBool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -244,6 +245,7 @@ pub struct ElasticsearchRuntime {
 pub(crate) struct ElasticsearchStatus {
     pub enabled: bool,
     pub read_enabled: bool,
+    pub restore_mode: bool,
     pub fallback_to_postgres: bool,
     pub url: String,
     pub index: String,
@@ -485,6 +487,7 @@ enum ElasticsearchOperation {
     SearchValues,
     EndpointFilter,
     DomainFilter,
+    SnapshotBackup,
 }
 
 impl ElasticsearchOperation {
@@ -503,6 +506,7 @@ impl ElasticsearchOperation {
             Self::SearchValues => "search-values",
             Self::EndpointFilter => "endpoint-filter",
             Self::DomainFilter => "domain-filter",
+            Self::SnapshotBackup => "snapshot-backup",
         }
     }
 
@@ -517,7 +521,7 @@ impl ElasticsearchOperation {
             | Self::EndpointFilter
             | Self::DomainFilter => ElasticsearchOperationKind::Query,
             Self::RefreshTags | Self::BulkWrite => ElasticsearchOperationKind::Write,
-            Self::StorageMetrics | Self::ClusterInfo | Self::IndexAdmin => {
+            Self::StorageMetrics | Self::ClusterInfo | Self::IndexAdmin | Self::SnapshotBackup => {
                 ElasticsearchOperationKind::Maintenance
             }
         }
@@ -563,6 +567,7 @@ impl ElasticsearchService {
             builder = builder.add_root_certificate(certificate);
         }
         let bulk_max_concurrency = config.bulk_max_concurrency;
+        let initial_restore_mode = config.restore_mode;
         Ok(Self {
             inner: Arc::new(ElasticsearchInner {
                 maintenance_run_id: RwLock::new(None),
@@ -576,8 +581,199 @@ impl ElasticsearchService {
                 scan_indices_ready: AtomicBool::new(false),
                 observation_compatibility_ready: AtomicBool::new(false),
                 domain_asset_index_ready: AtomicBool::new(false),
+                restore_mode: AtomicBool::new(initial_restore_mode),
             }),
         })
+    }
+
+    pub fn is_restore_mode(&self) -> bool {
+        self.inner.restore_mode.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_restore_mode_active(&self, active: bool) {
+        let previous = self.inner.restore_mode.swap(active, Ordering::AcqRel);
+        if active {
+            self.inner
+                .scan_indices_ready
+                .store(false, Ordering::Release);
+            self.inner
+                .observation_compatibility_ready
+                .store(false, Ordering::Release);
+            self.inner
+                .domain_asset_index_ready
+                .store(false, Ordering::Release);
+            self.update_runtime(|runtime| {
+                runtime.connected = false;
+                runtime.read_ready = false;
+                runtime.last_error =
+                    Some(crate::elasticsearch_backup::ES_RESTORE_MODE_MESSAGE.to_owned());
+            });
+            let cache = self.inner.search_value_cache.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(async move {
+                    cache.clear().await;
+                });
+            }
+        } else if previous {
+            self.inner
+                .scan_indices_ready
+                .store(false, Ordering::Release);
+            self.inner
+                .observation_compatibility_ready
+                .store(false, Ordering::Release);
+            self.inner
+                .domain_asset_index_ready
+                .store(false, Ordering::Release);
+            self.update_runtime(|runtime| {
+                runtime.read_ready = false;
+                runtime.last_error = None;
+            });
+            let cache = self.inner.search_value_cache.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(async move {
+                    cache.clear().await;
+                });
+            }
+            self.inner.projection_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn config_summary(&self) -> &ElasticsearchConfig {
+        &self.inner.config
+    }
+
+    pub(crate) fn managed_index_patterns(&self) -> Vec<String> {
+        let mut patterns = vec![
+            format!("{}-*", self.inner.config.observation_index_prefix),
+            self.inner.config.execution_endpoint_index.clone(),
+            self.inner.config.current_endpoint_index.clone(),
+            self.inner.config.dns_observation_data_stream.clone(),
+            self.inner.config.dns_record_index.clone(),
+            format!("{}-discovery-v1", self.inner.config.dns_record_index),
+            format!("{}-domain-asset-v1", self.inner.config.dns_record_index),
+        ];
+        patterns.sort();
+        patterns.dedup();
+        patterns
+    }
+
+    fn ensure_not_restore_mode(&self) -> Result<(), String> {
+        if self.is_restore_mode() {
+            return Err(crate::elasticsearch_backup::ES_RESTORE_MODE_MESSAGE.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_snapshot_repositories(&self) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::GET,
+            "/_snapshot",
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn verify_snapshot_repository(
+        &self,
+        repository: &str,
+    ) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::POST,
+            &format!("/_snapshot/{encoded_repo}/_verify"),
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn list_snapshots(&self, repository: &str) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::GET,
+            &format!("/_snapshot/{encoded_repo}/_all?ignore_unavailable=true"),
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_snapshot(
+        &self,
+        repository: &str,
+        snapshot: &str,
+    ) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        let encoded_snapshot =
+            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::GET,
+            &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}"),
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_snapshot_status(
+        &self,
+        repository: &str,
+        snapshot: &str,
+    ) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        let encoded_snapshot =
+            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::GET,
+            &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}/_status"),
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_running_snapshots_status(&self) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::GET,
+            "/_snapshot/_status",
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_snapshot(
+        &self,
+        repository: &str,
+        snapshot: &str,
+        body: &Value,
+    ) -> Result<Value, String> {
+        let encoded_repo =
+            percent_encoding::utf8_percent_encode(repository, percent_encoding::NON_ALPHANUMERIC);
+        let encoded_snapshot =
+            percent_encoding::utf8_percent_encode(snapshot, percent_encoding::NON_ALPHANUMERIC);
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::PUT,
+            &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}?wait_for_completion=false"),
+            |request| request.json(body),
+        )
+        .await
+    }
+
+    pub(crate) async fn list_slm_policies(&self) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::GET,
+            "/_slm/policy",
+            |request| request,
+        )
+        .await
     }
 
     pub fn set_monitor(&self, monitor: Option<MonitorHandle>) {
@@ -596,6 +792,7 @@ impl ElasticsearchService {
         if !self.enabled() {
             return Err("required Elasticsearch storage is disabled".into());
         }
+        self.ensure_not_restore_mode()?;
         let health = self
             .send_json_request(
                 ElasticsearchOperation::ClusterInfo,
@@ -623,6 +820,7 @@ impl ElasticsearchService {
     pub fn can_read(&self) -> bool {
         self.inner.config.enabled
             && self.inner.config.read_enabled
+            && !self.is_restore_mode()
             && self
                 .inner
                 .runtime
@@ -632,8 +830,8 @@ impl ElasticsearchService {
     }
 
     pub(crate) async fn storage_metrics(&self) -> ElasticsearchStorageMetrics {
-        if !self.enabled() {
-            return ElasticsearchStorageMetrics::unavailable(false);
+        if !self.enabled() || self.is_restore_mode() {
+            return ElasticsearchStorageMetrics::unavailable(self.enabled());
         }
 
         let mut targets = vec![
@@ -1042,6 +1240,7 @@ impl ElasticsearchService {
     where
         F: FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     {
+        self.ensure_not_restore_mode()?;
         let (trace_id, traceparent) = new_trace_context();
         let started = Instant::now();
         let response = configure(self.request(method.clone(), path, operation, &traceparent))
@@ -1091,6 +1290,7 @@ impl ElasticsearchService {
     where
         F: FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     {
+        self.ensure_not_restore_mode()?;
         let (trace_id, traceparent) = new_trace_context();
         let started = Instant::now();
         match configure(self.request(method.clone(), path, operation, &traceparent))
@@ -1256,6 +1456,7 @@ impl ElasticsearchService {
         create_conflict_is_success: bool,
         max_retries: u32,
     ) -> Result<Value, String> {
+        self.ensure_not_restore_mode()?;
         let (trace_id, traceparent) = new_trace_context();
         let started = Instant::now();
         let budget = Duration::from_secs(self.inner.config.bulk_total_timeout_seconds);
@@ -1423,6 +1624,7 @@ impl ElasticsearchService {
         if !self.enabled() {
             return Err("Elasticsearch 是必需的扫描结果存储".to_owned());
         }
+        self.ensure_not_restore_mode()?;
         let root = self
             .send_json_request(
                 ElasticsearchOperation::ClusterInfo,
@@ -3006,6 +3208,7 @@ impl ElasticsearchService {
         Ok(ElasticsearchStatus {
             enabled: self.inner.config.enabled,
             read_enabled: self.inner.config.read_enabled,
+            restore_mode: self.is_restore_mode(),
             fallback_to_postgres: self.inner.config.fallback_to_postgres,
             url: self.inner.config.url.clone(),
             index: self.inner.config.current_endpoint_index.clone(),
@@ -3523,6 +3726,7 @@ impl ElasticsearchService {
     /// Fresh installs bootstrap directly into ES. Legacy data requires explicit migration;
     /// ordinary restarts must allow pending ES receipts and outbox retries to recover.
     pub async fn validate_scan_cutover(&self, pool: &Pool) -> Result<(), String> {
+        self.ensure_not_restore_mode()?;
         let connection = pool.get().await.map_err(|error| error.to_string())?;
         let rebuild:Option<Value>=connection.query_opt("SELECT state_value FROM scan_storage_state WHERE state_key='transport_endpoints_rebuild'",&[]).await.map_err(|e|e.to_string())?.map(|row|row.get(0));
         if rebuild.as_ref().is_some_and(|run| {
@@ -3849,6 +4053,10 @@ pub async fn run_worker(service: ElasticsearchService, pool: Pool) {
         tokio::select! {
             _ = ticker.tick() => {},
             _ = service.inner.projection_notify.notified() => {},
+        }
+        if service.is_restore_mode() {
+            initialization_failures = 0;
+            continue;
         }
         if !service.can_read() {
             match service.validate_scan_cutover(&pool).await {

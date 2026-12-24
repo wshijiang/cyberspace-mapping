@@ -130,6 +130,8 @@ BEGIN
         ['scanner_error_event','scanner_diagnostics','scanner_id',''],
         ['scanner_incident','scanner_diagnostics','scanner_id',''],
         ['backup_job','backups','id',''],
+        ['elasticsearch_restore_mode_state','es_restore_mode','singleton',''],
+        ['elasticsearch_backup_job','es_backups','id',''],
         ['system_maintenance_state','maintenance','singleton',''],
         ['scan_task','maintenance','task_id',''],
         ['scan_task_execution','maintenance','id',''],

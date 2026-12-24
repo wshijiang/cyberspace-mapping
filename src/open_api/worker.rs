@@ -95,7 +95,9 @@ pub(crate) async fn run(pool: Pool, es: ElasticsearchService, encryption_key: Ve
         cycles += 1;
         let outcome = async {
             reconcile_events(&pool).await?;
-            process_job(&pool, &es).await?;
+            if !es.is_restore_mode() {
+                process_job(&pool, &es).await?;
+            }
             process_delivery(&pool, &encryption_key).await?;
             if cycles.is_multiple_of(1800) {
                 retention(&pool).await?;

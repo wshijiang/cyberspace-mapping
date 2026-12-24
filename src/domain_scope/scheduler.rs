@@ -35,6 +35,7 @@ pub(crate) async fn run(
     loop {
         let paused = maintenance.snapshot().await.enabled;
         if es.enabled()
+            && !es.is_restore_mode()
             && let Err(error) = tick(&pool, &es, paused).await
         {
             tracing::warn!(event = "DomainScopeTickFailed", %error, "域名发现范围调度稍后重试");

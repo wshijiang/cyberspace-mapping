@@ -134,6 +134,7 @@ fn operations(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::requests::request_performance);
     cfg.service(handlers::health::list_health_alerts);
     handlers::backup::configure(cfg);
+    crate::elasticsearch_backup::handlers::configure(cfg);
     cfg.service(handlers::health::monitor_operations);
 }
 

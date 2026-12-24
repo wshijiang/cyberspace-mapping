@@ -23,6 +23,7 @@ pub(crate) async fn run(
             return;
         }
         if !maintenance.snapshot().await.enabled
+            && !elasticsearch.is_restore_mode()
             && let Err(error) = tick(&pool, &elasticsearch).await
         {
             tracing::warn!(event="TargetMonitorTickFailed", error_message=%error, "目标监控调度周期失败");

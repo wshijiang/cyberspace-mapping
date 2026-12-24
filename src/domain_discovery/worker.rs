@@ -19,6 +19,7 @@ pub(crate) async fn run(
         }
         if !maintenance.snapshot().await.enabled
             && es.enabled()
+            && !es.is_restore_mode()
             && process_one(
                 &pool,
                 &es,

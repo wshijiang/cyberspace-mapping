@@ -65,6 +65,7 @@ elasticsearch.observation_index_prefix
 elasticsearch.poll_interval_ms
 elasticsearch.read_enabled
 elasticsearch.request_timeout_seconds
+elasticsearch.restore_mode
 elasticsearch.scan_migration_checkpoint_batches
 elasticsearch.scan_migration_concurrency
 elasticsearch.scan_migration_page_size

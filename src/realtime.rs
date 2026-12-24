@@ -41,6 +41,11 @@ const ROUTES: &[(&str, &str)] = &[
     ),
     ("/api/admin/backups/jobs/events", "backups"),
     ("/api/admin/backups/summary/events", "backup_repository"),
+    (
+        "/api/admin/backups/elasticsearch/restore-mode/events",
+        "es_restore_mode",
+    ),
+    ("/api/admin/backups/elasticsearch/jobs/events", "es_backups"),
     ("/api/admin/system-maintenance/events", "maintenance"),
     ("/api/access/events", "access"),
     ("/api/system/preferences/events", "preferences"),
@@ -505,6 +510,8 @@ impl Scope {
                 | "scanner_latency"
                 | "backups"
                 | "backup_repository"
+                | "es_restore_mode"
+                | "es_backups"
                 | "maintenance"
                 | "statistics_cache"
                 | "product_rules"

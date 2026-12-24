@@ -117,6 +117,10 @@ impl Default for SearchValueCache {
 }
 
 impl SearchValueCache {
+    pub(super) async fn clear(&self) {
+        self.entries.lock().await.clear();
+    }
+
     async fn get<F, Fut>(self: &Arc<Self>, key: CacheKey, load: F) -> SearchValueSuggestions
     where
         F: FnOnce() -> Fut + Send + 'static,

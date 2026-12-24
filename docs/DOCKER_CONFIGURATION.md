@@ -172,6 +172,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | --- | --- | --- | --- |
 | `NM__ELASTICSEARCH__ENABLED` | 布尔值 | `true` | 当前必须为 `true`，不支持禁用 ES |
 | `NM__ELASTICSEARCH__READ_ENABLED` | 布尔值 | `true` | 当前必须为 `true` |
+| `NM__ELASTICSEARCH__RESTORE_MODE` | 布尔值 | `false` | 开启 Elasticsearch 备份恢复模式；为 `true` 时禁用所有与 ES 相关的操作，待改为 `false` 并重启后恢复 |
 | `NM__ELASTICSEARCH__SCAN_STORAGE` | 字符串 | `elasticsearch` | 仅接受此值；不支持 `postgres` 或 `dual` |
 | `NM__ELASTICSEARCH__FALLBACK_TO_POSTGRES` | 布尔值 | `false` | 当前必须为 `false`，不支持 PG 扫描事实回退 |
 | `NM__ELASTICSEARCH__URL` | 字符串 | `http://elasticsearch:9200` | HTTP(S) 地址，不得内嵌用户名或密码 |

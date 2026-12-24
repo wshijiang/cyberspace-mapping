@@ -25,7 +25,7 @@ pub(crate) async fn run_scheduler(
     maxmind: web::Data<MaxMindState>,
 ) {
     loop {
-        if !es.enabled() {
+        if !es.enabled() || es.is_restore_mode() {
             tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         }
