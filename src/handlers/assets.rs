@@ -499,7 +499,9 @@ async fn get_asset_summary_from_elasticsearch(
             .query_one(
                 "SELECT COALESCE(JSONB_AGG(JSONB_BUILD_OBJECT('id', tag.id, 'name', tag.name, \
                     'kind', tag.kind, 'description', tag.description, 'category_id', category.id, \
-                    'category_name', category.name) ORDER BY category.sort_order, LOWER(category.name), tag.id) \
+                    'category_name', category.name, 'assigned_at', assignment.assigned_at, \
+                    'expires_at', assignment.expires_at, 'source', assignment.source) \
+                    ORDER BY category.sort_order, LOWER(category.name), tag.id) \
                     FILTER (WHERE tag.id IS NOT NULL), '[]'::JSONB) AS tags \
                  FROM asset_ip_tag assignment JOIN asset_tag tag ON tag.id = assignment.tag_id \
                  JOIN asset_tag_category category ON category.id = tag.category_id \

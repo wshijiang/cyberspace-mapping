@@ -562,14 +562,165 @@ async fn ingest_in<C: GenericClient + Sync>(
             tx.execute("UPDATE intel_record SET status='superseded',updated_at=NOW() WHERE source_id=$1 AND external_key=$2 AND origin='ai' AND status='pending' AND id<>$3", &[&s.id,&key,&actual]).await?;
         }
     }
+    let mut reactivated = false;
     if inserted > 0 && accepted {
         supersede(tx, s.id, &key, origin_str, id).await?;
     }
     if inserted == 0 && accepted
         && let Some(existing)=tx.query_opt("UPDATE intel_record SET status='approved',ioc_id=$5,updated_at=NOW() WHERE source_id=$1 AND external_key=$2 AND content_hash=$3 AND origin=$4 AND status IN ('pending','superseded') RETURNING id",&[&s.id,&key,&hash,&origin_str,&ioc]).await? {
             supersede(tx,s.id,&key,origin_str,existing.get(0)).await?;
+            reactivated = true;
+    }
+    if accepted
+        && (inserted > 0 || reactivated)
+        && i.verdict == "malicious"
+        && let Some(ip) = extract_ioc_ip(&i.kind, &i.value)
+    {
+        auto_tag_malicious_ips(tx, &[ip]).await?;
     }
     Ok(inserted > 0)
+}
+
+pub(super) fn extract_ioc_ip(kind: &str, value: &str) -> Option<String> {
+    match kind {
+        "ip" => value
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_string()),
+        "ip_port" => value
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|addr| addr.ip().to_string()),
+        _ => None,
+    }
+}
+
+async fn ensure_malicious_ioc_tag_id<C: GenericClient + Sync>(c: &C) -> Result<Option<i64>> {
+    if let Some(row) = c
+        .query_opt(
+            "SELECT id, kind FROM asset_tag WHERE is_active AND LOWER(name) = LOWER('恶意IOC') ORDER BY id LIMIT 1",
+            &[],
+        )
+        .await?
+    {
+        let kind: String = row.get("kind");
+        return Ok((kind == "malicious").then(|| row.get("id")));
+    }
+    let category_id: i64 = match c
+        .query_opt(
+            "SELECT id FROM asset_tag_category WHERE is_active AND LOWER(name) = LOWER('威胁情报') ORDER BY id LIMIT 1",
+            &[],
+        )
+        .await?
+    {
+        Some(row) => row.get(0),
+        None => {
+            c.execute(
+                "INSERT INTO asset_tag_category (name, description, sort_order) \
+                 SELECT '威胁情报', '由威胁情报模块自动管理的标签分类', 10 \
+                 WHERE NOT EXISTS (SELECT 1 FROM asset_tag_category WHERE is_active AND LOWER(name) = LOWER('威胁情报'))",
+                &[],
+            )
+            .await?;
+            c.query_one(
+                "SELECT id FROM asset_tag_category WHERE is_active AND LOWER(name) = LOWER('威胁情报') ORDER BY id LIMIT 1",
+                &[],
+            )
+            .await?
+            .get(0)
+        }
+    };
+    c.execute(
+        "INSERT INTO asset_tag (name, kind, description, category_id) \
+         SELECT '恶意IOC', 'malicious', '由威胁情报恶意 IOC 自动标记，默认 6 个月后过期', $1 \
+         WHERE NOT EXISTS (SELECT 1 FROM asset_tag WHERE is_active AND LOWER(name) = LOWER('恶意IOC'))",
+        &[&category_id],
+    )
+    .await?;
+    let row = c
+        .query_opt(
+            "SELECT id, kind FROM asset_tag WHERE is_active AND LOWER(name) = LOWER('恶意IOC') ORDER BY id LIMIT 1",
+            &[],
+        )
+        .await?;
+    Ok(row.and_then(|r| {
+        let kind: String = r.get("kind");
+        (kind == "malicious").then(|| r.get("id"))
+    }))
+}
+
+pub(super) async fn auto_tag_malicious_ips<C: GenericClient + Sync>(
+    c: &C,
+    ips: &[String],
+) -> Result<()> {
+    if ips.is_empty() {
+        return Ok(());
+    }
+    let unique_ips = ips
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let Some(tag_id) = ensure_malicious_ioc_tag_id(c).await? else {
+        return Ok(());
+    };
+    c.execute(
+        r#"
+WITH candidates AS (
+    SELECT DISTINCT ip::INET AS ip_address
+    FROM UNNEST($1::TEXT[]) AS ip
+),
+eligible AS (
+    SELECT c.ip_address
+    FROM candidates c
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM asset_ip_tag existing
+        JOIN asset_tag t ON t.id = existing.tag_id AND t.is_active
+        WHERE existing.ip_address = c.ip_address AND t.kind = 'benign'
+    )
+    AND (
+        EXISTS (
+            SELECT 1 FROM asset_ip_tag cur
+            WHERE cur.ip_address = c.ip_address AND cur.tag_id = $2
+        )
+        OR (
+            SELECT COUNT(*)
+            FROM asset_ip_tag cur
+            JOIN asset_tag t ON t.id = cur.tag_id AND t.is_active
+            WHERE cur.ip_address = c.ip_address
+        ) < 20
+    )
+),
+upserted AS (
+    INSERT INTO asset_ip_tag (ip_address, tag_id, assigned_by, assigned_at, expires_at, source)
+    SELECT e.ip_address, $2, NULL, NOW(), NOW() + INTERVAL '6 months', 'intel_ioc'
+    FROM eligible e
+    ON CONFLICT (ip_address, tag_id) DO UPDATE
+    SET assigned_at = NOW(),
+        expires_at = GREATEST(
+            COALESCE(asset_ip_tag.expires_at, NOW() + INTERVAL '6 months'),
+            NOW() + INTERVAL '6 months'
+        ),
+        source = 'intel_ioc'
+    WHERE asset_ip_tag.source <> 'manual'
+    RETURNING ip_address
+)
+INSERT INTO search_index_outbox (event_kind, aggregate_key, payload)
+SELECT 'ip', host(u.ip_address), JSONB_BUILD_OBJECT('ip', host(u.ip_address))
+FROM upserted u
+WHERE NOT EXISTS (
+    SELECT 1 FROM search_index_outbox o
+    WHERE o.event_kind = 'ip'
+      AND o.aggregate_key = host(u.ip_address)
+      AND o.processed_at IS NULL
+)
+"#,
+        &[&unique_ips, &tag_id],
+    )
+    .await?;
+    Ok(())
 }
 async fn supersede<C: GenericClient + Sync>(
     c: &C,
@@ -677,6 +828,14 @@ pub(super) async fn review_in(
     .await?;
     if input.decision == "approved" {
         supersede(tx, source, &key, &origin, id).await?;
+        let payload: Value = row.get("payload");
+        if payload.get("verdict").and_then(Value::as_str) == Some("malicious") {
+            let kind: String = row.get("kind");
+            let value: String = row.get("value");
+            if let Some(ip) = extract_ioc_ip(&kind, &value) {
+                auto_tag_malicious_ips(tx, &[ip]).await?;
+            }
+        }
     }
     audit(
         tx,
@@ -745,9 +904,77 @@ pub(super) async fn records(pool: &Pool, user: &UserBaseI, q: &ListQuery) -> Res
         return Err(Error::bad("intel_invalid_query"));
     }
     let c = pool.get().await?;
-    let rows=c.query("SELECT r.*,(SELECT a.id FROM intel_article_record l JOIN intel_article a ON a.id=l.article_id WHERE l.record_id=r.id AND a.source_id=r.source_id AND a.deleted_at IS NULL ORDER BY (a.id=r.article_id) DESC,a.created_at DESC,a.id DESC LIMIT 1) AS active_article_id,COALESCE(rv.attribution,'{}'::JSONB) AS reviewed_attribution,COUNT(*) OVER() AS total FROM intel_record_state r LEFT JOIN intel_review rv ON rv.id=r.review_id AND rv.record_id=r.id WHERE ((r.status=$1 AND ($1<>'approved' OR NOT r.expired)) OR ($1='expired' AND r.status='approved' AND r.expired)) AND ($2::UUID IS NULL OR r.source_id=$2) AND ($3='' OR r.value ILIKE '%'||$3||'%' OR r.payload->>'actor_name' ILIKE '%'||$3||'%' OR r.payload->>'malware' ILIKE '%'||$3||'%') AND ($5='' OR r.kind=$5) AND ($6='' OR (r.payload->'attack_types') ? $6) ORDER BY r.created_at DESC,r.id DESC LIMIT 50 OFFSET $4",&[&status,&q.source_id,&query,&offset,&kind,&attack]).await?;
+    let mut conditions = Vec::new();
+    let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
+    match status {
+        "approved" => conditions.push("r.status='approved' AND NOT r.expired".to_owned()),
+        "expired" => conditions.push("r.status='approved' AND r.expired".to_owned()),
+        other => {
+            params.push(Box::new(other.to_owned()));
+            conditions.push(format!("r.status=${}", params.len()));
+        }
+    }
+    if let Some(source_id) = q.source_id {
+        params.push(Box::new(source_id));
+        conditions.push(format!("r.source_id=${}", params.len()));
+    }
+    if !query.is_empty() {
+        params.push(Box::new(format!("%{query}%")));
+        let p = params.len();
+        conditions.push(format!(
+            "(r.value ILIKE ${p} OR r.payload->>'actor_name' ILIKE ${p} OR r.payload->>'malware' ILIKE ${p})"
+        ));
+    }
+    if !kind.is_empty() {
+        params.push(Box::new(kind.to_owned()));
+        conditions.push(format!("r.kind=${}", params.len()));
+    }
+    if !attack.is_empty() {
+        params.push(Box::new(attack.to_owned()));
+        conditions.push(format!("(r.payload->'attack_types') ? ${}", params.len()));
+    }
+    let where_sql = conditions.join(" AND ");
+    let mut page_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+        .iter()
+        .map(|param| param.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    let offset_param_idx = page_params.len() + 1;
+    page_params.push(&offset);
+    let page_sql = format!(
+        "WITH page AS ( \
+            SELECT r.* FROM intel_record_state r \
+            WHERE {where_sql} \
+            ORDER BY r.created_at DESC, r.id DESC \
+            LIMIT 50 OFFSET ${offset_param_idx} \
+         ) \
+         SELECT p.*, \
+            CASE WHEN p.origin='ai' THEN ( \
+                SELECT a.id FROM intel_article_record l \
+                JOIN intel_article a ON a.id=l.article_id \
+                WHERE l.record_id=p.id AND a.source_id=p.source_id AND a.deleted_at IS NULL \
+                ORDER BY (a.id=p.article_id) DESC, a.created_at DESC, a.id DESC LIMIT 1 \
+            ) END AS active_article_id, \
+            COALESCE(rv.attribution,'{{}}'::JSONB) AS reviewed_attribution \
+         FROM page p \
+         LEFT JOIN intel_review rv ON rv.id=p.review_id AND rv.record_id=p.id \
+         ORDER BY p.created_at DESC, p.id DESC"
+    );
+    let rows = c.query(&page_sql, &page_params).await?;
+    let total = if offset == 0 && rows.len() < 50 {
+        rows.len() as i64
+    } else {
+        let count_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+            .iter()
+            .map(|param| param.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let count_sql =
+            format!("SELECT COUNT(*)::BIGINT FROM intel_record_state r WHERE {where_sql}");
+        c.query_one(&count_sql, &count_params)
+            .await?
+            .get::<_, i64>(0)
+    };
     Ok(
-        json!({"items":rows.iter().map(record_json).collect::<Vec<_>>(),"total":rows.first().map(|r|r.get::<_,i64>("total")).unwrap_or(0),"offset":offset}),
+        json!({"items":rows.iter().map(record_json).collect::<Vec<_>>(),"total":total,"offset":offset}),
     )
 }
 pub(super) async fn entity_list(pool: &Pool, q: &str, kind: &str) -> Result<Value> {
@@ -991,4 +1218,32 @@ pub(crate) fn endpoint_keys(ip: &str, port: Option<i32>) -> Vec<(String, String)
         keys.push(k);
     }
     keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_ioc_ip;
+
+    #[test]
+    fn extracts_ip_from_ip_and_ip_port_iocs() {
+        assert_eq!(
+            extract_ioc_ip("ip", "192.0.2.10").as_deref(),
+            Some("192.0.2.10")
+        );
+        assert_eq!(
+            extract_ioc_ip("ip", "2001:db8::1").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(
+            extract_ioc_ip("ip_port", "192.0.2.10:443").as_deref(),
+            Some("192.0.2.10")
+        );
+        assert_eq!(
+            extract_ioc_ip("ip_port", "[2001:db8::1]:8443").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(extract_ioc_ip("domain", "evil.example"), None);
+        assert_eq!(extract_ioc_ip("asn", "AS64496"), None);
+        assert_eq!(extract_ioc_ip("ip_port", "not-an-ip:443"), None);
+    }
 }

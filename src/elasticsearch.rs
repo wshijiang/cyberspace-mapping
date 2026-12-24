@@ -3291,7 +3291,9 @@ impl ElasticsearchService {
                      LEFT JOIN ips i ON i.execution_id = o.execution_id AND i.ip_address = o.ip_address \
                      LEFT JOIN LATERAL (SELECT JSONB_AGG(JSONB_BUILD_OBJECT( \
                         'id', tag.id, 'name', tag.name, 'kind', tag.kind, 'description', tag.description, \
-                        'category_id', category.id, 'category_name', category.name) \
+                        'category_id', category.id, 'category_name', category.name, \
+                        'assigned_at', assignment.assigned_at, 'expires_at', assignment.expires_at, \
+                        'source', assignment.source) \
                         ORDER BY category.sort_order, LOWER(category.name), tag.id) AS tags FROM asset_ip_tag assignment \
                         JOIN asset_tag tag ON tag.id = assignment.tag_id \
                         JOIN asset_tag_category category ON category.id = tag.category_id \
@@ -3927,7 +3929,8 @@ async fn process_scan_tag_event(
     let rows = connection
         .query(
             "SELECT tag.id, tag.name, tag.kind, tag.description, category.id AS category_id, \
-                    category.name AS category_name \
+                    category.name AS category_name, assignment.assigned_at, \
+                    assignment.expires_at, assignment.source \
              FROM asset_ip_tag assignment JOIN asset_tag tag ON tag.id = assignment.tag_id \
              JOIN asset_tag_category category ON category.id = tag.category_id \
              WHERE assignment.ip_address = $1::TEXT::INET AND tag.is_active AND category.is_active \
@@ -3945,6 +3948,12 @@ async fn process_scan_tag_event(
             description: row.get("description"),
             category_id: row.try_get("category_id").ok(),
             category_name: row.try_get("category_name").ok(),
+            assigned_at: row.try_get("assigned_at").ok(),
+            expires_at: row
+                .try_get::<_, Option<chrono::DateTime<chrono::Utc>>>("expires_at")
+                .ok()
+                .flatten(),
+            source: row.try_get("source").ok(),
         })
         .collect::<Vec<_>>();
     drop(connection);
@@ -4670,7 +4679,10 @@ fn scan_observation_tag_mapping_properties() -> Value {
         "kind": {"type": "keyword"},
         "description": {"type": "text", "index": false},
         "category_id": {"type": "long"},
-        "category_name": {"type": "keyword"}
+        "category_name": {"type": "keyword"},
+        "assigned_at": {"type": "date"},
+        "expires_at": {"type": "date"},
+        "source": {"type": "keyword"}
     })
 }
 
@@ -5561,7 +5573,10 @@ fn tag_mapping_properties() -> Value {
         "kind": {"type": "keyword"},
         "description": {"type": "text", "index": false},
         "category_id": {"type": "long"},
-        "category_name": {"type": "keyword", "normalizer": "lowercase_normalizer"}
+        "category_name": {"type": "keyword", "normalizer": "lowercase_normalizer"},
+        "assigned_at": {"type": "date"},
+        "expires_at": {"type": "date"},
+        "source": {"type": "keyword"}
     })
 }
 

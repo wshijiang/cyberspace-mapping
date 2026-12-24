@@ -122,6 +122,32 @@ UPDATE intel_record r SET status='superseded',updated_at=NOW() FROM winners w
 WHERE r.source_id=$2 AND r.external_key=w.external_key AND r.origin='structured'
  AND r.status='approved' AND r.id<>w.id
 "#,&[&rows,&s.id]).await?;
+        let approved_malicious_rows = c
+            .query(
+                r#"
+SELECT DISTINCT r.kind, r.value
+FROM jsonb_to_recordset($1) b(external_key TEXT, content_hash TEXT)
+JOIN intel_record r
+  ON r.source_id = $2
+ AND r.external_key = b.external_key
+ AND r.content_hash = b.content_hash
+ AND r.origin = 'structured'
+ AND r.status = 'approved'
+WHERE r.kind IN ('ip', 'ip_port')
+  AND r.payload->>'verdict' = 'malicious'
+"#,
+                &[&rows, &s.id],
+            )
+            .await?;
+        let malicious_ips = approved_malicious_rows
+            .into_iter()
+            .filter_map(|row| {
+                let kind: String = row.get("kind");
+                let value: String = row.get("value");
+                storage::extract_ioc_ip(&kind, &value)
+            })
+            .collect::<Vec<_>>();
+        storage::auto_tag_malicious_ips(c, &malicious_ips).await?;
     }
     // A batch must not commit after its lease expired while statements ran.
     storage::validate_source(c, s).await?;

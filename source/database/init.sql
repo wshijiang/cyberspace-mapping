@@ -250,13 +250,36 @@ CREATE TABLE IF NOT EXISTS asset_ip_tag (
 	tag_id BIGINT NOT NULL REFERENCES asset_tag(id) ON DELETE CASCADE,
 	assigned_by INT REFERENCES users(id) ON DELETE SET NULL,
 	assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	expires_at TIMESTAMPTZ,
+	source VARCHAR(32) NOT NULL DEFAULT 'manual',
 	PRIMARY KEY (ip_address, tag_id)
 );
+
+ALTER TABLE asset_ip_tag ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE asset_ip_tag ADD COLUMN IF NOT EXISTS source VARCHAR(32) NOT NULL DEFAULT 'manual';
 
 CREATE INDEX IF NOT EXISTS idx_asset_ip_tag_address
 	ON asset_ip_tag (ip_address);
 CREATE INDEX IF NOT EXISTS idx_asset_ip_tag_tag_address
 	ON asset_ip_tag (tag_id, ip_address);
+CREATE INDEX IF NOT EXISTS idx_asset_ip_tag_expires_at
+	ON asset_ip_tag (expires_at) WHERE expires_at IS NOT NULL;
+
+INSERT INTO asset_tag_category (name, description, sort_order)
+SELECT '威胁情报', '由威胁情报模块自动管理的标签分类', 10
+WHERE NOT EXISTS (
+	SELECT 1 FROM asset_tag_category WHERE is_active AND LOWER(name) = LOWER('威胁情报')
+);
+
+INSERT INTO asset_tag (name, kind, description, category_id)
+SELECT '恶意IOC', 'malicious', '由威胁情报恶意 IOC 自动标记，默认 6 个月后过期', category.id
+FROM asset_tag_category category
+WHERE category.is_active AND LOWER(category.name) = LOWER('威胁情报')
+  AND NOT EXISTS (
+	SELECT 1 FROM asset_tag WHERE is_active AND LOWER(name) = LOWER('恶意IOC')
+  )
+ORDER BY category.id
+LIMIT 1;
 
 -- Versioned, idempotent scanner uploads. A retry with the same execution/upload/batch
 -- identity is acknowledged without inserting observations again.

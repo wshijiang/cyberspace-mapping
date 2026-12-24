@@ -735,7 +735,9 @@ async fn save_scanner_results_inner(
             .query(
                 "SELECT host(assignment.ip_address) AS ip, JSONB_AGG(JSONB_BUILD_OBJECT( \
                     'id', tag.id, 'name', tag.name, 'kind', tag.kind, 'description', tag.description, \
-                    'category_id', category.id, 'category_name', category.name) \
+                    'category_id', category.id, 'category_name', category.name, \
+                    'assigned_at', assignment.assigned_at, 'expires_at', assignment.expires_at, \
+                    'source', assignment.source) \
                     ORDER BY category.sort_order, LOWER(category.name), tag.id) AS tags \
                  FROM asset_ip_tag assignment JOIN asset_tag tag ON tag.id = assignment.tag_id \
                  JOIN asset_tag_category category ON category.id = tag.category_id \

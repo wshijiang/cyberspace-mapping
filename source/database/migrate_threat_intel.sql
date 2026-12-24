@@ -197,6 +197,8 @@ INSERT INTO intel_article_record(article_id,record_id)
 CREATE INDEX IF NOT EXISTS intel_record_match_key ON intel_record((kind||':'||value)) WHERE status='approved';
 CREATE INDEX IF NOT EXISTS intel_record_attack_types ON intel_record USING GIN ((payload->'attack_types'));
 CREATE INDEX IF NOT EXISTS intel_record_queue ON intel_record(status,created_at);
+CREATE INDEX IF NOT EXISTS intel_record_status_created_id ON intel_record(status,created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS intel_record_source_status_created_id ON intel_record(source_id,status,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS intel_sync_source_history ON intel_sync_run(source_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS intel_article_pending ON intel_article(available_at,created_at) WHERE status IN ('queued','running');
 ALTER TABLE intel_record ADD COLUMN IF NOT EXISTS observed_at TIMESTAMPTZ;

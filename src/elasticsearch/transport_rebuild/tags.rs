@@ -281,7 +281,8 @@ async fn load_tags(pool: &Pool, ips: &[String]) -> Result<BTreeMap<String, Value
     let connection = pool.get().await.map_err(|e| e.to_string())?;
     let rows=connection.query(
         "SELECT host(a.ip_address),jsonb_agg(jsonb_build_object('id',t.id,'name',t.name,'kind',t.kind,
-          'description',t.description,'category_id',c.id,'category_name',c.name) ORDER BY c.sort_order,LOWER(c.name),t.id)
+          'description',t.description,'category_id',c.id,'category_name',c.name,
+          'assigned_at',a.assigned_at,'expires_at',a.expires_at,'source',a.source) ORDER BY c.sort_order,LOWER(c.name),t.id)
          FROM asset_ip_tag a JOIN asset_tag t ON t.id=a.tag_id AND t.is_active
          JOIN asset_tag_category c ON c.id=t.category_id AND c.is_active
          WHERE a.ip_address=ANY($1::text[]::inet[]) GROUP BY a.ip_address", &[&ips]).await.map_err(|e|e.to_string())?;
