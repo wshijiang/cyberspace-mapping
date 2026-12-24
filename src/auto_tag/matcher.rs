@@ -100,7 +100,72 @@ struct AsnInterval {
 #[derive(Clone, Debug, Default)]
 struct DomainTrieNode {
     children: HashMap<String, DomainTrieNode>,
+    /// Matches exactly one arbitrary DNS label (`*`), e.g. `.gov.*` matches `gov.cn`
+    /// and `www.gov.uk`, but NEVER `gov.example.cn`.
+    wildcard_child: Option<Box<DomainTrieNode>>,
+    /// Matches exactly one 2-letter ASCII alphabetic DNS label (`??`), e.g. `.gov.??`
+    /// matches ccTLDs like `gov.cn` / `gov.uk`, but NOT `gov.com` or `gov.example.cn`.
+    cc_tld_child: Option<Box<DomainTrieNode>>,
     rule_indices: Vec<usize>,
+}
+
+impl DomainTrieNode {
+    fn insert_reversed(&mut self, suffix: &str, rule_idx: usize) {
+        let mut node = self;
+        for label in suffix.rsplit('.') {
+            node = match label {
+                "*" => node
+                    .wildcard_child
+                    .get_or_insert_with(|| Box::new(DomainTrieNode::default())),
+                "??" => node
+                    .cc_tld_child
+                    .get_or_insert_with(|| Box::new(DomainTrieNode::default())),
+                exact => node.children.entry(exact.to_owned()).or_default(),
+            };
+        }
+        node.rule_indices.push(rule_idx);
+    }
+
+    fn collect_matches(
+        &self,
+        mut labels_rev: std::str::RSplit<'_, char>,
+        rules: &[CompiledRuleMeta],
+        is_cdn: bool,
+        hits: &mut Vec<usize>,
+    ) {
+        let Some(label) = labels_rev.next() else {
+            return;
+        };
+        if let Some(child) = self.children.get(label) {
+            child.emit_and_recurse(labels_rev.clone(), rules, is_cdn, hits);
+        }
+        if let Some(child) = self.wildcard_child.as_deref() {
+            child.emit_and_recurse(labels_rev.clone(), rules, is_cdn, hits);
+        }
+        if let Some(child) = self.cc_tld_child.as_deref()
+            && label.len() == 2
+            && label.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            child.emit_and_recurse(labels_rev, rules, is_cdn, hits);
+        }
+    }
+
+    fn emit_and_recurse(
+        &self,
+        rest: std::str::RSplit<'_, char>,
+        rules: &[CompiledRuleMeta],
+        is_cdn: bool,
+        hits: &mut Vec<usize>,
+    ) {
+        if !self.rule_indices.is_empty() {
+            for &rule_idx in &self.rule_indices {
+                if !(is_cdn && rules[rule_idx].skip_cdn) {
+                    hits.push(rule_idx);
+                }
+            }
+        }
+        self.collect_matches(rest, rules, is_cdn, hits);
+    }
 }
 
 /// Immutable, pre-compiled in-memory matcher for auto-tagging rules.
@@ -193,11 +258,7 @@ impl CompiledPolicy {
                 MatchKind::DomainSuffix => {
                     for raw in &spec.match_values {
                         if let Ok(suffix) = normalize_domain_suffix(raw) {
-                            let mut node = &mut policy.domain_trie;
-                            for label in suffix.rsplit('.') {
-                                node = node.children.entry(label.to_owned()).or_default();
-                            }
-                            node.rule_indices.push(rule_idx);
+                            policy.domain_trie.insert_reversed(&suffix, rule_idx);
                             policy.has_domain_rules = true;
                         }
                     }
@@ -272,27 +333,19 @@ impl CompiledPolicy {
             }
         }
 
-        // 3. Domain suffix Trie lookup: O(labels) per domain
+        // 3. Domain suffix Trie lookup: O(labels) per domain, zero Vec allocation
         if self.has_domain_rules && !target.domains.is_empty() {
             for domain in &target.domains {
                 let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
                 if normalized.is_empty() {
                     continue;
                 }
-                let mut node = &self.domain_trie;
-                for label in normalized.rsplit('.') {
-                    let Some(next) = node.children.get(label) else {
-                        break;
-                    };
-                    node = next;
-                    if !node.rule_indices.is_empty() {
-                        for &rule_idx in &node.rule_indices {
-                            if !(target.is_cdn && self.rules[rule_idx].skip_cdn) {
-                                hits.push(rule_idx);
-                            }
-                        }
-                    }
-                }
+                self.domain_trie.collect_matches(
+                    normalized.rsplit('.'),
+                    &self.rules,
+                    target.is_cdn,
+                    &mut hits,
+                );
             }
         }
 
@@ -639,19 +692,32 @@ fn normalize_asn_range(raw: &str) -> Result<String, String> {
 }
 
 pub(crate) fn normalize_domain_suffix(raw: &str) -> Result<String, String> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches("*.")
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let mut cleaned = raw.trim().to_ascii_lowercase();
+    while let Some(rest) = cleaned.strip_prefix("*.") {
+        cleaned = rest.to_owned();
+    }
+    let cleaned = cleaned.trim_start_matches('.').trim_end_matches('.');
     if cleaned.is_empty() || cleaned.len() > 253 {
         return Err(format!("无效的域名后缀：{raw}"));
     }
     if cleaned.contains("://") || cleaned.contains('/') || cleaned.contains(' ') {
         return Err(format!("域名后缀不能包含协议、路径或空格：{raw}"));
     }
+    let mut concrete_labels = 0usize;
+    let mut wildcard_labels = 0usize;
     for label in cleaned.split('.') {
+        if label == "*" || label == "??" {
+            wildcard_labels += 1;
+            if wildcard_labels > 2 {
+                return Err(format!("单条域名后缀最多包含 2 个通配符标签：{raw}"));
+            }
+            continue;
+        }
+        if label.contains('*') || label.contains('?') {
+            return Err(format!(
+                "通配符仅支持整段标签 *（任意单标签）或 ??（两位国家/地区顶级域）：{raw}"
+            ));
+        }
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
@@ -662,8 +728,12 @@ pub(crate) fn normalize_domain_suffix(raw: &str) -> Result<String, String> {
         {
             return Err(format!("无效的域名后缀标签：{raw}"));
         }
+        concrete_labels += 1;
     }
-    Ok(cleaned)
+    if concrete_labels == 0 {
+        return Err(format!("域名后缀至少需要包含一个具体标签：{raw}"));
+    }
+    Ok(cleaned.to_owned())
 }
 
 #[cfg(test)]
@@ -849,6 +919,95 @@ mod tests {
                 })
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn matches_single_label_domain_wildcards_without_matching_multi_label_suffixes() {
+        let policy = CompiledPolicy::compile(&[
+            rule(
+                1,
+                10,
+                MatchKind::DomainSuffix,
+                &[".gov.*"],
+                301,
+                "info",
+                false,
+            ),
+            rule(
+                2,
+                20,
+                MatchKind::DomainSuffix,
+                &[".edu.??"],
+                302,
+                "info",
+                false,
+            ),
+        ]);
+
+        // `.gov.*` matches single-label TLDs and their subdomains
+        for domain in [
+            "gov.cn",
+            "www.gov.cn",
+            "a.b.gov.uk",
+            "state.gov.au",
+            "gov.com",
+        ] {
+            let hits = policy.evaluate(&AutoTagTarget {
+                ip: "192.0.2.1".parse().unwrap(),
+                asn: None,
+                domains: vec![domain.to_owned()],
+                is_cdn: false,
+            });
+            assert_eq!(hits.len(), 1, "expected match for {domain}");
+            assert_eq!(hits[0].tag_id, 301);
+        }
+
+        // `.gov.*` MUST NOT match `.gov.example.cn` or partial labels or bare `gov`
+        for domain in [
+            "gov.example.cn",
+            "www.gov.example.cn",
+            "a.gov.foo.bar.cn",
+            "mygov.cn",
+            "gov",
+        ] {
+            let hits = policy.evaluate(&AutoTagTarget {
+                ip: "192.0.2.1".parse().unwrap(),
+                asn: None,
+                domains: vec![domain.to_owned()],
+                is_cdn: false,
+            });
+            assert!(hits.is_empty(), "must not match {domain}");
+        }
+
+        // `.edu.??` matches 2-letter ccTLDs only, not `.edu.com` or `.edu.example.cn`
+        for domain in ["tsinghua.edu.cn", "edu.au", "a.b.edu.jp"] {
+            let hits = policy.evaluate(&AutoTagTarget {
+                ip: "192.0.2.1".parse().unwrap(),
+                asn: None,
+                domains: vec![domain.to_owned()],
+                is_cdn: false,
+            });
+            assert_eq!(hits.len(), 1, "expected ccTLD match for {domain}");
+            assert_eq!(hits[0].tag_id, 302);
+        }
+        for domain in ["school.edu.com", "edu.example.cn", "edu.12"] {
+            let hits = policy.evaluate(&AutoTagTarget {
+                ip: "192.0.2.1".parse().unwrap(),
+                asn: None,
+                domains: vec![domain.to_owned()],
+                is_cdn: false,
+            });
+            assert!(hits.is_empty(), "must not match ccTLD rule for {domain}");
+        }
+
+        // Normalization & rejection guardrails
+        assert_eq!(normalize_domain_suffix("*.gov.*").unwrap(), "gov.*");
+        assert_eq!(normalize_domain_suffix(".GOV.??.").unwrap(), "gov.??");
+        assert!(normalize_domain_suffix("*").is_err());
+        assert!(normalize_domain_suffix("*.*").is_err());
+        assert!(normalize_domain_suffix(".??").is_err());
+        assert!(normalize_domain_suffix("go*.cn").is_err());
+        assert!(normalize_domain_suffix("a.*.*.*.b").is_err());
     }
 
     #[test]

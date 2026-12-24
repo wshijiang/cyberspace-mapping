@@ -22,7 +22,7 @@
 | **威胁情报恶意 IOC**（已实现） | 已接纳且 `verdict = malicious` 的 `ip` / `ip_port` | 精确 IP 提取与批量 upsert；默认 6 个月过期 | 恶意 C2、恶意 DNS、攻击基础设施自动标红 |
 | **IP / CIDR 段** (`ip_cidr`) | IPv4/IPv6 CIDR 或起止区间，如 `10.20.0.0/16`、`2001:db8::/32`、`198.51.100.1-198.51.100.50` | 规范化为无重叠有序 CIDR / IP 区间；内存 Radix Tree 或有序数组二分查找（`O(log N)`） | 办公出口、生产网段、云厂商/托管商段、高危防弹主机网段 |
 | **ASN / ASN 段** (`asn_range`) | 单个 ASN（`AS4134`）或 ASN 区间（`AS400000-AS409999`） | 解析为 `u32` 闭区间 `[start, end]`，合并重叠区间后二分查找；读取资产 `asn_number` | 运营商归属、主流云厂商、高危/防弹托管 ASN |
-| **域名后缀** (`domain_suffix`) | 规范化小写后缀，如 `.gov.cn`、`.edu.cn`、`example.com`（不含通配符和协议） | 按点分段反转构建后缀 Trie（`cn -> gov`）；严格按标签边界匹配（`a.gov.cn` 命中 `.gov.cn`，`mygov.cn` 不命中）；基于关联域名（`dns_resolved_address` / TLS `tls_names`）映射到解析 IP | 政务/教育机构资产、集团主域名资产、高危滥用 TLD |
+| **域名后缀** (`domain_suffix`) | 规范化小写后缀，支持精确后缀（`.gov.cn`）、单标签通配符 `*`（`.gov.*`）和两位国家/地区顶级域 `??`（`.gov.??`） | 按点分段反转构建后缀 Trie；严格按单标签边界匹配（`.gov.*` 命中 `www.gov.cn`、`gov.uk`，**绝不命中** `gov.example.cn` 或 `mygov.cn`；`.gov.??` 仅命中两位 ccTLD）；基于关联域名（`dns_resolved_address` / TLS `tls_names`）映射到解析 IP | 政务/教育机构资产、集团主域名资产、高危滥用 TLD |
 
 > **说明**：对于共享宿主（如 CDN / 虚拟主机），域名后缀规则建议增加“跳过已识别 CDN IP”开关（复用现有 `crate::cdn` 识别结果），避免把某个业务域名的标签错误扩散到公共 CDN 边缘节点。
 
