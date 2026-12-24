@@ -45,6 +45,9 @@ async fn list(
     es: web::Data<ElasticsearchService>,
     user: UserBaseI,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(async {
         let rows = store::list(&pool, &viewer).await?;
@@ -107,6 +110,9 @@ async fn create(
     user: UserBaseI,
     input: web::Json<ScopeInput>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         store::create(
@@ -127,6 +133,9 @@ async fn detail(
     user: UserBaseI,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         async {
@@ -164,6 +173,9 @@ async fn update(
     id: web::Path<Uuid>,
     input: web::Json<ScopeInput>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         store::update(
@@ -184,6 +196,9 @@ async fn delete(
     user: UserBaseI,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         store::delete(
@@ -212,6 +227,9 @@ async fn run(
     id: web::Path<Uuid>,
     input: Option<web::Json<RunInput>>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     let modules = input
         .map(|input| input.into_inner().modules)
@@ -250,6 +268,9 @@ async fn runs(
     id: web::Path<Uuid>,
     query: web::Query<PageQuery>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     let (limit, offset) = query.bounds();
     respond(store::runs(&pool, &viewer, *id, limit, offset).await)
@@ -272,6 +293,9 @@ async fn overview(
     user: UserBaseI,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(async {
         store::visible(&pool.get().await?, &viewer, *id).await?;
@@ -327,6 +351,9 @@ async fn search(
     user: UserBaseI,
     query: web::Query<SearchQuery>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(async {
         require_es(&es)?;
@@ -405,6 +432,9 @@ async fn asset_detail(
     user: UserBaseI,
     path: web::Path<(Uuid, String)>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     let (id, domain) = path.into_inner();
     respond(async {
@@ -459,6 +489,9 @@ async fn import(
     id: web::Path<Uuid>,
     input: web::Json<DomainsInput>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(async {
         let scope = manageable(&pool, &viewer, *id).await?;
@@ -487,6 +520,9 @@ async fn resolve(
     id: web::Path<Uuid>,
     input: web::Json<DomainsInput>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         async {
@@ -530,6 +566,9 @@ async fn related_roots(
     id: web::Path<Uuid>,
     query: web::Query<RelatedQuery>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         async {
@@ -581,6 +620,9 @@ async fn related_root_action(
     path: web::Path<(Uuid, String)>,
     input: web::Json<RelatedAction>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     let (id, root) = path.into_inner();
     let action = input.into_inner().action;
@@ -674,6 +716,9 @@ async fn diff(
     id: web::Path<Uuid>,
     query: web::Query<DiffQuery>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(async {
         store::visible(&pool.get().await?, &viewer, *id).await?;
@@ -724,6 +769,9 @@ async fn export(
     id: web::Path<Uuid>,
     query: web::Query<ExportQuery>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     let outcome: Result<(String, &'static str, bool)> = async {
         let row = store::visible(&pool.get().await?, &viewer, *id).await?;
@@ -828,7 +876,10 @@ struct UploadQuery {
     name: String,
 }
 
-async fn wordlists(pool: web::Data<Pool>, _user: UserBaseI) -> HttpResponse {
+async fn wordlists(pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     respond(
         async {
             let rows = pool
@@ -872,6 +923,9 @@ async fn upload_wordlist(
     query: web::Query<UploadQuery>,
     body: web::Bytes,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         async {
@@ -927,6 +981,9 @@ async fn delete_wordlist(
     user: UserBaseI,
     id: web::Path<Uuid>,
 ) -> HttpResponse {
+    if user.role != crate::access::ADMIN {
+        return respond::<Value>(Err(Error::forbidden()));
+    }
     let viewer = Viewer::from_request(&req, &user);
     respond(
         async {

@@ -17,7 +17,7 @@ fn admin(user: &UserBaseI) -> std::result::Result<(), HttpResponse> {
         Ok(())
     } else {
         Err(HttpResponse::Forbidden()
-            .json(json!({"success":false,"message":"仅管理员可以管理域名发现代理设置"})))
+            .json(json!({"success":false,"message":"仅管理员可以访问域名发现与域名资产"})))
     }
 }
 async fn create_job(
@@ -27,6 +27,9 @@ async fn create_job(
     user: UserBaseI,
     input: web::Json<CreateInput>,
 ) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
     respond(
         create(
             &pool,
@@ -39,9 +42,15 @@ async fn create_job(
     )
 }
 async fn list(pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
     respond(async {let rows=pool.get().await?.query("SELECT * FROM domain_discovery_job WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100", &[&user.id]).await?;Ok(rows.iter().map(job).collect::<Vec<_>>())}.await)
 }
 async fn detail(pool: web::Data<Pool>, user: UserBaseI, id: web::Path<Uuid>) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
     respond(owned(&pool, user.id, *id).await)
 }
 
@@ -63,6 +72,9 @@ async fn result(
     id: web::Path<Uuid>,
     query: web::Query<ResultsQuery>,
 ) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
     respond(async {
         let mut evidence = results(&pool, &es, user.id, *id).await?;
         let page = query.page.unwrap_or_default().min(1000);
@@ -117,6 +129,9 @@ async fn dns(
     id: web::Path<Uuid>,
     input: web::Json<Selection>,
 ) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
     respond(
         queue_dns(
             &pool,
@@ -131,6 +146,9 @@ async fn dns(
     )
 }
 async fn cancel(pool: web::Data<Pool>, user: UserBaseI, id: web::Path<Uuid>) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
     respond(async {owned(&pool,user.id,*id).await?;pool.get().await?.execute("UPDATE domain_discovery_job SET status='cancelled',claim_token=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1 AND owner_id=$2 AND status IN ('pending','running')", &[&*id,&user.id]).await?;Ok(json!({"id":*id}))}.await)
 }
 async fn get_settings(pool: web::Data<Pool>, user: UserBaseI) -> HttpResponse {
@@ -245,6 +263,9 @@ async fn relations(
     user: UserBaseI,
     domain: web::Path<String>,
 ) -> HttpResponse {
+    if let Err(response) = admin(&user) {
+        return response;
+    }
     respond(read_relations(&pool, &es, user.id, &domain).await)
 }
 async fn read_relations(

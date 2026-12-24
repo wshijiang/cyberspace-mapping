@@ -990,6 +990,26 @@
       "usage": "JARM TLS ClientHello 编码、ServerHello 解码与指纹哈希；网络和预算由扫描器管理",
       "homepage": "https://docs.rs/netfp/0.2.1/netfp/",
       "repository": "https://github.com/pinanek/netfp"
+    },
+    {
+      "name": "flag-icons",
+      "package": "flag-icons",
+      "version": "^7.8.0",
+      "ecosystem": "frontend",
+      "license": "MIT",
+      "usage": "4:3 国家及地区 SVG 旗帜图标",
+      "homepage": "https://flagicons.lipis.dev/",
+      "repository": "https://github.com/lipis/flag-icons"
+    },
+    {
+      "name": "Dashboard Icons",
+      "package": "dashboard-icons",
+      "version": "assets",
+      "ecosystem": "frontend",
+      "license": "Apache-2.0",
+      "usage": "Web 技术栈与产品服务 SVG 图标资源",
+      "homepage": "https://dashboardicons.com/",
+      "repository": "https://github.com/homarr-labs/dashboard-icons"
     }
   ]
 }
