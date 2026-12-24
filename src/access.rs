@@ -421,6 +421,7 @@ impl Access {
                     | crate::sso::browser::INVITATION_START
                     | "/api/version"
                     | "/api/user/login-records"
+                    | "/api/user/search-history"
                     | "/api/system/preferences"
                     | "/logout"
             )

@@ -22,6 +22,7 @@ pub mod scanner_diagnostics;
 pub mod scanner_latency;
 pub mod search;
 pub(crate) mod search_dsl;
+pub mod search_history;
 pub mod statistics;
 pub mod statistics_details;
 pub mod syslog;

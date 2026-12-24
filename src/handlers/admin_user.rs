@@ -342,6 +342,93 @@ pub async fn list_users(
     }))
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagedUserDetail {
+    id: i32,
+    username: String,
+    email: Option<String>,
+    role: i32,
+    status: String,
+    enable_2fa: bool,
+    limit_login: bool,
+    sso_only: bool,
+    active_session_count: i64,
+    create_time: i64,
+    update_at: Option<DateTime<Utc>>,
+    last_login_at: Option<i64>,
+    last_login_ip: Option<String>,
+    disabled_at: Option<DateTime<Utc>>,
+    deleted_at: Option<DateTime<Utc>>,
+    is_self: bool,
+    login_ip_allowlist_count: i32,
+}
+
+#[get("/api/admin/users/{user_id}")]
+pub async fn get_user_detail(
+    path: web::Path<i32>,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+) -> impl Responder {
+    if let Err(response) = require_admin(&user) {
+        return response;
+    }
+    let target_id = path.into_inner();
+    let conn = match pool.get().await {
+        Ok(value) => value,
+        Err(error_value) => {
+            return error_response(
+                "GetManagedUserPoolError",
+                ManagementError::Other(error_value.to_string()),
+            );
+        }
+    };
+    let row = match conn
+        .query_opt(
+            "SELECT u.id, u.username, u.email, u.role, u.enable_2fa, u.limit_login, u.sso_only, \
+             u.create_time, u.update_at, u.last_login_at, u.last_login_ip, u.disabled_at, u.deleted_at, \
+             (cardinality(u.login_ip_allowlist) + cardinality(u.login_ip_group_ids)) AS login_ip_allowlist_count, \
+             CASE WHEN u.deleted_at IS NOT NULL THEN 'deleted' \
+                  WHEN u.disabled_at IS NOT NULL THEN 'disabled' \
+                  WHEN u.limit_login THEN 'locked' ELSE 'active' END AS status, \
+             (SELECT COUNT(*) FROM session s WHERE s.user_id = u.id AND s.is_enable = TRUE \
+              AND s.deleted_at IS NULL \
+              AND s.create_time + s.ttl::BIGINT * 1000 > \
+                  (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT) AS active_session_count \
+             FROM users u WHERE u.id = $1 AND u.role IN (1, 2, 3, 4);",
+            &[&target_id],
+        )
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return error_response("GetManagedUserNotFound", ManagementError::NotFound),
+        Err(error_value) => return error_response("GetManagedUserError", error_value.into()),
+    };
+    let detail = ManagedUserDetail {
+        id: row.get("id"),
+        username: row.get("username"),
+        email: row.get("email"),
+        role: row.get("role"),
+        status: row.get("status"),
+        enable_2fa: row.get("enable_2fa"),
+        limit_login: row.get("limit_login"),
+        sso_only: row.get("sso_only"),
+        active_session_count: row.get("active_session_count"),
+        create_time: row.get("create_time"),
+        update_at: row.get("update_at"),
+        last_login_at: row.get("last_login_at"),
+        last_login_ip: display_ip(row.get("last_login_ip")),
+        disabled_at: row.get("disabled_at"),
+        deleted_at: row.get("deleted_at"),
+        is_self: row.get::<_, i32>("id") == user.id,
+        login_ip_allowlist_count: row.get("login_ip_allowlist_count"),
+    };
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": detail
+    }))
+}
+
 pub(crate) fn validate_username(username: &str) -> Result<(), &'static str> {
     if !(3..=64).contains(&username.chars().count())
         || !username

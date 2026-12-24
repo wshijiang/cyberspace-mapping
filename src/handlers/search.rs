@@ -318,6 +318,7 @@ fn compile_search_filter(query: &str) -> Result<serde_json::Value, HttpResponse>
 #[post("/api/search/statistics")]
 pub(crate) async fn search_statistics(
     req: HttpRequest,
+    pool: web::Data<Pool>,
     elasticsearch: web::Data<ElasticsearchService>,
     payload: web::Json<SearchStatisticsRequest>,
     user: UserBaseI,
@@ -338,17 +339,29 @@ pub(crate) async fn search_statistics(
         )
         .await
     {
-        Ok((statistics, es_took_ms, dns_elapsed)) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "private, no-store"))
-            .json(serde_json::json!({
-                "query": query,
-                "group_by": payload.group_by,
-                "data": statistics,
-                "took_ms": started.elapsed().as_millis() as i64,
-                "es_took_ms": es_took_ms,
-                "es_wall_ms": es_started.elapsed().as_millis() as i64,
-                "dns_took_ms": dns_elapsed.as_millis() as i64,
-            })),
+        Ok((statistics, es_took_ms, dns_elapsed)) => {
+            let took_ms = started.elapsed().as_millis() as i64;
+            crate::handlers::search_history::record_search_history(
+                pool.get_ref(),
+                user.id,
+                "statistics",
+                query,
+                i64::try_from(statistics.total()).ok(),
+                Some(took_ms),
+            )
+            .await;
+            HttpResponse::Ok()
+                .insert_header(("Cache-Control", "private, no-store"))
+                .json(serde_json::json!({
+                    "query": query,
+                    "group_by": payload.group_by,
+                    "data": statistics,
+                    "took_ms": took_ms,
+                    "es_took_ms": es_took_ms,
+                    "es_wall_ms": es_started.elapsed().as_millis() as i64,
+                    "dns_took_ms": dns_elapsed.as_millis() as i64,
+                }))
+        }
         Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
             domain_result_too_broad(&error_value)
         }
@@ -576,6 +589,18 @@ async fn respond_search_elasticsearch(
                 }
                 Err(error) => tracing::warn!(event = "SearchAssociatedDomainsUnavailable", %error),
             }
+            let took_ms = started.elapsed().as_millis() as i64;
+            if offset == 0 {
+                crate::handlers::search_history::record_search_history(
+                    pool,
+                    user.id,
+                    query_type,
+                    &query,
+                    Some(total),
+                    Some(took_ms),
+                )
+                .await;
+            }
             HttpResponse::Ok().json(SearchResponse {
                 auto_generation,
                 federation,
@@ -587,7 +612,7 @@ async fn respond_search_elasticsearch(
                 offset,
                 sort_field: sort.field_name(),
                 sort_order: sort.order_name(),
-                took_ms: started.elapsed().as_millis() as i64,
+                took_ms,
                 es_took_ms,
                 es_wall_ms,
                 dns_took_ms,

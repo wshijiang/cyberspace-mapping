@@ -73,12 +73,15 @@ fn identity(cfg: &mut web::ServiceConfig) {
         .service(handlers::access::get_user_access)
         .service(handlers::access::put_user_access);
     cfg.service(handlers::admin_user::list_users);
+    cfg.service(handlers::admin_user::get_user_detail);
     cfg.service(handlers::admin_user::create_user);
     cfg.service(handlers::admin_user::set_user_enabled);
     cfg.service(handlers::admin_user::kick_user);
     cfg.service(handlers::admin_user::delete_user);
     cfg.service(handlers::login_record::self_login_records);
     cfg.service(handlers::login_record::admin_login_records);
+    cfg.service(handlers::search_history::self_search_history);
+    cfg.service(handlers::search_history::admin_search_history);
     cfg.service(handlers::login_allowlist::get_login_ip_allowlist);
     cfg.service(handlers::login_allowlist::update_login_ip_allowlist);
     cfg.service(handlers::login_allowlist::get_managed_login_ip_allowlist);

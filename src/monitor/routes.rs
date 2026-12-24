@@ -45,6 +45,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/admin/system-maintenance", "读取维护状态"),
     ("GET /api/admin/system-maintenance/history", "读取维护历史"),
     ("GET /api/admin/users", "读取用户"),
+    ("GET /api/admin/users/{user_id}", "读取用户详情"),
     ("GET /api/admin/users/{user_id}/access", "读取用户权限"),
     (
         "GET /api/admin/users/{user_id}/login-ip-allowlist",
@@ -53,6 +54,10 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     (
         "GET /api/admin/users/{user_id}/login-records",
         "读取用户登录记录",
+    ),
+    (
+        "GET /api/admin/users/{user_id}/search-history",
+        "读取用户搜索历史",
     ),
     ("GET /api/analysis/discovery-heatmap", "读取资产发现热力图"),
     ("GET /api/analysis/distribution", "读取扫描结果分布"),
@@ -204,6 +209,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/totp/get", "读取双因素认证状态"),
     ("GET /api/updaterir", "读取RIR 数据更新"),
     ("GET /api/user/login-records", "读取个人登录记录"),
+    ("GET /api/user/search-history", "读取个人搜索历史"),
     ("GET /api/user/security/oidc", "读取个人企业身份绑定状态"),
     (
         "GET /api/user/security/verification-methods",

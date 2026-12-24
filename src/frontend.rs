@@ -79,6 +79,7 @@ const SPA_PARAMETER_ROUTES: &[&str] = &[
     "/scanner/{scanner_id}/configuration",
     "/scanner/{scanner_id}/generation",
     "/admin/intel/articles/{article_id}/review",
+    "/admin/users/{user_id}",
 ];
 
 const REQUIRED_FRONTEND_FILES: &[&str] = &["index.html", "login.html", "search.html", "asset.html"];
@@ -259,6 +260,10 @@ pub fn is_spa_path(path: &str) -> bool {
         .and_then(|path| single_path_parameter(path, "/admin/intel/articles/"))
     {
         return uuid::Uuid::parse_str(article_id).is_ok();
+    }
+
+    if let Some(user_id) = single_path_parameter(path, "/admin/users/") {
+        return user_id.parse::<i32>().is_ok_and(|id| id > 0);
     }
 
     false
@@ -446,6 +451,11 @@ mod tests {
         assert!(is_spa_path("/admin/backups"));
         assert!(is_spa_path("/admin/tags"));
         assert!(is_spa_path("/admin/intel"));
+        assert!(is_spa_path("/admin/users"));
+        assert!(is_spa_path("/admin/users/create"));
+        assert!(is_spa_path("/admin/users/42"));
+        assert!(!is_spa_path("/admin/users/0"));
+        assert!(!is_spa_path("/admin/users/not-a-number"));
         assert!(is_spa_path("/analysis/scan"));
         assert!(is_spa_path("/analysis/statistics"));
         assert!(is_spa_path("/analysis/performance"));

@@ -2279,3 +2279,16 @@ RETURNS BOOLEAN LANGUAGE SQL STABLE AS $function$
                     WHERE (v.value->>'build_epoch')::BIGINT < EXTRACT(EPOCH FROM NOW()) - (r.document->>'max_data_age_days')::BIGINT*86400)))
     END;
 $function$;
+
+CREATE TABLE IF NOT EXISTS user_search_history (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    query TEXT NOT NULL,
+    search_type TEXT NOT NULL DEFAULT 'advanced',
+    result_count BIGINT,
+    took_ms INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_search_history_user_time
+    ON user_search_history (user_id, created_at DESC, id DESC);

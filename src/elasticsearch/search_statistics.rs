@@ -52,6 +52,12 @@ pub(crate) struct SearchStatistics {
     count_error_upper_bound: u64,
 }
 
+impl SearchStatistics {
+    pub(crate) fn total(&self) -> u64 {
+        self.total
+    }
+}
+
 impl ElasticsearchService {
     pub(crate) async fn search_statistics(
         &self,
