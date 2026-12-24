@@ -890,4 +890,76 @@ mod tests {
             );
         }
     }
+
+    #[actix_web::test]
+    async fn es_backup_scope_is_not_shadowed_by_pg_backup_scope_in_full_router() {
+        use crate::backup::BackupManager;
+        use crate::config::BackupConfig;
+        use actix_web::{HttpMessage, dev::Service, web};
+
+        let manager = BackupManager::new(
+            BackupConfig {
+                enabled: true,
+                ..BackupConfig::default()
+            },
+            false,
+        );
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(manager))
+                .wrap_fn(|req, service| {
+                    // Non-admin user triggers 403 inside ES backup handlers (proving routing reached
+                    // the handler without needing a live PG pool or hitting PG backup middleware).
+                    req.extensions_mut().insert(crate::admin::UserBaseI {
+                        id: 2,
+                        username: "viewer".into(),
+                        role: crate::access::USER,
+                        email: None,
+                        limit_login: false,
+                        enable_2fa: false,
+                    });
+                    service.call(req)
+                })
+                .configure(crate::http::configure),
+        )
+        .await;
+
+        // PG backup scope must still reject when management_allowed=false.
+        let pg_resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/api/admin/backups/summary")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(pg_resp.status(), StatusCode::FORBIDDEN);
+        let pg_body: serde_json::Value = test::read_body_json(pg_resp).await;
+        assert_eq!(pg_body["code"], "backup_management_unavailable");
+
+        // ES backup routes must be matched by the ES scope (not 404, not PG backup_management_unavailable).
+        for path in [
+            "/api/admin/backups/elasticsearch/summary",
+            "/api/admin/backups/elasticsearch/restore-mode",
+            "/api/admin/backups/elasticsearch/restore-mode/history",
+            "/api/admin/backups/elasticsearch/jobs",
+            "/api/admin/backups/elasticsearch/repositories/repo1/snapshots",
+        ] {
+            let resp =
+                test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
+            assert_ne!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "GET {path} was shadowed and returned 404"
+            );
+            // Without Pool app_data, Actix returns 500 on missing extractor rather than 404 or PG 403;
+            // either way it proves the ES handler route matched instead of the PG backup scope.
+            if resp.status() == StatusCode::FORBIDDEN {
+                let body: serde_json::Value = test::read_body_json(resp).await;
+                assert_ne!(
+                    body["code"], "backup_management_unavailable",
+                    "GET {path} hit PG backup middleware"
+                );
+            }
+        }
+    }
 }

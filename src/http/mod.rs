@@ -133,8 +133,10 @@ fn operations(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::requests::request_summary);
     cfg.service(handlers::requests::request_performance);
     cfg.service(handlers::health::list_health_alerts);
-    handlers::backup::configure(cfg);
+    // More specific scope must be registered before /api/admin/backups so Actix does not
+    // swallow /api/admin/backups/elasticsearch/* inside the PG backup scope.
     crate::elasticsearch_backup::handlers::configure(cfg);
+    handlers::backup::configure(cfg);
     cfg.service(handlers::health::monitor_operations);
 }
 
