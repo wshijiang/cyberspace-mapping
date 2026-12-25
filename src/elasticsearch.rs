@@ -782,7 +782,33 @@ impl ElasticsearchService {
     }
 
     pub(crate) async fn list_slm_policies_admin(&self) -> Result<Value, String> {
-        self.send_backup_admin_json_request(Method::GET, "/_slm/policy", |request| request)
+        self.send_backup_admin_json_request(Method::GET, "/_slm/policy?human=true", |request| {
+            request
+        })
+        .await
+    }
+
+    pub(crate) async fn get_slm_status_admin(&self) -> Result<Value, String> {
+        self.send_backup_admin_json_request(Method::GET, "/_slm/status", |request| request)
+            .await
+    }
+
+    pub(crate) async fn get_slm_stats_admin(&self) -> Result<Value, String> {
+        self.send_backup_admin_json_request(Method::GET, "/_slm/stats", |request| request)
+            .await
+    }
+
+    pub(crate) async fn list_cluster_indices_admin(&self) -> Result<Value, String> {
+        self.send_backup_admin_json_request(
+            Method::GET,
+            "/_cat/indices?format=json&h=index,status,health,docs.count,store.size,pri&s=index:asc",
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn list_data_streams_admin(&self) -> Result<Value, String> {
+        self.send_backup_admin_json_request(Method::GET, "/_data_stream", |request| request)
             .await
     }
 
@@ -984,6 +1010,66 @@ impl ElasticsearchService {
             Method::PUT,
             &format!("/_snapshot/{encoded_repo}/{encoded_snapshot}?wait_for_completion=false"),
             |request| request.json(body),
+        )
+        .await
+    }
+
+    /// Creates or updates an Elasticsearch SLM policy (policy deletion is intentionally unsupported).
+    pub(crate) async fn put_slm_policy(
+        &self,
+        policy_id: &str,
+        body: &Value,
+    ) -> Result<Value, String> {
+        let encoded_id =
+            percent_encoding::utf8_percent_encode(policy_id, percent_encoding::NON_ALPHANUMERIC);
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::PUT,
+            &format!("/_slm/policy/{encoded_id}"),
+            |request| request.json(body),
+        )
+        .await
+    }
+
+    /// Immediately executes an existing SLM policy to trigger a snapshot.
+    pub(crate) async fn execute_slm_policy(&self, policy_id: &str) -> Result<Value, String> {
+        let encoded_id =
+            percent_encoding::utf8_percent_encode(policy_id, percent_encoding::NON_ALPHANUMERIC);
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::POST,
+            &format!("/_slm/policy/{encoded_id}/_execute"),
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_slm(&self) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::POST,
+            "/_slm/_start",
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn stop_slm(&self) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::POST,
+            "/_slm/_stop",
+            |request| request,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_slm_retention(&self) -> Result<Value, String> {
+        self.send_json_request(
+            ElasticsearchOperation::SnapshotBackup,
+            Method::POST,
+            "/_slm/_execute_retention",
+            |request| request,
         )
         .await
     }

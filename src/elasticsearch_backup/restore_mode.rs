@@ -605,6 +605,7 @@ pub fn is_elasticsearch_blocked_route(method: &Method, path: &str) -> bool {
     // Always allow restore-mode controls, job history (PG), ES backup read-only inspection,
     // online restore (which requires restore mode), and recovery status details.
     if path == "/api/admin/backups/elasticsearch/summary"
+        || path == "/api/admin/backups/elasticsearch/indices"
         || path == "/api/admin/backups/elasticsearch/jobs"
         || path == "/api/admin/backups/elasticsearch/jobs/events"
         || path == "/api/admin/backups/elasticsearch/recovery"
@@ -613,6 +614,13 @@ pub fn is_elasticsearch_blocked_route(method: &Method, path: &str) -> bool {
         || path == "/api/search/elasticsearch/status"
     {
         return false;
+    }
+
+    // In ES backup SLM scope: allow read-only policy listing (GET), block mutations during restore mode.
+    if path == "/api/admin/backups/elasticsearch/slm"
+        || path.starts_with("/api/admin/backups/elasticsearch/slm/")
+    {
+        return *method != Method::GET;
     }
 
     // In ES backup repositories scope: allow read-only snapshot browsing (GET) and online
@@ -854,6 +862,34 @@ mod tests {
             &Method::GET,
             "/api/admin/backups/elasticsearch/recovery"
         ));
+        assert!(!is_elasticsearch_blocked_route(
+            &Method::GET,
+            "/api/admin/backups/elasticsearch/indices"
+        ));
+        assert!(!is_elasticsearch_blocked_route(
+            &Method::GET,
+            "/api/admin/backups/elasticsearch/slm/policies"
+        ));
+        assert!(is_elasticsearch_blocked_route(
+            &Method::PUT,
+            "/api/admin/backups/elasticsearch/slm/policies/nm-daily"
+        ));
+        assert!(is_elasticsearch_blocked_route(
+            &Method::POST,
+            "/api/admin/backups/elasticsearch/slm/policies/nm-daily/execute"
+        ));
+        assert!(is_elasticsearch_blocked_route(
+            &Method::POST,
+            "/api/admin/backups/elasticsearch/slm/start"
+        ));
+        assert!(is_elasticsearch_blocked_route(
+            &Method::POST,
+            "/api/admin/backups/elasticsearch/slm/stop"
+        ));
+        assert!(is_elasticsearch_blocked_route(
+            &Method::POST,
+            "/api/admin/backups/elasticsearch/slm/execute-retention"
+        ));
         assert!(is_elasticsearch_blocked_route(
             &Method::POST,
             "/api/data-export/tasks"
@@ -1013,6 +1049,16 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(
+            service
+                .put_slm_policy("nm-daily", &json!({}))
+                .await
+                .is_err()
+        );
+        assert!(service.execute_slm_policy("nm-daily").await.is_err());
+        assert!(service.start_slm().await.is_err());
+        assert!(service.stop_slm().await.is_err());
+        assert!(service.execute_slm_retention().await.is_err());
         assert!(service.raw_search("idx", &json!({})).await.is_err());
         assert!(service.raw_bulk("").await.is_err());
         assert!(!service.storage_metrics().await.available);

@@ -47,6 +47,10 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "读取 ES 备份状态汇总",
     ),
     (
+        "GET /api/admin/backups/elasticsearch/indices",
+        "读取 ES 集群索引列表",
+    ),
+    (
         "GET /api/admin/backups/elasticsearch/repositories/{repository}/snapshots",
         "读取 ES 快照列表",
     ),
@@ -69,6 +73,30 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     (
         "GET /api/admin/backups/elasticsearch/recovery",
         "读取 ES 恢复状态明细",
+    ),
+    (
+        "GET /api/admin/backups/elasticsearch/slm/policies",
+        "读取 ES 定时快照策略",
+    ),
+    (
+        "PUT /api/admin/backups/elasticsearch/slm/policies/{policy_id}",
+        "保存 ES 定时快照策略",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/slm/policies/{policy_id}/execute",
+        "立即执行 ES 定时快照策略",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/slm/start",
+        "启动 ES SLM 服务",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/slm/stop",
+        "暂停 ES SLM 服务",
+    ),
+    (
+        "POST /api/admin/backups/elasticsearch/slm/execute-retention",
+        "触发 ES SLM 保留期清理",
     ),
     (
         "GET /api/admin/backups/elasticsearch/jobs",

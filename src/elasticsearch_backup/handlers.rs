@@ -1,7 +1,7 @@
-//! Admin HTTP handlers for Elasticsearch backup management, snapshot details, and restore mode.
-//! Deletion of Elasticsearch repositories or snapshots is intentionally prohibited.
+//! Admin HTTP handlers for Elasticsearch backup management, snapshot details, SLM policies, and restore mode.
+//! Deletion of Elasticsearch repositories, snapshots, or SLM policies is intentionally prohibited.
 
-use actix_web::{HttpRequest, HttpResponse, Responder, get, post, web};
+use actix_web::{HttpRequest, HttpResponse, Responder, get, post, put, web};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
@@ -15,13 +15,16 @@ use crate::elasticsearch::ElasticsearchService;
 use crate::elasticsearch_backup::{
     ES_RESTORE_MODE_MESSAGE, ES_RESTORE_MODE_REQUIRED_CODE, ES_RESTORE_MODE_REQUIRED_MESSAGE,
     OnlineRestoreMode, compute_renamed_indices, generate_snapshot_name, is_managed_index,
-    normalize_remark, parse_recovery_status, parse_repositories, parse_running_snapshots,
-    parse_slm_policies, parse_snapshot_detail, parse_snapshot_list,
+    normalize_remark, parse_cluster_indices, parse_recovery_status, parse_repositories,
+    parse_running_snapshots, parse_slm_policies, parse_slm_stats, parse_slm_status,
+    parse_snapshot_detail, parse_snapshot_list,
     restore_mode::{
         ElasticsearchRestoreModeState, RestoreModeTransitionError, enter_runtime_restore_mode,
         exit_runtime_restore_mode, load_restore_mode_history, restore_mode_response,
     },
-    validate_index_name, validate_repository_name, validate_snapshot_name,
+    validate_es_duration, validate_index_name, validate_index_or_pattern, validate_repository_name,
+    validate_slm_policy_id, validate_slm_schedule, validate_slm_snapshot_name_pattern,
+    validate_snapshot_name,
 };
 use crate::logs::write::error_logs_error;
 
@@ -32,12 +35,19 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/api/admin/backups/elasticsearch")
             .service(es_backup_summary)
+            .service(list_es_cluster_indices)
             .service(list_es_snapshots)
             .service(get_es_snapshot_detail)
             .service(verify_es_repository)
             .service(create_es_snapshot)
             .service(restore_es_snapshot)
             .service(get_es_recovery_status)
+            .service(list_es_slm_policies)
+            .service(upsert_es_slm_policy)
+            .service(execute_es_slm_policy)
+            .service(start_es_slm)
+            .service(stop_es_slm)
+            .service(execute_es_slm_retention)
             .service(list_es_backup_jobs)
             .service(get_es_restore_mode)
             .service(enter_es_restore_mode)
@@ -69,7 +79,37 @@ pub(crate) struct CreateEsSnapshotRequest {
     #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
+    indices: Vec<String>,
+    #[serde(default)]
     include_global_state: Option<bool>,
+    #[serde(default)]
+    remark: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UpsertSlmPolicyRequest {
+    repository: String,
+    snapshot_name: String,
+    schedule: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    indices: Vec<String>,
+    #[serde(default)]
+    ignore_unavailable: Option<bool>,
+    #[serde(default)]
+    include_global_state: Option<bool>,
+    #[serde(default)]
+    partial: Option<bool>,
+    #[serde(default)]
+    retention_enabled: Option<bool>,
+    #[serde(default)]
+    expire_after: Option<String>,
+    #[serde(default)]
+    min_count: Option<i64>,
+    #[serde(default)]
+    max_count: Option<i64>,
     #[serde(default)]
     remark: Option<String>,
 }
@@ -176,11 +216,27 @@ pub(crate) async fn es_backup_summary(
                 .await
                 .map(|raw| parse_running_snapshots(&raw))
                 .unwrap_or_default();
-            let (slm_policies, slm_available) = match elasticsearch.list_slm_policies_admin().await
-            {
-                Ok(raw) => (parse_slm_policies(&raw), true),
-                Err(_) => (Vec::new(), false),
-            };
+            let (slm_policies, slm_available, slm_status, slm_stats) =
+                match elasticsearch.list_slm_policies_admin().await {
+                    Ok(raw_policies) => {
+                        let slm_status = elasticsearch
+                            .get_slm_status_admin()
+                            .await
+                            .ok()
+                            .map(|raw| parse_slm_status(&raw));
+                        let (slm_stats, by_policy) = match elasticsearch.get_slm_stats_admin().await
+                        {
+                            Ok(raw_stats) => {
+                                let (summary, map) = parse_slm_stats(&raw_stats);
+                                (Some(summary), Some(map))
+                            }
+                            Err(_) => (None, None),
+                        };
+                        let policies = parse_slm_policies(&raw_policies, by_policy.as_ref());
+                        (policies, true, slm_status, slm_stats)
+                    }
+                    Err(_) => (Vec::new(), false, None, None),
+                };
             HttpResponse::Ok().json(json!({
                 "success": true,
                 "available": true,
@@ -188,12 +244,15 @@ pub(crate) async fn es_backup_summary(
                 "canOnlineRestore": restore_snapshot.active,
                 "canCreateSnapshot": !restore_snapshot.active,
                 "deleteAllowed": false,
+                "slmDeleteAllowed": false,
                 "message": if restore_snapshot.active { Some(ES_RESTORE_MODE_MESSAGE) } else { None },
                 "restoreMode": restore_snapshot,
                 "elasticsearch": es_info,
                 "repositories": repositories,
                 "runningSnapshots": running_snapshots,
                 "slmAvailable": slm_available,
+                "slmStatus": slm_status,
+                "slmStats": slm_stats,
                 "slmPolicies": slm_policies,
             }))
         }
@@ -204,15 +263,50 @@ pub(crate) async fn es_backup_summary(
             "canOnlineRestore": restore_snapshot.active,
             "canCreateSnapshot": false,
             "deleteAllowed": false,
+            "slmDeleteAllowed": false,
             "message": message,
             "restoreMode": restore_snapshot,
             "elasticsearch": es_info,
             "repositories": [],
             "runningSnapshots": [],
             "slmAvailable": false,
+            "slmStatus": null,
+            "slmStats": null,
             "slmPolicies": [],
         })),
     }
+}
+
+#[get("/indices")]
+pub(crate) async fn list_es_cluster_indices(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.query") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以查看 Elasticsearch 索引列表"}));
+    }
+    let raw_indices = match elasticsearch.list_cluster_indices_admin().await {
+        Ok(value) => value,
+        Err(error) => {
+            return HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "message": format!("读取 Elasticsearch 索引列表失败：{error}")
+            }));
+        }
+    };
+    let raw_data_streams = elasticsearch.list_data_streams_admin().await.ok();
+    let items = parse_cluster_indices(
+        elasticsearch.config_summary(),
+        &raw_indices,
+        raw_data_streams.as_ref(),
+    );
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "items": items,
+    }))
 }
 
 #[get("/repositories/{repository}/snapshots")]
@@ -451,10 +545,35 @@ pub(crate) async fn create_es_snapshot(
     let scope = match body.scope.as_deref().unwrap_or("managed") {
         "managed" => "managed",
         "all" => "all",
+        "selected" => "selected",
         _ => {
-            return HttpResponse::BadRequest()
-                .json(json!({"success": false, "message": "scope 必须是 managed 或 all"}));
+            return HttpResponse::BadRequest().json(
+                json!({"success": false, "message": "scope 必须是 managed、all 或 selected"}),
+            );
         }
+    };
+    let selected_indices: Vec<String> = if scope == "selected" {
+        if body.indices.is_empty() {
+            return HttpResponse::BadRequest()
+                .json(json!({"success": false, "message": "请选择至少一个要备份的索引或数据流"}));
+        }
+        let mut selected = Vec::with_capacity(body.indices.len());
+        let mut seen = std::collections::HashSet::with_capacity(body.indices.len());
+        for raw_idx in &body.indices {
+            let valid = match validate_index_or_pattern(raw_idx) {
+                Ok(value) => value,
+                Err(message) => {
+                    return HttpResponse::BadRequest()
+                        .json(json!({"success": false, "message": message}));
+                }
+            };
+            if seen.insert(valid.to_owned()) {
+                selected.push(valid.to_owned());
+            }
+        }
+        selected
+    } else {
+        Vec::new()
     };
     let remark = match normalize_remark(body.remark.as_deref()) {
         Ok(value) => value,
@@ -478,6 +597,8 @@ pub(crate) async fn create_es_snapshot(
     if scope == "managed" {
         let indices = elasticsearch.managed_index_patterns().join(",");
         payload["indices"] = Value::String(indices);
+    } else if scope == "selected" {
+        payload["indices"] = Value::String(selected_indices.join(","));
     }
 
     let job_id = Uuid::now_v7();
@@ -903,6 +1024,593 @@ pub(crate) async fn get_es_recovery_status(
     }))
 }
 
+#[get("/slm/policies")]
+pub(crate) async fn list_es_slm_policies(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.query") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以查看 SLM 定时快照策略"}));
+    }
+    let raw_policies = match elasticsearch.list_slm_policies_admin().await {
+        Ok(value) => value,
+        Err(error) => {
+            return HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "message": format!("读取 SLM 策略列表失败：{error}")
+            }));
+        }
+    };
+    let slm_status = elasticsearch
+        .get_slm_status_admin()
+        .await
+        .ok()
+        .map(|raw| parse_slm_status(&raw));
+    let (slm_stats, by_policy) = match elasticsearch.get_slm_stats_admin().await {
+        Ok(raw_stats) => {
+            let (summary, map) = parse_slm_stats(&raw_stats);
+            (Some(summary), Some(map))
+        }
+        Err(_) => (None, None),
+    };
+    let items = parse_slm_policies(&raw_policies, by_policy.as_ref());
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "slmDeleteAllowed": false,
+        "slmStatus": slm_status,
+        "slmStats": slm_stats,
+        "items": items,
+    }))
+}
+
+#[put("/slm/policies/{policy_id}")]
+pub(crate) async fn upsert_es_slm_policy(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    restore_mode: web::Data<ElasticsearchRestoreModeState>,
+    policy_id: web::Path<String>,
+    body: web::Json<UpsertSlmPolicyRequest>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.slm.upsert") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以管理 SLM 定时快照策略"}));
+    }
+    if restore_mode.is_active() {
+        let snapshot = restore_mode.snapshot().await;
+        return restore_mode_response(Some(&snapshot));
+    }
+
+    let raw_id = policy_id.into_inner();
+    let policy_name = match validate_slm_policy_id(&raw_id) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let repository = match validate_repository_name(&body.repository) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let snapshot_name = match validate_slm_snapshot_name_pattern(&body.snapshot_name) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let schedule = match validate_slm_schedule(&body.schedule) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let scope = match body.scope.as_deref().unwrap_or("managed") {
+        "managed" => "managed",
+        "all" => "all",
+        "selected" => "selected",
+        _ => {
+            return HttpResponse::BadRequest().json(
+                json!({"success": false, "message": "scope 必须是 managed、all 或 selected"}),
+            );
+        }
+    };
+    let config_indices: Vec<String> = match scope {
+        "managed" => elasticsearch.managed_index_patterns(),
+        "all" => vec!["*".to_owned()],
+        "selected" => {
+            if body.indices.is_empty() {
+                return HttpResponse::BadRequest().json(
+                    json!({"success": false, "message": "请选择或填写至少一个索引或通配符模式"}),
+                );
+            }
+            let mut selected = Vec::with_capacity(body.indices.len());
+            let mut seen = std::collections::HashSet::with_capacity(body.indices.len());
+            for raw_idx in &body.indices {
+                let valid = match validate_index_or_pattern(raw_idx) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        return HttpResponse::BadRequest()
+                            .json(json!({"success": false, "message": message}));
+                    }
+                };
+                if seen.insert(valid.to_owned()) {
+                    selected.push(valid.to_owned());
+                }
+            }
+            selected
+        }
+        _ => unreachable!(),
+    };
+    let remark = match normalize_remark(body.remark.as_deref()) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+    let ignore_unavailable = body.ignore_unavailable.unwrap_or(true);
+    let include_global_state = body.include_global_state.unwrap_or(false);
+    let partial = body.partial.unwrap_or(false);
+    let retention_enabled = body.retention_enabled.unwrap_or(false);
+
+    let retention_obj = if retention_enabled {
+        let mut map = serde_json::Map::new();
+        if let Some(raw_expire) = body
+            .expire_after
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match validate_es_duration(raw_expire) {
+                Ok(valid) => {
+                    map.insert("expire_after".to_owned(), Value::String(valid.to_owned()));
+                }
+                Err(message) => {
+                    return HttpResponse::BadRequest()
+                        .json(json!({"success": false, "message": message}));
+                }
+            }
+        }
+        if let Some(min_count) = body.min_count {
+            if !(1..=100_000).contains(&min_count) {
+                return HttpResponse::BadRequest().json(
+                    json!({"success": false, "message": "min_count 必须在 1 到 100000 之间"}),
+                );
+            }
+            map.insert("min_count".to_owned(), json!(min_count));
+        }
+        if let Some(max_count) = body.max_count {
+            if !(1..=100_000).contains(&max_count) {
+                return HttpResponse::BadRequest().json(
+                    json!({"success": false, "message": "max_count 必须在 1 到 100000 之间"}),
+                );
+            }
+            if let Some(min_count) = body.min_count
+                && max_count < min_count
+            {
+                return HttpResponse::BadRequest()
+                    .json(json!({"success": false, "message": "max_count 不能小于 min_count"}));
+            }
+            map.insert("max_count".to_owned(), json!(max_count));
+        }
+        if map.is_empty() {
+            return HttpResponse::BadRequest().json(json!({
+                "success": false,
+                "message": "启用保留期清理策略时，至少需配置 expire_after、min_count 或 max_count 中的一项"
+            }));
+        }
+        Some(Value::Object(map))
+    } else {
+        None
+    };
+
+    let mut payload = json!({
+        "name": snapshot_name,
+        "schedule": schedule,
+        "repository": repository,
+        "config": {
+            "indices": config_indices,
+            "ignore_unavailable": ignore_unavailable,
+            "include_global_state": include_global_state,
+            "partial": partial,
+            "metadata": {
+                "source": "cyberspace-mapping",
+                "scope": scope,
+                "updated_by": user.username,
+                "remark": remark,
+            }
+        }
+    });
+    if let Some(retention) = &retention_obj {
+        payload["retention"] = retention.clone();
+    }
+
+    let job_id = Uuid::now_v7();
+    let result = elasticsearch.put_slm_policy(policy_name, &payload).await;
+    let (status, detail, error_message, response) = match result {
+        Ok(value) => {
+            let detail = json!({
+                "policyId": policy_name,
+                "schedule": schedule,
+                "snapshotName": snapshot_name,
+                "indices": config_indices,
+                "ignoreUnavailable": ignore_unavailable,
+                "includeGlobalState": include_global_state,
+                "partial": partial,
+                "retention": retention_obj,
+                "acknowledged": value.get("acknowledged").and_then(Value::as_bool).unwrap_or(true),
+            });
+            let resp = HttpResponse::Ok().json(json!({
+                "success": true,
+                "jobId": job_id,
+                "policyId": policy_name,
+                "message": format!("SLM 策略 {policy_name} 已保存"),
+            }));
+            ("succeeded", detail, String::new(), resp)
+        }
+        Err(error) => {
+            let resp = HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "jobId": job_id,
+                "message": format!("保存 SLM 策略失败：{error}")
+            }));
+            ("failed", json!({"policyId": policy_name}), error, resp)
+        }
+    };
+
+    record_es_backup_job(
+        pool.get_ref(),
+        job_id,
+        "slm_upsert",
+        repository,
+        Some(policy_name),
+        scope,
+        status,
+        user.id,
+        remark.as_deref(),
+        &detail,
+        &error_message,
+    )
+    .await;
+
+    let context = AuditContext::from_request(&req);
+    let mut event = AuditEvent::user(
+        "backup",
+        "backup.es.slm.upsert",
+        if status == "succeeded" {
+            "success"
+        } else {
+            "failure"
+        },
+        &user,
+    )
+    .resource("es_slm_policy", policy_name.to_owned());
+    event.response_status = Some(response.status().as_u16());
+    event.changes = Some(detail);
+    write_standalone(pool.get_ref(), &context, &event).await;
+
+    response
+}
+
+#[post("/slm/policies/{policy_id}/execute")]
+pub(crate) async fn execute_es_slm_policy(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    restore_mode: web::Data<ElasticsearchRestoreModeState>,
+    policy_id: web::Path<String>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.slm.execute") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以执行 SLM 策略"}));
+    }
+    if restore_mode.is_active() {
+        let snapshot = restore_mode.snapshot().await;
+        return restore_mode_response(Some(&snapshot));
+    }
+    let raw_id = policy_id.into_inner();
+    let policy_name = match validate_slm_policy_id(&raw_id) {
+        Ok(value) => value,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+        }
+    };
+
+    let job_id = Uuid::now_v7();
+    let result = elasticsearch.execute_slm_policy(policy_name).await;
+    let (status, snapshot_name, detail, error_message, response) = match result {
+        Ok(value) => {
+            let snap = value
+                .get("snapshot_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let detail = json!({
+                "policyId": policy_name,
+                "snapshotName": snap,
+            });
+            let resp = HttpResponse::Accepted().json(json!({
+                "success": true,
+                "jobId": job_id,
+                "policyId": policy_name,
+                "snapshotName": detail["snapshotName"],
+                "message": format!("SLM 策略 {policy_name} 已触发执行"),
+            }));
+            ("submitted", snap, detail, String::new(), resp)
+        }
+        Err(error) => {
+            let resp = HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "jobId": job_id,
+                "message": format!("执行 SLM 策略失败：{error}")
+            }));
+            (
+                "failed",
+                None,
+                json!({"policyId": policy_name}),
+                error,
+                resp,
+            )
+        }
+    };
+
+    record_es_backup_job(
+        pool.get_ref(),
+        job_id,
+        "slm_execute",
+        policy_name,
+        snapshot_name.as_deref(),
+        "slm",
+        status,
+        user.id,
+        None,
+        &detail,
+        &error_message,
+    )
+    .await;
+
+    let context = AuditContext::from_request(&req);
+    let mut event = AuditEvent::user(
+        "backup",
+        "backup.es.slm.execute",
+        if status == "submitted" {
+            "success"
+        } else {
+            "failure"
+        },
+        &user,
+    )
+    .resource("es_slm_policy", policy_name.to_owned());
+    event.response_status = Some(response.status().as_u16());
+    event.changes = Some(detail);
+    write_standalone(pool.get_ref(), &context, &event).await;
+
+    response
+}
+
+#[post("/slm/start")]
+pub(crate) async fn start_es_slm(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    restore_mode: web::Data<ElasticsearchRestoreModeState>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.slm.start") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以启动 SLM 服务"}));
+    }
+    if restore_mode.is_active() {
+        let snapshot = restore_mode.snapshot().await;
+        return restore_mode_response(Some(&snapshot));
+    }
+    let job_id = Uuid::now_v7();
+    let result = elasticsearch.start_slm().await;
+    let (status, detail, error_message, response) = match result {
+        Ok(value) => {
+            let detail = json!({"acknowledged": value.get("acknowledged").and_then(Value::as_bool).unwrap_or(true)});
+            let resp = HttpResponse::Ok().json(json!({
+                "success": true,
+                "jobId": job_id,
+                "message": "SLM 定时快照服务已启动",
+            }));
+            ("succeeded", detail, String::new(), resp)
+        }
+        Err(error) => {
+            let resp = HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "jobId": job_id,
+                "message": format!("启动 SLM 服务失败：{error}")
+            }));
+            ("failed", json!({}), error, resp)
+        }
+    };
+
+    record_es_backup_job(
+        pool.get_ref(),
+        job_id,
+        "slm_start",
+        "_slm",
+        None,
+        "slm",
+        status,
+        user.id,
+        None,
+        &detail,
+        &error_message,
+    )
+    .await;
+
+    let context = AuditContext::from_request(&req);
+    let mut event = AuditEvent::user(
+        "backup",
+        "backup.es.slm.start",
+        if status == "succeeded" {
+            "success"
+        } else {
+            "failure"
+        },
+        &user,
+    )
+    .resource("es_slm", "service".to_owned());
+    event.response_status = Some(response.status().as_u16());
+    write_standalone(pool.get_ref(), &context, &event).await;
+
+    response
+}
+
+#[post("/slm/stop")]
+pub(crate) async fn stop_es_slm(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    restore_mode: web::Data<ElasticsearchRestoreModeState>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(&req, pool.get_ref(), &user, "backup.es.slm.stop") {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以暂停 SLM 服务"}));
+    }
+    if restore_mode.is_active() {
+        let snapshot = restore_mode.snapshot().await;
+        return restore_mode_response(Some(&snapshot));
+    }
+    let job_id = Uuid::now_v7();
+    let result = elasticsearch.stop_slm().await;
+    let (status, detail, error_message, response) = match result {
+        Ok(value) => {
+            let detail = json!({"acknowledged": value.get("acknowledged").and_then(Value::as_bool).unwrap_or(true)});
+            let resp = HttpResponse::Ok().json(json!({
+                "success": true,
+                "jobId": job_id,
+                "message": "SLM 定时快照服务已暂停",
+            }));
+            ("succeeded", detail, String::new(), resp)
+        }
+        Err(error) => {
+            let resp = HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "jobId": job_id,
+                "message": format!("暂停 SLM 服务失败：{error}")
+            }));
+            ("failed", json!({}), error, resp)
+        }
+    };
+
+    record_es_backup_job(
+        pool.get_ref(),
+        job_id,
+        "slm_stop",
+        "_slm",
+        None,
+        "slm",
+        status,
+        user.id,
+        None,
+        &detail,
+        &error_message,
+    )
+    .await;
+
+    let context = AuditContext::from_request(&req);
+    let mut event = AuditEvent::user(
+        "backup",
+        "backup.es.slm.stop",
+        if status == "succeeded" {
+            "success"
+        } else {
+            "failure"
+        },
+        &user,
+    )
+    .resource("es_slm", "service".to_owned());
+    event.response_status = Some(response.status().as_u16());
+    write_standalone(pool.get_ref(), &context, &event).await;
+
+    response
+}
+
+#[post("/slm/execute-retention")]
+pub(crate) async fn execute_es_slm_retention(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    restore_mode: web::Data<ElasticsearchRestoreModeState>,
+    user: UserBaseI,
+) -> impl Responder {
+    if !require_admin(
+        &req,
+        pool.get_ref(),
+        &user,
+        "backup.es.slm.execute_retention",
+    ) {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "仅管理员可以触发 SLM 保留期清理"}));
+    }
+    if restore_mode.is_active() {
+        let snapshot = restore_mode.snapshot().await;
+        return restore_mode_response(Some(&snapshot));
+    }
+    let job_id = Uuid::now_v7();
+    let result = elasticsearch.execute_slm_retention().await;
+    let (status, detail, error_message, response) = match result {
+        Ok(value) => {
+            let detail = json!({"acknowledged": value.get("acknowledged").and_then(Value::as_bool).unwrap_or(true)});
+            let resp = HttpResponse::Accepted().json(json!({
+                "success": true,
+                "jobId": job_id,
+                "message": "已提交 SLM 保留期清理任务，Elasticsearch 将按各策略 retention 规则清理过期快照",
+            }));
+            ("submitted", detail, String::new(), resp)
+        }
+        Err(error) => {
+            let resp = HttpResponse::BadGateway().json(json!({
+                "success": false,
+                "jobId": job_id,
+                "message": format!("触发 SLM 保留期清理失败：{error}")
+            }));
+            ("failed", json!({}), error, resp)
+        }
+    };
+
+    record_es_backup_job(
+        pool.get_ref(),
+        job_id,
+        "slm_execute_retention",
+        "_slm",
+        None,
+        "slm",
+        status,
+        user.id,
+        None,
+        &detail,
+        &error_message,
+    )
+    .await;
+
+    let context = AuditContext::from_request(&req);
+    let mut event = AuditEvent::user(
+        "backup",
+        "backup.es.slm.execute_retention",
+        if status == "submitted" {
+            "success"
+        } else {
+            "failure"
+        },
+        &user,
+    )
+    .resource("es_slm", "retention".to_owned());
+    event.response_status = Some(response.status().as_u16());
+    write_standalone(pool.get_ref(), &context, &event).await;
+
+    response
+}
+
 #[get("/jobs")]
 pub(crate) async fn list_es_backup_jobs(
     req: HttpRequest,
@@ -1237,11 +1945,12 @@ mod tests {
     use actix_web::{App, http::StatusCode, test};
 
     #[actix_web::test]
-    async fn delete_snapshot_or_repository_routes_do_not_exist() {
+    async fn delete_snapshot_repository_or_slm_policy_routes_do_not_exist() {
         let app = test::init_service(App::new().configure(configure)).await;
         for path in [
             "/api/admin/backups/elasticsearch/repositories/repo1",
             "/api/admin/backups/elasticsearch/repositories/repo1/snapshots/snap-1",
+            "/api/admin/backups/elasticsearch/slm/policies/daily-policy",
             "/api/admin/backups/elasticsearch/jobs/00000000-0000-0000-0000-000000000001",
         ] {
             let response =
@@ -1305,6 +2014,8 @@ mod tests {
         // ES backup routes must be matched by the ES scope (not 404, not PG backup_management_unavailable).
         for path in [
             "/api/admin/backups/elasticsearch/summary",
+            "/api/admin/backups/elasticsearch/indices",
+            "/api/admin/backups/elasticsearch/slm/policies",
             "/api/admin/backups/elasticsearch/recovery",
             "/api/admin/backups/elasticsearch/restore-mode",
             "/api/admin/backups/elasticsearch/restore-mode/history",

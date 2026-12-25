@@ -1,5 +1,5 @@
-//! Elasticsearch snapshot backup inspection, manual snapshot creation, and restore mode.
-//! Deleting snapshots or repositories is intentionally unsupported.
+//! Elasticsearch snapshot backup inspection, manual snapshot creation, SLM policy management, and restore mode.
+//! Deleting snapshots, repositories, or SLM policies is intentionally unsupported.
 
 pub mod cli;
 pub mod handlers;
@@ -63,6 +63,109 @@ pub fn validate_index_name(value: &str) -> Result<&str, &'static str> {
         })
     {
         return Err("索引名称格式无效，必须为合法小写 Elasticsearch 索引名");
+    }
+    Ok(trimmed)
+}
+
+/// Validates an index name or wildcard pattern for snapshot creation or SLM policy config.
+pub fn validate_index_or_pattern(value: &str) -> Result<&str, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('_')
+        || trimmed.starts_with('+')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|ch| {
+            ch.is_ascii_uppercase()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '\\' | '/' | '?' | '"' | '<' | '>' | '|' | ',' | '#' | ':'
+                )
+        })
+    {
+        return Err("索引名称或通配符模式格式无效，必须为小写且不能包含空白或非法字符");
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_slm_policy_id(value: &str) -> Result<&str, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('_')
+        || trimmed.starts_with('+')
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err("SLM 策略名称格式无效，只能包含字母、数字、下划线、连字符和点，长度 1-128");
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_slm_snapshot_name_pattern(value: &str) -> Result<&str, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 200
+        || trimmed.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '\\' | '?' | '"' | '|' | ',' | '#' | '*')
+        })
+    {
+        return Err("快照名称模板格式无效，不能为空、长度不超过 200 且不能包含空白或非法字符");
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_slm_schedule(value: &str) -> Result<&str, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("调度计划 (Quartz Cron) 不能为空且长度不能超过 128 字符");
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if !(6..=7).contains(&parts.len()) {
+        return Err("调度计划必须为 6 或 7 段 Quartz Cron 表达式（例如 0 30 2 * * ?）");
+    }
+    if !trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b' ' | b'*' | b'/' | b'?' | b',' | b'-' | b'#' | b'L' | b'W' | b'l' | b'w'
+            )
+    }) {
+        return Err("调度计划包含非法字符，请使用标准 Quartz Cron 表达式");
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_es_duration(value: &str) -> Result<&str, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("过期时长格式无效，例如 30d、12h、7d");
+    }
+    let digits_len = trimmed
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits_len == 0 || digits_len == trimmed.len() {
+        return Err("过期时长格式无效，请使用正整数加时间单位（如 30d、12h、60m）");
+    }
+    let amount: u64 = trimmed[..digits_len]
+        .parse()
+        .map_err(|_| "过期时长数值过大或无效")?;
+    if amount == 0 {
+        return Err("过期时长数值必须大于 0");
+    }
+    let unit = &trimmed[digits_len..];
+    if !matches!(unit, "d" | "h" | "m" | "s" | "ms" | "micros" | "nanos") {
+        return Err("过期时长单位仅支持 d、h、m、s、ms、micros、nanos");
     }
     Ok(trimmed)
 }
@@ -599,17 +702,66 @@ pub struct RunningSnapshotView {
     pub processed_size_in_bytes: i64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlmPolicyStatsView {
+    pub snapshots_taken: i64,
+    pub snapshots_failed: i64,
+    pub snapshots_deleted: i64,
+    pub snapshot_deletion_failures: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlmStatusView {
+    pub operation_mode: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlmStatsSummaryView {
+    pub retention_runs: i64,
+    pub retention_failed: i64,
+    pub retention_timed_out: i64,
+    pub retention_deletion_time: Option<String>,
+    pub retention_deletion_time_millis: i64,
+    pub total_snapshots_taken: i64,
+    pub total_snapshots_failed: i64,
+    pub total_snapshots_deleted: i64,
+    pub total_snapshot_deletion_failures: i64,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SlmPolicyView {
     pub name: String,
+    pub version: Option<i64>,
+    pub modified_date: Option<String>,
+    pub modified_date_millis: Option<i64>,
     pub schedule: Option<String>,
     pub repository: Option<String>,
     pub snapshot_name: Option<String>,
+    pub config: Value,
     pub next_execution: Option<String>,
+    pub next_execution_millis: Option<i64>,
     pub last_success: Option<Value>,
     pub last_failure: Option<Value>,
+    pub in_progress: Option<Value>,
     pub retention: Option<Value>,
+    pub stats: Option<SlmPolicyStatsView>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterIndexView {
+    pub name: String,
+    pub managed: bool,
+    pub is_data_stream: bool,
+    pub status: String,
+    pub health: Option<String>,
+    pub docs_count: Option<i64>,
+    pub store_size: Option<String>,
+    pub primary_shards: Option<i64>,
 }
 
 pub fn parse_repositories(raw: &Value) -> Vec<SnapshotRepositoryView> {
@@ -677,7 +829,96 @@ pub fn parse_running_snapshots(raw: &Value) -> Vec<RunningSnapshotView> {
         .collect()
 }
 
-pub fn parse_slm_policies(raw: &Value) -> Vec<SlmPolicyView> {
+pub fn parse_slm_status(raw: &Value) -> SlmStatusView {
+    SlmStatusView {
+        operation_mode: raw
+            .get("operation_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("UNKNOWN")
+            .to_owned(),
+    }
+}
+
+pub fn parse_slm_stats(
+    raw: &Value,
+) -> (
+    SlmStatsSummaryView,
+    std::collections::HashMap<String, SlmPolicyStatsView>,
+) {
+    let summary = SlmStatsSummaryView {
+        retention_runs: raw
+            .get("retention_runs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        retention_failed: raw
+            .get("retention_failed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        retention_timed_out: raw
+            .get("retention_timed_out")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        retention_deletion_time: raw
+            .get("retention_deletion_time")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        retention_deletion_time_millis: raw
+            .get("retention_deletion_time_millis")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        total_snapshots_taken: raw
+            .get("total_snapshots_taken")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        total_snapshots_failed: raw
+            .get("total_snapshots_failed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        total_snapshots_deleted: raw
+            .get("total_snapshots_deleted")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        total_snapshot_deletion_failures: raw
+            .get("total_snapshot_deletion_failures")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+    };
+    let mut by_policy = std::collections::HashMap::new();
+    if let Some(items) = raw.get("policy_stats").and_then(Value::as_array) {
+        for item in items {
+            let Some(policy) = item.get("policy").and_then(Value::as_str) else {
+                continue;
+            };
+            by_policy.insert(
+                policy.to_owned(),
+                SlmPolicyStatsView {
+                    snapshots_taken: item
+                        .get("snapshots_taken")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    snapshots_failed: item
+                        .get("snapshots_failed")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    snapshots_deleted: item
+                        .get("snapshots_deleted")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    snapshot_deletion_failures: item
+                        .get("snapshot_deletion_failures")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                },
+            );
+        }
+    }
+    (summary, by_policy)
+}
+
+pub fn parse_slm_policies(
+    raw: &Value,
+    policy_stats: Option<&std::collections::HashMap<String, SlmPolicyStatsView>>,
+) -> Vec<SlmPolicyView> {
     let Some(map) = raw.as_object() else {
         return Vec::new();
     };
@@ -685,6 +926,12 @@ pub fn parse_slm_policies(raw: &Value) -> Vec<SlmPolicyView> {
         .iter()
         .map(|(name, value)| SlmPolicyView {
             name: name.clone(),
+            version: value.get("version").and_then(Value::as_i64),
+            modified_date: value
+                .get("modified_date")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            modified_date_millis: value.get("modified_date_millis").and_then(Value::as_i64),
             schedule: value
                 .pointer("/policy/schedule")
                 .and_then(Value::as_str)
@@ -697,17 +944,104 @@ pub fn parse_slm_policies(raw: &Value) -> Vec<SlmPolicyView> {
                 .pointer("/policy/name")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            config: value
+                .pointer("/policy/config")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
             next_execution: value
                 .get("next_execution")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            next_execution_millis: value.get("next_execution_millis").and_then(Value::as_i64),
             last_success: value.get("last_success").cloned(),
             last_failure: value.get("last_failure").cloned(),
+            in_progress: value.get("in_progress").cloned(),
             retention: value.pointer("/policy/retention").cloned(),
+            stats: policy_stats.and_then(|stats| stats.get(name).cloned()),
         })
         .collect();
     policies.sort_by(|left, right| left.name.cmp(&right.name));
     policies
+}
+
+pub fn parse_cluster_indices(
+    config: &ElasticsearchConfig,
+    raw_indices: &Value,
+    raw_data_streams: Option<&Value>,
+) -> Vec<ClusterIndexView> {
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(streams) = raw_data_streams
+        .and_then(|value| value.get("data_streams"))
+        .and_then(Value::as_array)
+    {
+        for stream in streams {
+            let Some(name) = stream.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.starts_with('.') || !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let health = stream
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase());
+            items.push(ClusterIndexView {
+                name: name.to_owned(),
+                managed: is_managed_index(config, name),
+                is_data_stream: true,
+                status: "open".to_owned(),
+                health,
+                docs_count: None,
+                store_size: None,
+                primary_shards: None,
+            });
+        }
+    }
+
+    if let Some(rows) = raw_indices.as_array() {
+        for row in rows {
+            let Some(name) = row.get("index").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.starts_with('.') || !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let docs_count = row
+                .get("docs.count")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()));
+            let primary_shards = row
+                .get("pri")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()));
+            items.push(ClusterIndexView {
+                name: name.to_owned(),
+                managed: is_managed_index(config, name),
+                is_data_stream: false,
+                status: row
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("open")
+                    .to_owned(),
+                health: row.get("health").and_then(Value::as_str).map(str::to_owned),
+                docs_count,
+                store_size: row
+                    .get("store.size")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                primary_shards,
+            });
+        }
+    }
+
+    items.sort_by(|left, right| {
+        right
+            .managed
+            .cmp(&left.managed)
+            .then_with(|| right.is_data_stream.cmp(&left.is_data_stream))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    items
 }
 
 fn parse_shards(item: &Value) -> SnapshotShardsView {
@@ -1244,5 +1578,120 @@ mod tests {
         let all = parse_recovery_status(&raw, Some(&health), false);
         assert_eq!(all.summary.total_shards, 2);
         assert_eq!(all.summary.done_shards, 1);
+    }
+
+    #[test]
+    fn validates_slm_policy_fields_and_index_patterns() {
+        assert_eq!(
+            validate_slm_policy_id("nm-daily-snapshots"),
+            Ok("nm-daily-snapshots")
+        );
+        assert!(validate_slm_policy_id("../bad").is_err());
+        assert!(validate_slm_policy_id("_internal").is_err());
+        assert!(validate_slm_policy_id("").is_err());
+
+        assert_eq!(
+            validate_slm_snapshot_name_pattern("<nm-daily-{now/d}>"),
+            Ok("<nm-daily-{now/d}>")
+        );
+        assert!(validate_slm_snapshot_name_pattern("has space").is_err());
+        assert!(validate_slm_snapshot_name_pattern("").is_err());
+
+        assert_eq!(validate_slm_schedule("0 30 2 * * ?"), Ok("0 30 2 * * ?"));
+        assert_eq!(validate_slm_schedule("0 0 3 * * ? *"), Ok("0 0 3 * * ? *"));
+        assert!(validate_slm_schedule("0 30 2 * *").is_err());
+        assert!(validate_slm_schedule("0 30 2 * * ?; rm -rf").is_err());
+
+        assert_eq!(validate_es_duration("30d"), Ok("30d"));
+        assert_eq!(validate_es_duration("12h"), Ok("12h"));
+        assert!(validate_es_duration("0d").is_err());
+        assert!(validate_es_duration("30w").is_err());
+        assert!(validate_es_duration("abc").is_err());
+
+        assert_eq!(
+            validate_index_or_pattern("network-mapping-scan-observations-v1-*"),
+            Ok("network-mapping-scan-observations-v1-*")
+        );
+        assert_eq!(validate_index_or_pattern("*"), Ok("*"));
+        assert!(validate_index_or_pattern("UpperCase-*").is_err());
+        assert!(validate_index_or_pattern("../etc").is_err());
+    }
+
+    #[test]
+    fn parses_slm_policies_stats_and_cluster_indices() {
+        let stats_raw = json!({
+            "retention_runs": 4,
+            "retention_failed": 0,
+            "retention_timed_out": 0,
+            "retention_deletion_time": "12ms",
+            "retention_deletion_time_millis": 12,
+            "total_snapshots_taken": 10,
+            "total_snapshots_failed": 1,
+            "total_snapshots_deleted": 2,
+            "total_snapshot_deletion_failures": 0,
+            "policy_stats": [{
+                "policy": "nm-daily",
+                "snapshots_taken": 10,
+                "snapshots_failed": 1,
+                "snapshots_deleted": 2,
+                "snapshot_deletion_failures": 0
+            }]
+        });
+        let (summary, by_policy) = parse_slm_stats(&stats_raw);
+        assert_eq!(summary.total_snapshots_taken, 10);
+        assert_eq!(summary.retention_runs, 4);
+
+        let policies_raw = json!({
+            "nm-daily": {
+                "version": 3,
+                "modified_date": "2026-12-25T01:00:00.000Z",
+                "modified_date_millis": 1798160400000_i64,
+                "next_execution": "2026-12-26T02:30:00.000Z",
+                "next_execution_millis": 1798252200000_i64,
+                "policy": {
+                    "name": "<nm-daily-{now/d}>",
+                    "schedule": "0 30 2 * * ?",
+                    "repository": "prod_repo",
+                    "config": {
+                        "indices": ["network-mapping-endpoints-current-v3"],
+                        "ignore_unavailable": true,
+                        "include_global_state": false
+                    },
+                    "retention": {
+                        "expire_after": "30d",
+                        "min_count": 7,
+                        "max_count": 60
+                    }
+                }
+            }
+        });
+        let policies = parse_slm_policies(&policies_raw, Some(&by_policy));
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].version, Some(3));
+        assert_eq!(policies[0].stats.as_ref().unwrap().snapshots_taken, 10);
+
+        let status = parse_slm_status(&json!({"operation_mode": "RUNNING"}));
+        assert_eq!(status.operation_mode, "RUNNING");
+
+        let config = ElasticsearchConfig::default();
+        let indices_raw = json!([
+            {"index": ".kibana_1", "status": "open", "health": "green", "docs.count": "5", "store.size": "1kb", "pri": "1"},
+            {"index": "other-index", "status": "open", "health": "yellow", "docs.count": "12", "store.size": "2kb", "pri": "1"},
+            {"index": "network-mapping-endpoints-current-v3", "status": "open", "health": "green", "docs.count": "100", "store.size": "1mb", "pri": "2"}
+        ]);
+        let streams_raw = json!({
+            "data_streams": [
+                {"name": ".logs-internal", "status": "GREEN"},
+                {"name": "network-mapping-dns-observations", "status": "GREEN"}
+            ]
+        });
+        let parsed = parse_cluster_indices(&config, &indices_raw, Some(&streams_raw));
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "network-mapping-dns-observations");
+        assert!(parsed[0].managed && parsed[0].is_data_stream);
+        assert_eq!(parsed[1].name, "network-mapping-endpoints-current-v3");
+        assert!(parsed[1].managed && !parsed[1].is_data_stream);
+        assert_eq!(parsed[2].name, "other-index");
+        assert!(!parsed[2].managed);
     }
 }
