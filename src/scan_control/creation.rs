@@ -46,19 +46,7 @@ pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 10] = [
     "socks5",
     "rtsp",
 ];
-const DEFAULT_UDP_SERVICES: [&str; 11] = [
-    "dns_udp",
-    "enip_udp",
-    "bacnet",
-    "snmp",
-    "coap",
-    "rpcbind_udp",
-    "sql_browser",
-    "http3",
-    "quic",
-    "dtls",
-    "tftp",
-];
+const DEFAULT_UDP_SERVICES: [&str; 16] = UDP_INVENTORY_SERVICES;
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
 /// Returns `None` for malformed segments so callers can fail closed.
@@ -839,19 +827,7 @@ mod protocol_options_tests {
         assert_eq!(plan["required_services"], serde_json::json!(services));
         assert_eq!(
             build_service_scan_plan("udp_inventory", &[]).unwrap()["required_services"],
-            serde_json::json!([
-                "dns_udp",
-                "enip_udp",
-                "bacnet",
-                "snmp",
-                "coap",
-                "rpcbind_udp",
-                "sql_browser",
-                "http3",
-                "quic",
-                "dtls",
-                "tftp"
-            ])
+            serde_json::json!(UDP_INVENTORY_SERVICES)
         );
         assert!(build_service_scan_plan("udp_inventory", &["dns".into()]).is_err());
         for profile in ["service_inventory", "vulnerability_scan"] {

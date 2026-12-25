@@ -1885,6 +1885,7 @@ async fn get_task(
         "SELECT e.id, e.execution_id, e.requested_scanner_id, e.assigned_scanner_id, \
          COALESCE(s.name, e.assigned_scanner_id, e.requested_scanner_id) AS scanner_name, s.location, \
          e.execution_status, e.attempt_count, e.task_start_time, e.task_end_time, e.lease_expires_at, \
+         e.maintenance_hold, (EXTRACT(EPOCH FROM e.maintenance_hold_until) * 1000)::BIGINT AS maintenance_hold_until_ms, \
          e.failure_reason, e.cancel_requested, e.performance, e.routing_decision, COALESCE(e.result_ip_count, 0)::BIGINT AS ip_count, \
          COALESCE(e.result_port_count, 0)::BIGINT AS port_count, COALESCE(e.result_observation_count, 0)::BIGINT AS result_count, \
          CASE WHEN t.scan_profile = 'dns_records' THEN 'not_applicable' \
@@ -1953,9 +1954,130 @@ async fn get_task(
     let ip_count = selected_execution.get::<_, i64>("ip_count");
     let port_count = selected_execution.get::<_, i64>("port_count");
     let result_count = selected_execution.get::<_, i64>("result_count");
+    let selected_execution_pk: i32 = selected_execution.get("id");
     let task_kind = task.get::<_, String>("task_kind");
     let generation_metadata = task.get::<_, Option<Value>>("generation_metadata");
     let stored_scan_profile = task.get::<_, String>("scan_profile");
+
+    // Load detailed execution lifecycle timestamps for the task detail timeline.
+    // All lookups use primary/foreign key indexes and degrade gracefully on error.
+    let routing_updated_at: Option<i64> = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS ts \
+             FROM scan_task_routing WHERE task_id = $1 LIMIT 1;",
+            &[&task_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.get("ts"));
+
+    let upload_timeline = connection
+        .query_one(
+            "SELECT COUNT(*)::BIGINT AS batch_count, \
+             COALESCE(SUM(observation_count), 0)::BIGINT AS observation_count, \
+             (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::BIGINT AS first_batch_at, \
+             (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::BIGINT AS last_batch_at, \
+             COALESCE(BOOL_OR(is_final), FALSE) AS has_final_batch, \
+             MAX(protocol_version)::INT AS protocol_version, \
+             COUNT(*) FILTER (WHERE last_write_error IS NOT NULL)::BIGINT AS failed_batches \
+             FROM scan_result_batch WHERE execution_id = $1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .map(|row| {
+            json!({
+                "batch_count": row.get::<_, i64>("batch_count"),
+                "observation_count": row.get::<_, i64>("observation_count"),
+                "first_batch_at": row.get::<_, Option<i64>>("first_batch_at"),
+                "last_batch_at": row.get::<_, Option<i64>>("last_batch_at"),
+                "has_final_batch": row.get::<_, bool>("has_final_batch"),
+                "protocol_version": row.get::<_, Option<i32>>("protocol_version"),
+                "failed_batches": row.get::<_, i64>("failed_batches"),
+            })
+        });
+
+    let projection_timeline = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS created_at, \
+             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+             phase, processed_endpoints, attempts, last_error \
+             FROM scan_projection_outbox WHERE execution_id = $1 LIMIT 1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            json!({
+                "created_at": row.get::<_, Option<i64>>("created_at"),
+                "processed_at": row.get::<_, Option<i64>>("processed_at"),
+                "updated_at": row.get::<_, Option<i64>>("updated_at"),
+                "phase": row.get::<_, String>("phase"),
+                "processed_endpoints": row.get::<_, i64>("processed_endpoints"),
+                "attempts": row.get::<_, i32>("attempts"),
+                "last_error": row.get::<_, Option<String>>("last_error"),
+            })
+        });
+
+    let os_detection_timeline = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+             attempts, last_error \
+             FROM os_detection_outbox WHERE execution_id = $1 \
+             ORDER BY ruleset_revision DESC LIMIT 1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            json!({
+                "available_at": row.get::<_, Option<i64>>("available_at"),
+                "processed_at": row.get::<_, Option<i64>>("processed_at"),
+                "updated_at": row.get::<_, Option<i64>>("updated_at"),
+                "attempts": row.get::<_, i32>("attempts"),
+                "last_error": row.get::<_, Option<String>>("last_error"),
+            })
+        });
+
+    let web_detection_timeline = connection
+        .query_opt(
+            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+             attempts, last_error \
+             FROM web_detection_outbox WHERE execution_id = $1 \
+             ORDER BY ruleset_revision DESC LIMIT 1;",
+            &[&selected_execution_pk],
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            json!({
+                "available_at": row.get::<_, Option<i64>>("available_at"),
+                "processed_at": row.get::<_, Option<i64>>("processed_at"),
+                "updated_at": row.get::<_, Option<i64>>("updated_at"),
+                "attempts": row.get::<_, i32>("attempts"),
+                "last_error": row.get::<_, Option<String>>("last_error"),
+            })
+        });
+
+    let execution_timeline = json!({
+        "routing_updated_at": routing_updated_at,
+        "maintenance_hold": selected_execution.get::<_, bool>("maintenance_hold"),
+        "maintenance_hold_until": selected_execution.get::<_, Option<i64>>("maintenance_hold_until_ms"),
+        "upload": upload_timeline,
+        "projection": projection_timeline,
+        "os_detection": os_detection_timeline,
+        "web_detection": web_detection_timeline,
+    });
+
     // Rows own their values; permission checks and metadata loading are complete.
     drop(connection);
     let allow_web = crate::access::allows_web_detection(&req, &user);
@@ -2058,6 +2180,7 @@ async fn get_task(
             "dns_resolvers": task.get::<_, Value>("dns_resolvers"),
             "selected_execution_id": selected_execution.get::<_, String>("execution_id"),
             "projection_status": selected_execution.get::<_, String>("projection_status"),
+            "execution_timeline": execution_timeline,
             "executions": executions,
             "scanner_id": selected_execution.get::<_, Option<String>>("assigned_scanner_id"),
             "scanner_name": selected_execution.get::<_, Option<String>>("scanner_name"),
