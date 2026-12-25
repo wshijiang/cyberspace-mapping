@@ -547,6 +547,108 @@ where
     Ok(())
 }
 
+fn supported_service_probe_budget(max_supported_service_probes: u16) -> i32 {
+    let probes = i32::from(max_supported_service_probes);
+    if probes >= MAX_SERVICE_PROBES as i32 {
+        MAX_SERVICE_PROBES as i32
+    } else if probes >= PREVIOUS_SERVICE_PROBE_BUDGET {
+        PREVIOUS_SERVICE_PROBE_BUDGET
+    } else {
+        8
+    }
+}
+
+fn needs_configuration_upgrade(
+    revision: i64,
+    updated_by_user_id: Option<i32>,
+    current_budget: Option<i32>,
+    jarm_off: bool,
+    shorten_timeout: bool,
+    max_supported_service_probes: u16,
+) -> bool {
+    if updated_by_user_id.is_some() {
+        return false;
+    }
+    if revision == 1 && jarm_off {
+        return true;
+    }
+    if shorten_timeout {
+        return true;
+    }
+    let supported_budget = supported_service_probe_budget(max_supported_service_probes);
+    current_budget.is_some_and(|budget| {
+        (budget == 8 || budget == PREVIOUS_SERVICE_PROBE_BUDGET) && budget < supported_budget
+    })
+}
+
+/// 心跳热路径读取配置通知：常规场景仅执行 1 次主键只读查询，避免在持有 `scanner_info`
+/// 行锁期间执行 `ensure_configuration` 的多次写 DML 和整份 JSON 反序列化校验。
+pub async fn load_configuration_notice<C>(
+    client: &C,
+    scanner_id: &str,
+    supported_schema_versions: &[i32],
+    applied_revision: Option<i64>,
+    max_supported_service_probes: u16,
+) -> Result<Option<ScannerConfigurationNotice>, Box<dyn std::error::Error + Send + Sync>>
+where
+    C: GenericClient,
+{
+    let row = client
+        .query_opt(
+            "SELECT revision, schema_version, updated_by_user_id, \
+                    (document #>> '{service_detection,max_probes_per_endpoint}')::int AS current_budget, \
+                    (document #> '{service_detection,jarm,enabled}' = 'false'::jsonb) AS jarm_off, \
+                    (document #> '{service_detection,target_timeout_seconds}' = '15'::jsonb) AS shorten_timeout \
+             FROM scanner_runtime_configuration WHERE scanner_id = $1;",
+            &[&scanner_id],
+        )
+        .await?;
+
+    let (revision, schema_version) = match row {
+        Some(row)
+            if !needs_configuration_upgrade(
+                row.get("revision"),
+                row.get("updated_by_user_id"),
+                row.get("current_budget"),
+                row.get::<_, Option<bool>>("jarm_off").unwrap_or(false),
+                row.get::<_, Option<bool>>("shorten_timeout")
+                    .unwrap_or(false),
+                max_supported_service_probes,
+            ) =>
+        {
+            (
+                row.get::<_, i64>("revision"),
+                row.get::<_, i32>("schema_version"),
+            )
+        }
+        _ => {
+            ensure_configuration(client, scanner_id).await?;
+            let Some(row) = client
+                .query_opt(
+                    "SELECT revision, schema_version FROM scanner_runtime_configuration WHERE scanner_id = $1;",
+                    &[&scanner_id],
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            (
+                row.get::<_, i64>("revision"),
+                row.get::<_, i32>("schema_version"),
+            )
+        }
+    };
+
+    if supported_schema_versions.contains(&schema_version) && applied_revision != Some(revision) {
+        Ok(Some(ScannerConfigurationNotice {
+            revision,
+            schema_version,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 pub async fn load_configuration<C>(
     client: &C,
     scanner_id: &str,
@@ -1033,5 +1135,73 @@ mod jarm_tests {
         config.service_detection.jarm.probe_timeout_seconds = 3;
         config.service_detection.jarm.max_stage_seconds = 3601;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn heartbeat_config_fast_path_skips_upgrade_for_current_and_user_edited_configs() {
+        let max_probes_u16 = MAX_SERVICE_PROBES as u16;
+        let max_probes = MAX_SERVICE_PROBES as i32;
+        // Already up-to-date default config: fast path (no DML upgrade needed).
+        assert!(!needs_configuration_upgrade(
+            2,
+            None,
+            Some(max_probes),
+            false,
+            false,
+            max_probes_u16
+        ));
+        // User-edited config: never auto-upgraded even with old values.
+        assert!(!needs_configuration_upgrade(
+            1,
+            Some(1),
+            Some(8),
+            true,
+            true,
+            max_probes_u16
+        ));
+        // Pristine revision 1 with JARM disabled: needs upgrade.
+        assert!(needs_configuration_upgrade(
+            1,
+            None,
+            Some(max_probes),
+            true,
+            false,
+            max_probes_u16
+        ));
+        // Old target timeout 15s: needs upgrade.
+        assert!(needs_configuration_upgrade(
+            2,
+            None,
+            Some(max_probes),
+            false,
+            true,
+            max_probes_u16
+        ));
+        // Legacy probe budget when scanner supports higher budget: needs upgrade.
+        assert!(needs_configuration_upgrade(
+            2,
+            None,
+            Some(8),
+            false,
+            false,
+            max_probes_u16
+        ));
+        assert!(needs_configuration_upgrade(
+            2,
+            None,
+            Some(PREVIOUS_SERVICE_PROBE_BUDGET),
+            false,
+            false,
+            max_probes_u16
+        ));
+        // Legacy scanner only supporting 8 probes: already at budget, fast path.
+        assert!(!needs_configuration_upgrade(
+            2,
+            None,
+            Some(8),
+            false,
+            false,
+            8
+        ));
     }
 }

@@ -1192,6 +1192,14 @@ pub async fn run(args: Clis) -> io::Result<()> {
                 let reason = std::sync::Arc::new(std::sync::Mutex::new(None));
                 req.extensions_mut()
                     .insert(request_log::RequestReason(reason.clone()));
+                let heartbeat_timings = is_scanner_heartbeat.then(|| {
+                    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    req.extensions_mut()
+                        .insert(crate::handlers::task::HeartbeatPhaseTimingsSlot(
+                            slot.clone(),
+                        ));
+                    slot
+                });
                 let method = req.method().to_string();
                 let client_ip = request_ip(req.request());
                 let user_agent = req
@@ -1214,10 +1222,23 @@ pub async fn run(args: Clis) -> io::Result<()> {
                         header::HeaderName::from_static("x-request-id"),
                         response_request_id,
                     );
+                    let heartbeat_phase = heartbeat_timings.as_ref().and_then(|slot| {
+                        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    });
+                    let total_elapsed = started.elapsed();
+                    let server_elapsed = heartbeat_phase
+                        .map(|phase| phase.handler_started.elapsed())
+                        .unwrap_or(total_elapsed);
+                    let body_wait_ms = heartbeat_phase.map(|phase| {
+                        phase
+                            .handler_started
+                            .saturating_duration_since(started)
+                            .as_millis() as u64
+                    });
                     if response.status().is_success()
                         && let Some(probe_id) = latency_probe
                     {
-                        let processing_us = started.elapsed().as_micros();
+                        let processing_us = server_elapsed.as_micros();
                         let sent_at_ms = crate::clock::get_unix_epoch_ms();
                         response.headers_mut().insert(
                             header::HeaderName::from_static("nm-latency-version"),
@@ -1247,7 +1268,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .clone();
-                        let elapsed = started.elapsed();
+                        let elapsed = server_elapsed;
                         let duration_ms = i32::try_from(elapsed.as_millis()).ok();
                         let duration_us = i64::try_from(elapsed.as_micros()).ok();
                         let route_pattern = response.request().match_pattern();
@@ -1259,6 +1280,19 @@ pub async fn run(args: Clis) -> io::Result<()> {
                             Some((id, name)) => (Some(id), Some(name)),
                             None => (None, None),
                         };
+
+                        if let Some(wait_ms) = body_wait_ms.filter(|&ms| ms >= 2_000) {
+                            tracing::warn!(
+                                event = "ScannerHeartbeatSlowBodyRead",
+                                request_id = %request_id,
+                                client_ip = ?client_ip,
+                                status,
+                                body_wait_ms = wait_ms,
+                                server_processing_ms = server_elapsed.as_millis() as u64,
+                                total_ms = total_elapsed.as_millis() as u64,
+                                "scanner heartbeat request body arrived slowly over the network"
+                            );
+                        }
 
                         if status >= 500
                             || (status >= 400
@@ -1313,6 +1347,46 @@ pub async fn run(args: Clis) -> io::Result<()> {
                                         actor_name_str.clone(),
                                     )
                                     .with_rule(applied);
+                                    if let Some(phase) = heartbeat_phase {
+                                        let wait_ms = body_wait_ms.unwrap_or(0);
+                                        event.details.extend([
+                                            ("请求体读取等待".into(), format!("{wait_ms} ms")),
+                                            (
+                                                "连接池等待".into(),
+                                                format!("{} ms", phase.pool_wait_ms),
+                                            ),
+                                            (
+                                                "状态事务耗时".into(),
+                                                format!("{} ms", phase.state_tx_ms),
+                                            ),
+                                            (
+                                                "租约续期耗时".into(),
+                                                format!("{} ms", phase.lease_tx_ms),
+                                            ),
+                                            (
+                                                "诊断任务查询耗时".into(),
+                                                format!("{} ms", phase.diagnostics_ms),
+                                            ),
+                                            (
+                                                "服务端处理耗时".into(),
+                                                format!("{} ms", phase.handler_ms),
+                                            ),
+                                        ]);
+                                        tracing::warn!(
+                                            event = "SlowScannerHeartbeat",
+                                            request_id = %request_id,
+                                            client_ip = ?client_ip,
+                                            status,
+                                            measured_ms,
+                                            body_wait_ms = wait_ms,
+                                            pool_wait_ms = phase.pool_wait_ms,
+                                            state_tx_ms = phase.state_tx_ms,
+                                            lease_tx_ms = phase.lease_tx_ms,
+                                            diagnostics_ms = phase.diagnostics_ms,
+                                            handler_ms = phase.handler_ms,
+                                            "scanner heartbeat exceeded slow request threshold"
+                                        );
+                                    }
                                     event.severity = severity;
                                     monitor.emit(event);
                                 }

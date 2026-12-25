@@ -34,6 +34,14 @@ BEGIN
             -- Keep heartbeat state and recovery commits independent of the shared NOTIFY lock.
             RETURN NULL;
         END IF;
+        IF TG_TABLE_NAME = 'scan_task_execution'
+           AND current_setting('nm.scanner_heartbeat', TRUE) = 'on'
+           AND NEW.execution_status IS NOT DISTINCT FROM OLD.execution_status
+           AND NEW.cancel_requested IS NOT DISTINCT FROM OLD.cancel_requested
+           AND NEW.maintenance_hold IS NOT DISTINCT FROM OLD.maintenance_hold THEN
+            -- Lease-only heartbeat renewal does not change visible execution state; avoid to_jsonb diff overhead.
+            RETURN NULL;
+        END IF;
         IF TG_TABLE_NAME = 'scanner_info' THEN
             IF OLD.last_seen_at IS DISTINCT FROM NEW.last_seen_at THEN
                 -- The presence sampler invalidates open views after telemetry-only heartbeats.

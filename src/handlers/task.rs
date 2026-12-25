@@ -25,7 +25,7 @@ use crate::{
     scan_control::query::TaskListFilters, scan_control::query::get_filtered_task_page,
     scan_control::target::TargetIP,
 };
-use actix_web::{HttpRequest, HttpResponse, Responder, get, http::header, post, web};
+use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder, get, http::header, post, web};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
@@ -902,6 +902,30 @@ fn vulnerability_response(source: &Value) -> Value {
     Value::Object(finding)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeartbeatPhaseTimings {
+    pub(crate) handler_started: std::time::Instant,
+    pub(crate) pool_wait_ms: u64,
+    pub(crate) state_tx_ms: u64,
+    pub(crate) lease_tx_ms: u64,
+    pub(crate) diagnostics_ms: u64,
+    pub(crate) handler_ms: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct HeartbeatPhaseTimingsSlot(
+    pub(crate) std::sync::Arc<std::sync::Mutex<Option<HeartbeatPhaseTimings>>>,
+);
+
+fn record_heartbeat_timings(req: &HttpRequest, timings: HeartbeatPhaseTimings) {
+    if let Some(slot) = req.extensions().get::<HeartbeatPhaseTimingsSlot>() {
+        *slot
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(timings);
+    }
+}
+
 fn scanner_heartbeat_database_failure(error: &(dyn std::error::Error + 'static)) -> HttpResponse {
     if crate::db::retryable_error(error) {
         HttpResponse::ServiceUnavailable()
@@ -922,6 +946,16 @@ pub(crate) async fn scanner_heartbeat_handler(
     heartbeat: web::Json<ScannerHeartbeat>,
     diagnostics: Option<web::Data<std::sync::Arc<crate::scanner_diagnostics::Diagnostics>>>,
 ) -> impl Responder {
+    let handler_started = std::time::Instant::now();
+    let mut timings = HeartbeatPhaseTimings {
+        handler_started,
+        pool_wait_ms: 0,
+        state_tx_ms: 0,
+        lease_tx_ms: 0,
+        diagnostics_ms: 0,
+        handler_ms: 0,
+    };
+    record_heartbeat_timings(&req, timings);
     let Some(token) = bearer_token(&req) else {
         return HttpResponse::Unauthorized().body("missing scanner token");
     };
@@ -998,9 +1032,13 @@ pub(crate) async fn scanner_heartbeat_handler(
         };
 
     let ip_address = request_ip(&req).map(|address| address.to_string());
+    let pool_started = std::time::Instant::now();
     let mut connection = match pool.get().await {
         Ok(connection) => connection,
         Err(error) => {
+            timings.pool_wait_ms = pool_started.elapsed().as_millis() as u64;
+            timings.handler_ms = handler_started.elapsed().as_millis() as u64;
+            record_heartbeat_timings(&req, timings);
             error_logs_error(
                 &req,
                 "ScannerHeartbeatPoolError",
@@ -1010,6 +1048,8 @@ pub(crate) async fn scanner_heartbeat_handler(
             return scanner_heartbeat_database_failure(&error);
         }
     };
+    timings.pool_wait_ms = pool_started.elapsed().as_millis() as u64;
+    let state_tx_started = std::time::Instant::now();
     let scanner_transaction = match connection.transaction().await {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -1123,7 +1163,8 @@ pub(crate) async fn scanner_heartbeat_handler(
                  AND (latency_measured_at IS NULL OR $20 >= latency_measured_at) \
                  THEN $20::TIMESTAMPTZ ELSE latency_measured_at END, \
              diagnostics_capabilities = $24, accepting_tasks = $25, diagnostic_health = $26, \
-             diagnostic_dropped_events = $27, local_config_check = $28, \
+             diagnostic_dropped_events = $27, \
+             local_config_check = COALESCE($28, local_config_check), \
              applied_config_revision = CASE WHEN $29 THEN $30 ELSE applied_config_revision END, \
              config_status = CASE WHEN $29 THEN $31 ELSE config_status END, \
              config_error = CASE WHEN $29 THEN $32 ELSE config_error END, \
@@ -1179,30 +1220,26 @@ pub(crate) async fn scanner_heartbeat_handler(
             return scanner_heartbeat_database_failure(&error);
         }
     }
-    let configuration =
-        match crate::scanner_config::load_configuration(&scanner_transaction, &scanner_id).await {
-            Ok(Some(value)) => value,
-            Ok(None) => return HttpResponse::Unauthorized().finish(),
-            Err(error) => {
-                error_logs_error(
-                    &req,
-                    "ScannerConfigurationHeartbeatError",
-                    "load_configuration",
-                    error.as_ref(),
-                );
-                return scanner_heartbeat_database_failure(error.as_ref());
-            }
-        };
-    let configuration_notice = heartbeat
-        .config_state
-        .supported_schema_versions
-        .contains(&configuration.schema_version)
-        .then_some(configuration)
-        .filter(|value| heartbeat.config_state.applied_revision != Some(value.revision))
-        .map(|value| crate::scanner_config::ScannerConfigurationNotice {
-            revision: value.revision,
-            schema_version: value.schema_version,
-        });
+    let configuration_notice = match crate::scanner_config::load_configuration_notice(
+        &scanner_transaction,
+        &scanner_id,
+        &heartbeat.config_state.supported_schema_versions,
+        heartbeat.config_state.applied_revision,
+        heartbeat.scan_capabilities.max_supported_service_probes,
+    )
+    .await
+    {
+        Ok(notice) => notice,
+        Err(error) => {
+            error_logs_error(
+                &req,
+                "ScannerConfigurationHeartbeatError",
+                "load_configuration_notice",
+                error.as_ref(),
+            );
+            return scanner_heartbeat_database_failure(error.as_ref());
+        }
+    };
     if let Err(error) =
         crate::scanner_outage::record_recovery(&scanner_transaction, &scanner_id).await
     {
@@ -1225,6 +1262,7 @@ pub(crate) async fn scanner_heartbeat_handler(
         );
         return scanner_heartbeat_database_failure(&error);
     }
+    timings.state_tx_ms = state_tx_started.elapsed().as_millis() as u64;
     let lease_started = std::time::Instant::now();
     let mut lease = None;
     let mut cancel_task_id = None;
@@ -1242,7 +1280,10 @@ pub(crate) async fn scanner_heartbeat_handler(
             }
         };
         if let Err(error) = transaction
-            .batch_execute("SET LOCAL lock_timeout = '1500ms'; SET LOCAL statement_timeout = '5s';")
+            .batch_execute(
+                "SET LOCAL lock_timeout = '1500ms'; SET LOCAL statement_timeout = '5s'; \
+                 SET LOCAL nm.scanner_heartbeat = 'on';",
+            )
             .await
         {
             error_logs_error(
@@ -1257,13 +1298,24 @@ pub(crate) async fn scanner_heartbeat_handler(
             crate::clock::get_unix_epoch_ms() + crate::scan_control::dispatch::TASK_LEASE_MS;
         let renewed = match transaction
             .query_opt(
-                "UPDATE scan_task_execution e SET lease_expires_at = CASE \
-                 WHEN e.maintenance_hold THEN NULL
-                 WHEN NOT e.cancel_requested AND api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$3) THEN $1::bigint
-                 ELSE e.lease_expires_at END, cancel_requested=e.cancel_requested OR NOT
-                 (api_scan_task_enabled(t) AND user_scan_scanner_allowed(t,$3) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$3)) FROM scan_task t \
-                 WHERE e.task_id = t.id AND t.task_id = $2 AND e.assigned_scanner_id = $3 \
-                 AND e.execution_status = 'running' RETURNING e.maintenance_hold, e.lease_expires_at, e.cancel_requested;",
+                "WITH allowed AS MATERIALIZED ( \
+                     SELECT t.id, \
+                            (api_scan_task_enabled(t) \
+                             AND user_scan_scanner_allowed(t, $3) \
+                             AND dns_scan_task_enabled(t) \
+                             AND monitor_scan_task_enabled(t) \
+                             AND generation_scan_task_enabled(t, $3)) AS task_allowed \
+                     FROM scan_task t WHERE t.task_id = $2 \
+                 ) \
+                 UPDATE scan_task_execution e SET lease_expires_at = CASE \
+                 WHEN e.maintenance_hold THEN NULL \
+                 WHEN NOT e.cancel_requested AND allowed.task_allowed THEN $1::bigint \
+                 ELSE e.lease_expires_at END, \
+                 cancel_requested = e.cancel_requested OR NOT allowed.task_allowed \
+                 FROM allowed \
+                 WHERE e.task_id = allowed.id AND e.assigned_scanner_id = $3 \
+                 AND e.execution_status = 'running' \
+                 RETURNING e.maintenance_hold, e.lease_expires_at, e.cancel_requested;",
                 &[&lease_expires_at, &task_id.to_string(), &scanner_id],
             )
             .await
@@ -1331,8 +1383,9 @@ pub(crate) async fn scanner_heartbeat_handler(
             return HttpResponse::ServiceUnavailable().finish();
         }
     }
+    timings.lease_tx_ms = lease_started.elapsed().as_millis() as u64;
     tracing::debug!(event="ScannerLeaseRenewCompleted", scanner_id, task_id=?heartbeat.active_task_id,
-        elapsed_ms=lease_started.elapsed().as_millis() as u64, "scanner lease transaction completed");
+        elapsed_ms=timings.lease_tx_ms, "scanner lease transaction completed");
     if let Some(latency) = latency {
         latency_history.record(ScannerLatencyHistoryEntry {
             scanner_id,
@@ -1343,6 +1396,7 @@ pub(crate) async fn scanner_heartbeat_handler(
             network_rtt_us: latency.network_rtt_us,
         });
     }
+    let diagnostics_started = std::time::Instant::now();
     let diagnostic_requests = if diagnostics.as_ref().is_some_and(|d| d.config.enabled)
         && !maintenance_snapshot.blocks_new_work()
         && heartbeat
@@ -1350,7 +1404,12 @@ pub(crate) async fn scanner_heartbeat_handler(
             .supported_versions
             .contains(&crate::scanner_diagnostics::protocol::VERSION)
     {
-        match crate::scanner_diagnostics::pending_jobs(pool.get_ref(), heartbeat.scanner_id).await {
+        match crate::scanner_diagnostics::pending_jobs_with_client(
+            &connection,
+            heartbeat.scanner_id,
+        )
+        .await
+        {
             Ok(jobs) => jobs,
             Err(error) => {
                 tracing::warn!(event="ScannerDiagnosticDispatchFailed", %error);
@@ -1360,6 +1419,10 @@ pub(crate) async fn scanner_heartbeat_handler(
     } else {
         Vec::new()
     };
+    timings.diagnostics_ms = diagnostics_started.elapsed().as_millis() as u64;
+    drop(connection);
+    timings.handler_ms = handler_started.elapsed().as_millis() as u64;
+    record_heartbeat_timings(&req, timings);
     HttpResponse::Ok().json(ScannerHeartbeatResponse {
         diagnostics_enabled: diagnostics.as_ref().is_some_and(|d| d.config.enabled),
         diagnostic_requests,

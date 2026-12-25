@@ -112,6 +112,13 @@ pub struct Health {
 
 pub async fn pending_jobs(pool: &Pool, scanner_id: Uuid) -> Result<Vec<Job>> {
     let client = pool.get().await?;
+    pending_jobs_with_client(&client, scanner_id).await
+}
+
+pub async fn pending_jobs_with_client<C: deadpool_postgres::GenericClient>(
+    client: &C,
+    scanner_id: Uuid,
+) -> Result<Vec<Job>> {
     let rows = client.query("SELECT job_id,kind,source_file_ids,expires_at FROM scanner_diagnostic_job \
         WHERE scanner_id=$1 AND status IN ('queued','accepted','uploading') AND expires_at>NOW() ORDER BY created_at LIMIT 2", &[&scanner_id.to_string()]).await?;
     rows.into_iter()
