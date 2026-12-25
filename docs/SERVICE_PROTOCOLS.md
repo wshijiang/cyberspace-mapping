@@ -18,6 +18,12 @@
 | `quic` | UDP/853（DoQ） | 默认候选。完成证书验证并协商 `doq` 后确认 QUIC 握手 |
 | `dtls` | UDP/5684 等 | 默认候选。完成 DTLS 1.2 握手和证书验证 |
 | `tftp` | UDP/69 | 默认候选。关联随机文件名请求的错误应答，支持服务端切换 UDP 源端口 |
+| `nbns` | UDP/137 | 显式选用；单播 NBSTAT 节点状态查询并校验事务 ID 与响应标志，不保留主机名或 MAC |
+| `sip` | UDP/5060 | 显式选用；最小 `OPTIONS` 请求并关联随机 `Call-ID` 与 `CSeq`，记录状态码 |
+| `memcached_udp` → `service=memcached` | UDP/11211 | 显式选用；带随机 Request ID 的 UDP 帧头 `version` 查询，校验帧头并提取版本 |
+| `nats` | TCP/4222 | 默认候选；校验服务端 `INFO` JSON 问候（`proto` 与 `version`），不保留 `server_id` |
+| `socks5` | TCP/1080 | 默认候选；仅发送 RFC 1928 方法协商 `[0x05, 0x01, 0x00]`，记录协商认证方式，不发起转发 |
+| `rtsp` | TCP/554 / 8554 | 默认候选；发送带随机 `CSeq` 的 `OPTIONS * RTSP/1.0` 请求并关联校验响应 |
 | `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
 | `elasticsearch_transport` | TCP/9300 等 | 默认候选。明文或验证证书的 TLS，按请求 ID 校验两种原生 Transport 握手。结果为 Elasticsearch 兼容 Transport |
 | `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |

@@ -16,7 +16,7 @@ pub(crate) const UDP_RANGE_PLAN_VERSION: u16 = 4;
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
 /// Historical full-port default; existing tasks keep it and stay reusable.
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
-pub(crate) const UDP_INVENTORY_SERVICES: [&str; 13] = [
+pub(crate) const UDP_INVENTORY_SERVICES: [&str; 16] = [
     "dns_udp",
     "enip_udp",
     "bacnet",
@@ -30,8 +30,11 @@ pub(crate) const UDP_INVENTORY_SERVICES: [&str; 13] = [
     "quic",
     "dtls",
     "tftp",
+    "nbns",
+    "sip",
+    "memcached_udp",
 ];
-pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 7] = [
+pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 10] = [
     "ldap",
     "ldaps",
     "amqp",
@@ -39,6 +42,9 @@ pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 7] = [
     "mssql",
     "rpcbind",
     "elasticsearch_transport",
+    "nats",
+    "socks5",
+    "rtsp",
 ];
 const DEFAULT_UDP_SERVICES: [&str; 11] = [
     "dns_udp",
@@ -139,7 +145,7 @@ fn skip_open_tcp() -> bool {
     true
 }
 
-const TCP_PROBES: [&str; 38] = [
+const TCP_PROBES: [&str; 41] = [
     "modbus",
     "enip",
     "s7",
@@ -178,6 +184,9 @@ const TCP_PROBES: [&str; 38] = [
     "amqp",
     "amqps",
     "elasticsearch_transport",
+    "nats",
+    "socks5",
+    "rtsp",
 ];
 
 impl TransportInventory {

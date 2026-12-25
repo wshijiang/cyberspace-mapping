@@ -24,8 +24,8 @@ pub fn default_service_runtime() -> u64 {
     1800
 }
 
-pub(crate) const MAX_SERVICE_PROBES: usize = 38;
-const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 37;
+pub(crate) const MAX_SERVICE_PROBES: usize = 41;
+const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 38;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScannerRuntimeConfig {
