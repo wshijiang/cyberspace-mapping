@@ -309,6 +309,7 @@ async fn login_denials_survive_real_middleware_without_database_or_cookie_side_e
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(crate::config::ServerConfig {
                 host: "127.0.0.1".into(),
+                hosts: Vec::new(),
                 port: 9999,
                 encrypt_key: String::new(),
                 max_body_size: 1024 * 1024,
@@ -537,6 +538,7 @@ async fn valid_proof_reaches_existing_password_handler_and_disabled_login_remain
                 .app_data(web::Data::new(pool_without_connections()))
                 .app_data(web::Data::new(crate::config::ServerConfig {
                     host: "127.0.0.1".into(),
+                    hosts: Vec::new(),
                     port: 9999,
                     encrypt_key: String::new(),
                     max_body_size: 1024 * 1024,

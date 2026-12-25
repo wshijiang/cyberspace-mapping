@@ -1,5 +1,8 @@
 [server]
 host = "0.0.0.0"
+# 需要同时监听多个地址时使用 hosts（支持仅主机/IP 复用 port，或 host:port / [ipv6]:port 指定独立端口）；
+# 非空时优先于 host。也可以在 host 中用英文逗号分隔多个地址。
+# hosts = ["0.0.0.0", "::"]
 port = 9999
 encrypt_key = ""
 # 全局请求体大小上限（字节），默认 64MB，对所有 JSON 接口生效

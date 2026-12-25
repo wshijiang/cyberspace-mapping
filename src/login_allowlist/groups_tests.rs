@@ -93,6 +93,7 @@ async fn http_references_follow_updates_enforce_ownership_and_fail_closed() {
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(crate::config::ServerConfig {
                 host: "127.0.0.1".into(),
+                hosts: Vec::new(),
                 port: 0,
                 encrypt_key: openssl::base64::encode_block(&[7_u8; 32]),
                 max_body_size: 1024 * 1024,

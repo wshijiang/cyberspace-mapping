@@ -1818,6 +1818,7 @@ async fn web_channel_api_round_trip_redacts_secrets_and_lists_queued_tests() {
     let (pool, schema) = database().await;
     let config = crate::config::ServerConfig {
         host: "127.0.0.1".into(),
+        hosts: Vec::new(),
         port: 0,
         encrypt_key: key(),
         max_body_size: 16384,

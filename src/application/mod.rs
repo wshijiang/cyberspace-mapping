@@ -88,7 +88,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         kind: if docker { "docker" } else { "native" }.into(),
         config_source: config_source.into(),
         transport: config.tls.transport().into(),
-        listener: Some(format!("{}:{}", config.server.host, config.server.port)),
+        listener: Some(config.server.format_listeners()),
     };
     eprintln!(
         "部署方式={} 配置来源={} 连接模式={} 监听={}",
@@ -159,8 +159,8 @@ pub async fn run(args: Clis) -> io::Result<()> {
     let maxmind_directory = config.maxmind.directory.clone();
     let ser_con = config.server.clone();
     let server = config.server;
-    let server_host = server.host;
-    let server_port = server.port;
+    let server_listeners = config.tls.validate_server_listeners(&server)?;
+    let server_listeners_display = server.format_listeners();
     let server_max_body = server.max_body_size;
 
     //日志系统配置
@@ -770,7 +770,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         }
     });
 
-    let tls = if config.tls.enabled {
+    let mut first_tls = if config.tls.enabled {
         Some(build_acceptor(&config.tls)?)
     } else {
         None
@@ -890,7 +890,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
     let backup_manager = web::Data::new(BackupManager::new(config.backup, !docker));
 
     info!(target: "server::startup",
-        address = %format!("{}:{}", server_host, server_port),
+        address = %server_listeners_display,
         log_directory = %log_file_directory,
         log_file = %log_file_name,
         log_rolling_mode = log.file_rolling,
@@ -1100,6 +1100,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
         "resource-backup",
         crate::realtime::sample_backup(backup_manager.clone(), resource_events.get_ref().clone()),
     );
+    let tls_bind_config = tls_config.clone();
     let renderer_shutdown = report_renderer.clone();
     let http_server = HttpServer::new(move || {
         let request_log_tx = request_log_tx.clone();
@@ -1456,19 +1457,32 @@ pub async fn run(args: Clis) -> io::Result<()> {
             })
             .default_service(web::to(crate::handlers::utils::not_found))
     });
-    let scheme = if tls.is_some() { "https" } else { "http" };
-    let http_server = match tls {
-        Some(tls) => http_server.bind_openssl((server_host.as_str(), server_port), tls)?,
-        None => {
-            // Bind the same parsed IP that passed validation; never resolve a hostname here.
-            let address = server_host
-                .parse::<std::net::IpAddr>()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            http_server.bind(std::net::SocketAddr::new(address, server_port))?
-        }
+    let scheme = if tls_bind_config.enabled {
+        "https"
+    } else {
+        "http"
     };
-    info!(target: "server::startup", host = %server_host, port = server_port,
-        scheme, "HTTP 监听已绑定");
+    let bound_listeners = bind_tcp_listeners(&server_listeners, tls_bind_config.enabled)?;
+    let mut http_server = http_server;
+    let mut bound_addresses = Vec::with_capacity(bound_listeners.len());
+    for (local_addr, tcp_listener) in bound_listeners {
+        http_server = if tls_bind_config.enabled {
+            let acceptor = match first_tls.take() {
+                Some(acceptor) => acceptor,
+                None => build_acceptor(tls_bind_config.get_ref())?,
+            };
+            http_server.listen_openssl(tcp_listener, acceptor)?
+        } else {
+            http_server.listen(tcp_listener)?
+        };
+        bound_addresses.push(local_addr.to_string());
+    }
+    info!(
+        target: "server::startup",
+        listeners = ?bound_addresses,
+        scheme,
+        "HTTP 监听已绑定"
+    );
     let server_result = http_server.run().await;
     background
         .shutdown(std::time::Duration::from_secs(150))
@@ -1495,4 +1509,184 @@ async fn maintenance_interrupt() -> io::Result<()> {
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
+}
+
+fn bind_tcp_listeners(
+    listeners: &[config::ListenAddress],
+    allow_hostname_resolution: bool,
+) -> io::Result<Vec<(std::net::SocketAddr, std::net::TcpListener)>> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+
+    if listeners.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "监听地址为空"));
+    }
+    let mut targets = Vec::with_capacity(listeners.len());
+    let mut seen = std::collections::HashSet::with_capacity(listeners.len());
+    for listener in listeners {
+        if let Ok(ip) = listener.host.parse::<IpAddr>() {
+            let addr = SocketAddr::new(ip, listener.port);
+            if seen.insert(addr) {
+                targets.push(addr);
+            }
+        } else if allow_hostname_resolution {
+            let resolved: Vec<SocketAddr> = (listener.host.as_str(), listener.port)
+                .to_socket_addrs()
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("解析监听地址 {listener} 失败: {error}"),
+                    )
+                })?
+                .collect();
+            if resolved.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("监听地址 {listener} 未解析到任何套接字地址"),
+                ));
+            }
+            for addr in resolved {
+                if seen.insert(addr) {
+                    targets.push(addr);
+                }
+            }
+        } else {
+            // Bind the same parsed IP that passed validation; never resolve a hostname here.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("非 TLS 模式不允许使用主机名监听: {listener}"),
+            ));
+        }
+    }
+
+    let mut bound = Vec::with_capacity(targets.len());
+    for &addr in &targets {
+        // When both IPv4 and IPv6 addresses are configured on the same port
+        // (e.g. 0.0.0.0:9999 and [::]:9999), set IPV6_V6ONLY=true on IPv6 sockets
+        // so dual-stack Linux kernels do not reject the second bind with EADDRINUSE.
+        let only_v6 = addr.is_ipv6()
+            && targets
+                .iter()
+                .any(|other| other.is_ipv4() && other.port() == addr.port());
+        let listener = create_tcp_listener(addr, only_v6).map_err(|error| {
+            io::Error::new(error.kind(), format!("绑定监听地址 {addr} 失败: {error}"))
+        })?;
+        let local_addr = listener.local_addr().unwrap_or(addr);
+        bound.push((local_addr, listener));
+    }
+    Ok(bound)
+}
+
+fn create_tcp_listener(
+    addr: std::net::SocketAddr,
+    only_v6: bool,
+) -> io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        if only_v6 {
+            socket.set_only_v6(true)?;
+        } else {
+            #[cfg(windows)]
+            let _ = socket.set_only_v6(false);
+        }
+    }
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    Ok(socket.into())
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::bind_tcp_listeners;
+    use crate::config::ListenAddress;
+    use actix_web::{App, HttpResponse, HttpServer, web};
+
+    #[actix_web::test]
+    async fn http_server_binds_and_serves_multiple_addresses() {
+        let listeners = vec![
+            ListenAddress {
+                host: "127.0.0.1".into(),
+                port: 0,
+            },
+            ListenAddress {
+                host: "127.0.0.2".into(),
+                port: 0,
+            },
+        ];
+        let bound = bind_tcp_listeners(&listeners, false).unwrap();
+        assert_eq!(bound.len(), 2);
+
+        let mut server = HttpServer::new(|| {
+            App::new().route(
+                "/ping",
+                web::get().to(|| async { HttpResponse::Ok().body("pong") }),
+            )
+        })
+        .workers(1);
+        let mut urls = Vec::with_capacity(bound.len());
+        for (addr, tcp_listener) in bound {
+            urls.push(format!("http://{addr}/ping"));
+            server = server.listen(tcp_listener).unwrap();
+        }
+        let running = server.run();
+        let handle = running.handle();
+        let server_task = tokio::spawn(running);
+
+        let client = reqwest::Client::new();
+        for url in urls {
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), "pong");
+        }
+
+        handle.stop(false).await;
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn plaintext_binding_never_resolves_hostnames() {
+        let listeners = vec![ListenAddress {
+            host: "localhost".into(),
+            port: 0,
+        }];
+        assert!(bind_tcp_listeners(&listeners, false).is_err());
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_wildcards_can_share_the_same_port() {
+        // Reserve an ephemeral IPv4 port first, then release it to test dual-bind.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        // Skip if IPv6 is disabled on the host.
+        if std::net::TcpListener::bind(("::1", 0)).is_err() {
+            return;
+        }
+        let listeners = vec![
+            ListenAddress {
+                host: "0.0.0.0".into(),
+                port,
+            },
+            ListenAddress {
+                host: "::".into(),
+                port,
+            },
+        ];
+        let bound = bind_tcp_listeners(&listeners, true).unwrap();
+        assert_eq!(bound.len(), 2);
+        assert!(
+            bound
+                .iter()
+                .any(|(addr, _)| addr.is_ipv4() && addr.port() == port)
+        );
+        assert!(
+            bound
+                .iter()
+                .any(|(addr, _)| addr.is_ipv6() && addr.port() == port)
+        );
+    }
 }

@@ -665,6 +665,7 @@ mod tests {
                 .app_data(web::Data::new(pool.clone()))
                 .app_data(web::Data::new(crate::config::ServerConfig {
                     host: "127.0.0.1".into(),
+                    hosts: Vec::new(),
                     port: 0,
                     encrypt_key: key,
                     max_body_size: crate::config::default_max_body_size(),

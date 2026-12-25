@@ -135,11 +135,18 @@ pub async fn get_server_config_h(
         }));
     }
 
+    let host = server_config.display_host();
+    let listeners: Vec<String> = server_config
+        .listen_addresses()
+        .map(|items| items.into_iter().map(|item| item.to_string()).collect())
+        .unwrap_or_else(|_| vec![format!("{}:{}", server_config.host, server_config.port)]);
+
     HttpResponse::Ok().json(json!({
         "success": true,
         "data": {
-            "host": server_config.host.as_str(),
-            "port": server_config.port
+            "host": host,
+            "port": server_config.port,
+            "listeners": listeners
         }
     }))
 }
@@ -562,6 +569,7 @@ mod tests {
     fn test_server_config() -> ServerConfig {
         ServerConfig {
             host: "127.0.0.1".to_owned(),
+            hosts: Vec::new(),
             port: 9443,
             encrypt_key: "test".to_owned(),
             max_body_size: 1024,
@@ -599,7 +607,42 @@ mod tests {
             body,
             json!({
                 "success": true,
-                "data": { "host": "127.0.0.1", "port": 9443 }
+                "data": {
+                    "host": "127.0.0.1",
+                    "port": 9443,
+                    "listeners": ["127.0.0.1:9443"]
+                }
+            })
+        );
+    }
+
+    #[actix_web::test]
+    async fn server_config_reports_multiple_listeners_for_admin() {
+        let mut config = test_server_config();
+        config.hosts = vec!["127.0.0.1".to_owned(), "[::1]:9999".to_owned()];
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(config))
+                .service(get_server_config_h),
+        )
+        .await;
+        let request = actix_test::TestRequest::get()
+            .uri("/api/config/server")
+            .to_request();
+        request.extensions_mut().insert(test_user(1));
+
+        let response = actix_test::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = actix_test::read_body_json(response).await;
+        assert_eq!(
+            body,
+            json!({
+                "success": true,
+                "data": {
+                    "host": "127.0.0.1:9443, [::1]:9999",
+                    "port": 9443,
+                    "listeners": ["127.0.0.1:9443", "[::1]:9999"]
+                }
             })
         );
     }

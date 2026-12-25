@@ -1051,6 +1051,7 @@ fn credential_envelopes_reuse_authenticated_encryption_and_never_serialize_plain
 pub(super) fn server_config() -> crate::config::ServerConfig {
     crate::config::ServerConfig {
         host: "127.0.0.1".into(),
+        hosts: Vec::new(),
         port: 0,
         encrypt_key: encryption_key(),
         max_body_size: 128 * 1024,

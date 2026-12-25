@@ -115,6 +115,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(crate::config::ServerConfig {
                 host: "127.0.0.1".into(),
+                hosts: Vec::new(),
                 port: 0,
                 encrypt_key: key.clone(),
                 max_body_size: 1024 * 1024,
@@ -993,6 +994,7 @@ async fn scim_v2_provisioning_allowlist_and_admin_protection() {
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(crate::config::ServerConfig {
                 host: "127.0.0.1".into(),
+                hosts: Vec::new(),
                 port: 0,
                 encrypt_key: key.clone(),
                 max_body_size: 1024 * 1024,

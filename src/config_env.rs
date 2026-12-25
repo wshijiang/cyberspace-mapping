@@ -15,7 +15,7 @@ const OPTIONAL_DEPLOYMENT_STRING_FIELDS: &[&str] = &[
     "frontend.web_origin",
 ];
 
-const OPTIONAL_DEPLOYMENT_ARRAY_FIELDS: &[&str] = &["frontend.allowed_origins"];
+const OPTIONAL_DEPLOYMENT_ARRAY_FIELDS: &[&str] = &["frontend.allowed_origins", "server.hosts"];
 
 fn invalid(field: &str, message: &str) -> io::Error {
     io::Error::new(

@@ -279,7 +279,6 @@ pub fn inspect_server(raw: &Value) -> ConfigCheck {
         "report_mail": crate::reports::mail_config::ReportMailConfig::default(),
     });
     let mut required = vec![
-        "server.host",
         "server.port",
         "server.encrypt_key",
         "log.directory",
@@ -302,6 +301,12 @@ pub fn inspect_server(raw: &Value) -> ConfigCheck {
         "pwd_hash.p",
         "security.scanner_token_pepper",
     ];
+    let has_server_hosts = lookup(raw, "server.hosts")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if !has_server_hosts {
+        required.insert(0, "server.host");
+    }
     if lookup(raw, "tls.enabled").and_then(Value::as_bool) != Some(false) {
         required.extend(["tls.certificate_chain_file", "tls.private_key_file"]);
     }

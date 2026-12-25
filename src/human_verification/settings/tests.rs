@@ -212,6 +212,7 @@ async fn web_configuration_lifecycle_is_atomic_private_and_authoritative() {
             .app_data(web::Data::new(pool.clone()))
             .app_data(web::Data::new(crate::config::ServerConfig {
                 host: "127.0.0.1".into(),
+                hosts: Vec::new(),
                 port: 9999,
                 encrypt_key: encoded_key(),
                 max_body_size: 1024 * 1024,
