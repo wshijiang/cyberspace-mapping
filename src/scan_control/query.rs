@@ -184,7 +184,7 @@ pub async fn get_task_item(
         Permission::Administrator(_id) => {
             if let Some(st) = start_id {
                 c.query(
-                    "SELECT scan_task.*, CASE WHEN task_kind = 'dns' THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
+                    "SELECT scan_task.*, CASE WHEN task_kind IN ('dns', 'domain_probe') THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
                      WHERE id <= $1 AND ($2::boolean OR task_source NOT IN ('automatic', 'import', 'monitor')) \
                      ORDER BY id DESC LIMIT $3;",
                     &[&st, &include_system, &s_count],
@@ -192,7 +192,7 @@ pub async fn get_task_item(
                 .await?
             } else {
                 c.query(
-                    "SELECT scan_task.*, CASE WHEN task_kind = 'dns' THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
+                    "SELECT scan_task.*, CASE WHEN task_kind IN ('dns', 'domain_probe') THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
                      WHERE $1::boolean OR task_source <> 'automatic' ORDER BY id DESC LIMIT $2;",
                     &[&include_system, &s_count],
                 )
@@ -202,14 +202,14 @@ pub async fn get_task_item(
         Permission::Users(u_id) => {
             if let Some(st) = start_id {
                 c.query(
-                    "SELECT scan_task.*, CASE WHEN task_kind = 'dns' THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
+                    "SELECT scan_task.*, CASE WHEN task_kind IN ('dns', 'domain_probe') THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
                      WHERE user_id = $1 AND id <= $2 AND ($3::boolean OR task_source NOT IN ('automatic', 'import', 'monitor')) \
                      ORDER BY id DESC LIMIT $4;",
                     &[&u_id, &st, &include_system, &s_count]
                 ).await?
             } else {
                 c.query(
-                    "SELECT scan_task.*, CASE WHEN task_kind = 'dns' THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
+                    "SELECT scan_task.*, CASE WHEN task_kind IN ('dns', 'domain_probe') THEN dns_targets ELSE task_target::TEXT[] END AS display_targets, COUNT(*) OVER() AS total_count FROM scan_task \
                      WHERE user_id = $1 AND ($2::boolean OR task_source NOT IN ('automatic', 'import', 'monitor')) \
                      ORDER BY id DESC LIMIT $3;",
                     &[&u_id, &include_system, &s_count],
@@ -284,7 +284,7 @@ pub async fn get_filtered_task_page(
     let (page_filter, mut page_params) = task_list_filter(filters, &owner_id, true);
     page_params.push(&fetch_limit);
     let page_sql = format!(
-        "SELECT t.*, s.name AS scanner_name, CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::TEXT[] END AS display_targets \
+        "SELECT t.*, s.name AS scanner_name, CASE WHEN t.task_kind IN ('dns', 'domain_probe') THEN t.dns_targets ELSE t.task_target::TEXT[] END AS display_targets \
          FROM scan_task t LEFT JOIN scanner_info s ON s.scanner_id = t.assigned_scanner_id{page_filter} \
          ORDER BY t.id DESC LIMIT ${}",
         page_params.len()

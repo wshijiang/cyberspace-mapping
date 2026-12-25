@@ -273,6 +273,52 @@ pub(crate) async fn get_asset_port_history(
 /// Serve the stored favicon bytes for an endpoint. Reads only Elasticsearch
 /// storage (no outbound fetch to the target); the browser never hotlinks the
 /// scanned host. Missing icons return 404 so the UI can hide the image.
+#[derive(Deserialize)]
+pub(crate) struct DomainFaviconQuery {
+    pub(crate) icon_md5: String,
+}
+
+#[get("/api/assets/domain-favicon")]
+pub(crate) async fn get_domain_favicon(
+    req: HttpRequest,
+    elasticsearch: web::Data<ElasticsearchService>,
+    query: web::Query<DomainFaviconQuery>,
+    _user: UserBaseI,
+) -> impl Responder {
+    let md5 = query.icon_md5.trim().to_ascii_lowercase();
+    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return bad_request("icon_md5 必须是 32 位十六进制字符串");
+    }
+    let stored = match elasticsearch.get_domain_favicon(&md5).await {
+        Ok(Some(fav)) => fav,
+        Ok(None) => return HttpResponse::NotFound().finish(),
+        Err(error) => {
+            error_logs(&req, "DomainFaviconElasticsearchError", &error);
+            return HttpResponse::ServiceUnavailable().finish();
+        }
+    };
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&stored.data_base64) else {
+        return HttpResponse::NotFound().finish();
+    };
+    if bytes.is_empty() {
+        return HttpResponse::NotFound().finish();
+    }
+    let ct = if stored.content_type.trim().is_empty() {
+        "image/x-icon"
+    } else {
+        stored.content_type.as_str()
+    };
+    HttpResponse::Ok()
+        .insert_header((actix_web::http::header::CONTENT_TYPE, ct))
+        .insert_header((
+            actix_web::http::header::CACHE_CONTROL,
+            "public, max-age=86400, immutable",
+        ))
+        .insert_header((actix_web::http::header::ETAG, format!("\"{md5}\"")))
+        .body(bytes)
+}
+
 #[get("/api/assets/favicon")]
 pub(crate) async fn get_asset_favicon(
     req: HttpRequest,

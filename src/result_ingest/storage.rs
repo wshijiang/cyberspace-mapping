@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::elasticsearch::{ElasticsearchService, ScanBatchContext, scan_batch_payload_checksum};
 use crate::maxmind::MaxMindState;
 
-use super::dns::save_dns_scanner_results;
+use super::dns::{save_dns_scanner_results, save_dns_scanner_results_with_domain_probe};
 use super::model::*;
 use super::validation::*;
 use crate::clock::get_unix_epoch_ms;
@@ -89,11 +89,37 @@ pub async fn save_scanner_results(
     token: &str,
     token_pepper: &str,
 ) -> Result<usize, SaveScannerResultsError> {
-    save_results(
+    let default_domain_probe = crate::domain_probe::DomainProbeConfig::default();
+    save_scanner_results_with_domain_probe(
         pool,
         maxmind,
         elasticsearch,
         dns_follow_up,
+        &default_domain_probe,
+        upload,
+        token,
+        token_pepper,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn save_scanner_results_with_domain_probe(
+    pool: &deadpool_postgres::Pool,
+    maxmind: &MaxMindState,
+    elasticsearch: &ElasticsearchService,
+    dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    domain_probe: &crate::domain_probe::DomainProbeConfig,
+    upload: &ScannerResultUpload,
+    token: &str,
+    token_pepper: &str,
+) -> Result<usize, SaveScannerResultsError> {
+    save_results_inner_entry(
+        pool,
+        maxmind,
+        elasticsearch,
+        dns_follow_up,
+        domain_probe,
         upload,
         token,
         token_pepper,
@@ -108,6 +134,33 @@ pub(crate) async fn save_results(
     maxmind: &MaxMindState,
     elasticsearch: &ElasticsearchService,
     dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    upload: &ScannerResultUpload,
+    token: &str,
+    token_pepper: &str,
+    origin: ResultOrigin,
+) -> Result<usize, SaveScannerResultsError> {
+    let default_domain_probe = crate::domain_probe::DomainProbeConfig::default();
+    save_results_inner_entry(
+        pool,
+        maxmind,
+        elasticsearch,
+        dns_follow_up,
+        &default_domain_probe,
+        upload,
+        token,
+        token_pepper,
+        origin,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_results_inner_entry(
+    pool: &deadpool_postgres::Pool,
+    maxmind: &MaxMindState,
+    elasticsearch: &ElasticsearchService,
+    dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    domain_probe: &crate::domain_probe::DomainProbeConfig,
     upload: &ScannerResultUpload,
     token: &str,
     token_pepper: &str,
@@ -133,6 +186,7 @@ pub(crate) async fn save_results(
             maxmind,
             elasticsearch,
             dns_follow_up,
+            domain_probe,
             upload,
             token,
             token_pepper,
@@ -285,12 +339,13 @@ async fn save_scanner_results_inner(
     maxmind: &MaxMindState,
     elasticsearch: &ElasticsearchService,
     dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    domain_probe: &crate::domain_probe::DomainProbeConfig,
     upload: &ScannerResultUpload,
     token: &str,
     token_pepper: &str,
     origin: ResultOrigin,
 ) -> Result<usize, SaveScannerResultsError> {
-    let is_typed = matches!(upload.protocol_version, 2 | 3);
+    let is_typed = matches!(upload.protocol_version, 2..=4);
     if upload.protocol_version != 1 && !is_typed {
         return Err(SaveScannerResultsError::UnsupportedProtocolVersion {
             received: upload.protocol_version,
@@ -316,7 +371,7 @@ async fn save_scanner_results_inner(
     if !is_typed && !upload.observations.is_empty() {
         return Err(SaveScannerResultsError::InvalidBatchEnvelope {
             protocol_version: upload.protocol_version,
-            reason: "typed observations require protocol_version 2 or 3",
+            reason: "typed observations require protocol_version 2, 3 or 4",
         });
     }
     if upload.protocol_version == 2
@@ -329,6 +384,27 @@ async fn save_scanner_results_inner(
             protocol_version: upload.protocol_version,
             reason: "vulnerability observations require protocol_version 3",
         });
+    }
+    let has_domain_endpoints = upload
+        .observations
+        .iter()
+        .any(|item| matches!(item, ScannerObservation::DomainEndpoint { .. }));
+    if has_domain_endpoints && upload.protocol_version < 4 {
+        return Err(SaveScannerResultsError::InvalidBatchEnvelope {
+            protocol_version: upload.protocol_version,
+            reason: "domain_endpoint observations require protocol_version 4",
+        });
+    }
+    if has_domain_endpoints {
+        return super::domain_probe::save_domain_probe_results(
+            pool,
+            maxmind,
+            elasticsearch,
+            upload,
+            token,
+            token_pepper,
+        )
+        .await;
     }
 
     let mut regular_upload = upload.clone();
@@ -345,25 +421,35 @@ async fn save_scanner_results_inner(
         let client = db::acquire_write_connection(pool, "classify_scan_profile")
             .await
             .map_err(scanner_result_database_error)?;
-        let dns_only = client
+        let stored_profile = client
             .query_opt(
                 "SELECT scan_profile FROM scan_task WHERE task_id = $1;",
                 &[&upload.task_id.to_string()],
             )
             .await
             .map_err(scanner_result_database_error)?
-            .is_some_and(|row| {
-                matches!(
-                    row.get::<_, String>("scan_profile").as_str(),
-                    "dns_records" | "dns_enum" | "dns_cdn_probe"
-                )
-            });
+            .map(|row| row.get::<_, String>("scan_profile"));
         drop(client);
+        if stored_profile.as_deref() == Some("domain_probe") {
+            return super::domain_probe::save_domain_probe_results(
+                pool,
+                maxmind,
+                elasticsearch,
+                upload,
+                token,
+                token_pepper,
+            )
+            .await;
+        }
+        let dns_only = stored_profile
+            .as_deref()
+            .is_some_and(|p| matches!(p, "dns_records" | "dns_enum" | "dns_cdn_probe"));
         if dns_only {
-            return save_dns_scanner_results(
+            return save_dns_scanner_results_with_domain_probe(
                 pool,
                 elasticsearch,
                 dns_follow_up,
+                domain_probe,
                 upload,
                 token,
                 token_pepper,
@@ -684,6 +770,9 @@ async fn save_scanner_results_inner(
             "service": observation.service,
             "banner": observation.banner,
             "title": observation.enrichment.as_ref().and_then(|e| e.title.clone()).or(search_content.title),
+            "http_status_code": search_content.http_status_code,
+            "http_host": search_content.http_host,
+            "tls_sni": search_content.tls_sni,
             "http_body": search_content.http_body,
             "http_body_truncated": search_content.http_body_truncated,
             "tls_mode": search_content.tls_mode,

@@ -105,6 +105,33 @@ pub(crate) async fn save_dns_scanner_results(
     parent_upload_id: Option<Uuid>,
     maxmind: Option<&crate::maxmind::MaxMindState>,
 ) -> Result<usize, SaveScannerResultsError> {
+    let default_probe = crate::domain_probe::DomainProbeConfig::default();
+    save_dns_scanner_results_with_domain_probe(
+        pool,
+        elasticsearch,
+        dns_follow_up,
+        &default_probe,
+        upload,
+        token,
+        token_pepper,
+        parent_upload_id,
+        maxmind,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // request dependencies and upload identity
+pub(crate) async fn save_dns_scanner_results_with_domain_probe(
+    pool: &deadpool_postgres::Pool,
+    elasticsearch: &ElasticsearchService,
+    dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    domain_probe: &crate::domain_probe::DomainProbeConfig,
+    upload: &ScannerResultUpload,
+    token: &str,
+    token_pepper: &str,
+    parent_upload_id: Option<Uuid>,
+    maxmind: Option<&crate::maxmind::MaxMindState>,
+) -> Result<usize, SaveScannerResultsError> {
     if !elasticsearch.enabled() {
         return Err(SaveScannerResultsError::Storage(
             "DNS observations require elasticsearch.enabled=true".into(),
@@ -222,6 +249,11 @@ pub(crate) async fn save_dns_scanner_results(
     let follow_up_enabled = metadata
         .as_ref()
         .and_then(|metadata| metadata.pointer("/dns_follow_up/enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let domain_probe_enabled = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/domain_probe/enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // Managed DNS results feed the bounded domain scheduler after completion.
@@ -417,6 +449,36 @@ pub(crate) async fn save_dns_scanner_results(
         }
     };
     stage.finish(true);
+    // Look up known open Web/TLS ports in ES BEFORE opening the confirm PG
+    // transaction so no PG lock ever crosses Elasticsearch I/O.
+    let known_open_ports = if is_final && domain_probe_enabled && !managed_scan {
+        let mut candidate_ips: Vec<IpAddr> = resolved_dns_answer_ips(&observations);
+        if let Ok(read_conn) = pool.get().await
+            && let Ok(rows) = read_conn
+                .query(
+                    "SELECT DISTINCT host(ip_address) AS ip FROM dns_resolved_binding \
+                     WHERE execution_id = $1 AND ip_address IS NOT NULL;",
+                    &[&execution_db_id],
+                )
+                .await
+        {
+            for row in rows {
+                if let Some(ip) = row
+                    .get::<_, Option<String>>("ip")
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                    && !candidate_ips.contains(&ip)
+                {
+                    candidate_ips.push(ip);
+                }
+            }
+        }
+        elasticsearch
+            .known_open_web_tls_ports(&candidate_ips)
+            .await
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut client = crate::db::acquire_write_connection(pool, "confirm_dns_batch")
         .await
         .map_err(scanner_result_database_error)?;
@@ -484,6 +546,12 @@ pub(crate) async fn save_dns_scanner_results(
         });
     }
     stage.finish(true);
+    // Persist structured per-domain DNS bindings (A/AAAA, CNAME chain, HTTPS/SVCB
+    // hints, and no-A/AAAA domains) so domain_probe has full domain context and
+    // domains without A/AAAA stay recorded without forcing IP scan tasks.
+    persist_dns_resolved_bindings(&transaction, execution_db_id, task_db_id, &observations)
+        .await
+        .map_err(scanner_result_database_error)?;
     if follow_up_enabled || legacy_dns {
         let resolved_ips = resolved_dns_answer_ips(&observations);
         if !resolved_ips.is_empty() {
@@ -579,6 +647,21 @@ pub(crate) async fn save_dns_scanner_results(
                 task_db_id,
                 execution_db_id,
                 maxmind,
+            )
+            .await
+            .map_err(scanner_result_database_error)?;
+            stage.finish(true);
+        }
+        if domain_probe_enabled && !managed_scan {
+            let stage = WriteStage::new("create_domain_probe_follow_up_tasks");
+            create_domain_probe_follow_up_tasks(
+                &transaction,
+                &task,
+                dns_follow_up,
+                domain_probe,
+                task_db_id,
+                execution_db_id,
+                &known_open_ports,
             )
             .await
             .map_err(scanner_result_database_error)?;
@@ -844,6 +927,431 @@ async fn create_dns_follow_up_tasks(
     transaction
         .execute(
             "UPDATE dns_follow_up_generation SET created_task_count = $2 WHERE execution_id = $1;",
+            &[&parent_execution_id, &created_task_count],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn persist_dns_resolved_bindings(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    execution_id: i32,
+    task_id: i32,
+    observations: &[dns::DnsObservation],
+) -> Result<(), tokio_postgres::Error> {
+    #[derive(Default)]
+    struct DomainBatchData {
+        a_ips: BTreeSet<IpAddr>,
+        aaaa_ips: BTreeSet<IpAddr>,
+        svcb_hints: Vec<dns::SvcbHint>,
+        srv_ports: BTreeSet<u16>,
+        has_non_ip_records: bool,
+    }
+    let mut per_domain: BTreeMap<String, DomainBatchData> = BTreeMap::new();
+    for obs in observations
+        .iter()
+        .filter(|obs| obs.response_code.eq_ignore_ascii_case("NOERROR"))
+    {
+        let domain = obs.question.name.to_ascii_lowercase();
+        let entry = per_domain.entry(domain).or_default();
+        for ans in &obs.answers {
+            match ans.record_type.as_str() {
+                "A" => {
+                    if let Ok(ip @ IpAddr::V4(_)) = ans.value.parse::<IpAddr>() {
+                        entry.a_ips.insert(ip);
+                    }
+                }
+                "AAAA" => {
+                    if let Ok(ip @ IpAddr::V6(_)) = ans.value.parse::<IpAddr>() {
+                        entry.aaaa_ips.insert(ip);
+                    }
+                }
+                "HTTPS" | "SVCB" => {
+                    entry.has_non_ip_records = true;
+                    if let Some(hint) = dns::parse_svcb_rdata(&ans.record_type, &ans.value) {
+                        entry.svcb_hints.push(hint);
+                    }
+                }
+                "SRV" => {
+                    entry.has_non_ip_records = true;
+                    if let Some(port) = ans.port.filter(|&p| p > 0) {
+                        entry.srv_ports.insert(port);
+                    }
+                }
+                "CNAME" | "NS" | "MX" | "TXT" | "CAA" | "SOA" => {
+                    entry.has_non_ip_records = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    for (domain, data) in per_domain {
+        let cname_chain = dns::extract_cname_chain(&domain, observations);
+        let mut hints_json: Vec<Value> = data
+            .svcb_hints
+            .iter()
+            .filter_map(|h| serde_json::to_value(h).ok())
+            .collect();
+        for port in &data.srv_ports {
+            hints_json.push(serde_json::json!({"record_type": "SRV", "port": port}));
+        }
+        let svcb_val = Value::Array(hints_json);
+        let mut wrote_ip = false;
+        for (source, ips) in [("dns_a", &data.a_ips), ("dns_aaaa", &data.aaaa_ips)] {
+            for ip in ips {
+                wrote_ip = true;
+                transaction
+                    .execute(
+                        "INSERT INTO dns_resolved_binding \
+                         (execution_id, task_id, domain, ip_address, record_source, cname_chain, svcb_hints) \
+                         VALUES ($1, $2, $3, $4::TEXT::INET, $5, $6, $7) \
+                         ON CONFLICT (execution_id, domain, COALESCE(host(ip_address), ''), record_source) \
+                         DO UPDATE SET cname_chain = CASE WHEN array_length(EXCLUDED.cname_chain, 1) > 0 THEN EXCLUDED.cname_chain ELSE dns_resolved_binding.cname_chain END, \
+                                       svcb_hints = CASE WHEN jsonb_array_length(EXCLUDED.svcb_hints) > 0 THEN EXCLUDED.svcb_hints ELSE dns_resolved_binding.svcb_hints END;",
+                        &[
+                            &execution_id,
+                            &task_id,
+                            &domain,
+                            &ip.to_string(),
+                            &source,
+                            &cname_chain,
+                            &svcb_val,
+                        ],
+                    )
+                    .await?;
+            }
+        }
+        if !wrote_ip && (data.has_non_ip_records || !cname_chain.is_empty()) {
+            transaction
+                .execute(
+                    "INSERT INTO dns_resolved_binding \
+                     (execution_id, task_id, domain, ip_address, record_source, cname_chain, svcb_hints) \
+                     VALUES ($1, $2, $3, NULL, 'dns_no_address', $4, $5) \
+                     ON CONFLICT (execution_id, domain, COALESCE(host(ip_address), ''), record_source) \
+                     DO UPDATE SET cname_chain = CASE WHEN array_length(EXCLUDED.cname_chain, 1) > 0 THEN EXCLUDED.cname_chain ELSE dns_resolved_binding.cname_chain END, \
+                                   svcb_hints = CASE WHEN jsonb_array_length(EXCLUDED.svcb_hints) > 0 THEN EXCLUDED.svcb_hints ELSE dns_resolved_binding.svcb_hints END;",
+                    &[&execution_id, &task_id, &domain, &cname_chain, &svcb_val],
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_domain_probe_follow_up_tasks(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    parent: &Row,
+    dns_follow_up: &dns_follow_up::DnsFollowUpConfig,
+    domain_probe: &crate::domain_probe::DomainProbeConfig,
+    parent_task_id: i32,
+    parent_execution_id: i32,
+    known_open_ports: &std::collections::HashMap<IpAddr, Vec<u16>>,
+) -> Result<(), tokio_postgres::Error> {
+    let metadata: Value = parent.get("generation_metadata");
+    let excluded: bool = transaction
+        .query_one(
+            "SELECT NOT dns_scan_task_enabled(t) FROM scan_task t WHERE id=$1",
+            &[&parent_task_id],
+        )
+        .await?
+        .get(0);
+    if excluded || !domain_probe.enabled {
+        transaction
+            .execute(
+                "INSERT INTO domain_probe_generation (execution_id, status, eligible_target_count, created_task_count) \
+                 VALUES ($1, 'blocked_policy', 0, 0) ON CONFLICT (execution_id) DO NOTHING;",
+                &[&parent_execution_id],
+            )
+            .await?;
+        return Ok(());
+    }
+    let Some(probe_meta) = metadata.get("domain_probe") else {
+        return Ok(());
+    };
+    if probe_meta.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let user_id: i32 = parent.get("user_id");
+    match crate::access::ensure_scan_authorized(transaction, user_id, None).await {
+        Ok(()) => {}
+        Err(crate::access::UpdateError::Database(error)) => return Err(error),
+        Err(_) => {
+            transaction
+                .execute(
+                    "INSERT INTO domain_probe_generation (execution_id, status, eligible_target_count, created_task_count) \
+                     VALUES ($1, 'blocked_policy', 0, 0) ON CONFLICT (execution_id) DO NOTHING;",
+                    &[&parent_execution_id],
+                )
+                .await?;
+            return Ok(());
+        }
+    }
+
+    let rows = transaction
+        .query(
+            "SELECT domain, host(ip_address) AS ip, record_source, cname_chain, svcb_hints \
+             FROM dns_resolved_binding WHERE execution_id = $1 ORDER BY domain, id;",
+            &[&parent_execution_id],
+        )
+        .await?;
+
+    #[derive(Default)]
+    struct DomainAggregate {
+        v4: Vec<IpAddr>,
+        v6: Vec<IpAddr>,
+        hint_v4: Vec<IpAddr>,
+        hint_v6: Vec<IpAddr>,
+        cname_chain: Vec<String>,
+        hint_ports: BTreeSet<u16>,
+    }
+
+    let mut by_domain: BTreeMap<String, DomainAggregate> = BTreeMap::new();
+    for row in rows {
+        let domain: String = row.get("domain");
+        if !dns_follow_up.allows_domain(&domain) {
+            continue;
+        }
+        let agg = by_domain.entry(domain).or_default();
+        if let Some(ip_str) = row.get::<_, Option<String>>("ip")
+            && let Ok(ip) = ip_str.parse::<IpAddr>()
+            && domain_probe.allows_ip(ip, dns_follow_up)
+        {
+            match ip {
+                IpAddr::V4(_) if !agg.v4.contains(&ip) => agg.v4.push(ip),
+                IpAddr::V6(_) if !agg.v6.contains(&ip) => agg.v6.push(ip),
+                _ => {}
+            }
+        }
+        let chain: Vec<String> = row.get("cname_chain");
+        if agg.cname_chain.is_empty() && !chain.is_empty() {
+            agg.cname_chain = chain;
+        }
+        let hints: Value = row.get("svcb_hints");
+        if let Some(arr) = hints.as_array() {
+            for hint in arr {
+                if let Some(port) = hint
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                {
+                    agg.hint_ports.insert(port);
+                }
+                if domain_probe.use_svcb_ip_hints {
+                    for key in ["ipv4hints", "ipv6hints"] {
+                        if let Some(ips) = hint.get(key).and_then(Value::as_array) {
+                            for raw in ips.iter().filter_map(Value::as_str) {
+                                if let Ok(ip) = raw.parse::<IpAddr>()
+                                    && domain_probe.allows_ip(ip, dns_follow_up)
+                                {
+                                    match ip {
+                                        IpAddr::V4(_) if !agg.hint_v4.contains(&ip) => {
+                                            agg.hint_v4.push(ip)
+                                        }
+                                        IpAddr::V6(_) if !agg.hint_v6.contains(&ip) => {
+                                            agg.hint_v6.push(ip)
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let requested_ports = probe_meta.get("ports").and_then(Value::as_str);
+    let web_content_enabled = probe_meta
+        .get("web_content_enabled")
+        .and_then(Value::as_bool);
+    let cdn_matcher = crate::cdn::active_matcher();
+    let max_primary = usize::from(domain_probe.max_ips_per_family.max(1));
+    let max_fallbacks = usize::from(domain_probe.max_fallback_ips);
+
+    let mut targets_by_family: BTreeMap<&'static str, Vec<crate::domain_probe::DomainProbeTarget>> =
+        BTreeMap::new();
+    for (domain, agg) in by_domain {
+        let hint_ports: Vec<u16> = agg.hint_ports.into_iter().collect();
+        for (family, ips, source) in [
+            (
+                "ipv4",
+                if !agg.v4.is_empty() {
+                    agg.v4
+                } else {
+                    agg.hint_v4
+                },
+                "dns_a",
+            ),
+            (
+                "ipv6",
+                if !agg.v6.is_empty() {
+                    agg.v6
+                } else {
+                    agg.hint_v6
+                },
+                "dns_aaaa",
+            ),
+        ] {
+            if ips.is_empty() {
+                continue;
+            }
+            let primary_count = ips.len().min(max_primary);
+            for primary_idx in 0..primary_count {
+                let primary_ip = ips[primary_idx];
+                let fallbacks: Vec<String> = if primary_idx == 0 {
+                    ips.iter()
+                        .skip(primary_count)
+                        .take(max_fallbacks)
+                        .map(ToString::to_string)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let open_ports = known_open_ports
+                    .get(&primary_ip)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let ports = domain_probe.resolve_ports_for_ip(
+                    primary_ip,
+                    requested_ports,
+                    &hint_ports,
+                    open_ports,
+                    dns_follow_up,
+                    &cdn_matcher,
+                );
+                if ports.is_empty() {
+                    continue;
+                }
+                targets_by_family.entry(family).or_default().push(
+                    crate::domain_probe::DomainProbeTarget {
+                        domain: domain.clone(),
+                        ip: primary_ip.to_string(),
+                        fallback_ips: fallbacks,
+                        ports,
+                        schemes: Vec::new(),
+                        sni: Some(domain.clone()),
+                        cname_chain: agg.cname_chain.clone(),
+                        source: Some(source.to_owned()),
+                    },
+                );
+            }
+        }
+    }
+
+    let eligible_count: usize = targets_by_family.values().map(Vec::len).sum();
+    if eligible_count == 0 {
+        transaction
+            .execute(
+                "INSERT INTO domain_probe_generation (execution_id, status, eligible_target_count, created_task_count) \
+                 VALUES ($1, 'no_eligible_target', 0, 0) ON CONFLICT (execution_id) DO NOTHING;",
+                &[&parent_execution_id],
+            )
+            .await?;
+        return Ok(());
+    }
+    let claimed = transaction
+        .execute(
+            "INSERT INTO domain_probe_generation (execution_id, status, eligible_target_count, created_task_count) \
+             VALUES ($1, 'succeeded', $2, 0) ON CONFLICT (execution_id) DO NOTHING;",
+            &[&parent_execution_id, &(eligible_count as i32)],
+        )
+        .await?;
+    if claimed == 0 {
+        return Ok(());
+    }
+
+    let level: i32 = parent.get("task_level");
+    let parent_public_execution_id: String = parent.get("public_execution_id");
+    let group_id = Uuid::parse_str(&parent_public_execution_id).ok();
+    let chunk_limit = usize::from(domain_probe.max_targets_per_task.max(1));
+    let mut created_task_count = 0_i32;
+
+    for (family, family_targets) in targets_by_family {
+        for (chunk_index, chunk) in family_targets.chunks(chunk_limit).enumerate() {
+            let task_id = Uuid::now_v7().to_string();
+            let unique_ips: Vec<String> = chunk
+                .iter()
+                .flat_map(|t| std::iter::once(t.ip.clone()).chain(t.fallback_ips.iter().cloned()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let unique_domains: Vec<String> = chunk
+                .iter()
+                .map(|t| t.domain.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let unique_ports: Vec<String> = chunk
+                .iter()
+                .flat_map(|t| t.ports.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|p| p.to_string())
+                .collect();
+            let port_summary = unique_ports.join(",");
+            let scan_plan =
+                crate::domain_probe::build_domain_probe_plan(chunk, web_content_enabled);
+            let child_metadata = serde_json::json!({
+                "domain_probe": {
+                    "parent_task_id": parent_task_id,
+                    "parent_execution_id": parent_public_execution_id,
+                    "parent_execution_db_id": parent_execution_id,
+                    "source": "dns_domain_probe",
+                }
+            });
+            let task_pk: i32 = transaction
+                .query_one(
+                    "INSERT INTO scan_task (user_id, task_id, task_initiator, task_target, dns_targets, \
+                     task_port, task_level, remarks, dispatch_mode, task_source, task_kind, \
+                     generation_strategy, generation_key, generation_metadata, address_family, \
+                     scan_profile, scan_plan) \
+                     VALUES ($1, $2, 'system', ARRAY(SELECT value::INET FROM UNNEST($3::TEXT[]) AS value), \
+                     $4, $5, $6, 'DNS 解析自动生成域名直连探测任务', 'automatic', 'dns_follow_up', \
+                     'domain_probe', 'dns_domain_probe', $7, $8, $9, 'domain_probe', $10) \
+                     RETURNING id;",
+                    &[
+                        &user_id,
+                        &task_id,
+                        &unique_ips,
+                        &unique_domains,
+                        &port_summary,
+                        &level,
+                        &format!("domain_probe:{parent_public_execution_id}:{family}:{chunk_index}"),
+                        &child_metadata,
+                        &family,
+                        &scan_plan,
+                    ],
+                )
+                .await?
+                .get("id");
+            transaction
+                .execute(
+                    "UPDATE scan_task SET task_group_id = $2 WHERE id = $1;",
+                    &[&task_pk, &group_id],
+                )
+                .await?;
+            transaction
+                .execute(
+                    "INSERT INTO scan_task_execution (execution_id, task_id, requested_scanner_id) VALUES ($1, $2, NULL);",
+                    &[&Uuid::now_v7().to_string(), &task_pk],
+                )
+                .await?;
+            transaction
+                .execute(
+                    "INSERT INTO scan_task_lineage (parent_task_id, parent_execution_id, child_task_id, source_addresses) \
+                     VALUES ($1, $2, $3, ARRAY(SELECT value::INET FROM UNNEST($4::TEXT[]) AS value));",
+                    &[&parent_task_id, &parent_execution_id, &task_pk, &unique_ips],
+                )
+                .await?;
+            created_task_count += 1;
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE domain_probe_generation SET created_task_count = $2 WHERE execution_id = $1;",
             &[&parent_execution_id, &created_task_count],
         )
         .await?;

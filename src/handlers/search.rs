@@ -51,6 +51,8 @@ pub struct PortSearchQuery {
 pub struct AdvancedSearchRequest {
     pub query: String,
     #[serde(default)]
+    pub asset_type: Option<String>,
+    #[serde(default)]
     pub generate_if_needed: bool,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -305,6 +307,81 @@ pub async fn search_v2(
         Ok(value) => value,
         Err(message) => return bad_request(message),
     };
+    let asset_type = payload
+        .asset_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ip")
+        .to_ascii_lowercase();
+    if !matches!(asset_type.as_str(), "ip" | "domain_endpoint") {
+        return bad_request("asset_type 仅支持 ip 或 domain_endpoint");
+    }
+    if asset_type == "domain_endpoint" {
+        if let Err(response) = ensure_query_permissions(&req, &user, query) {
+            return response;
+        }
+        let filter = match compile_domain_endpoint_search_filter(query) {
+            Ok(filter) => filter,
+            Err(response) => return response,
+        };
+        if !elasticsearch.enabled() {
+            return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                "success": false,
+                "message": "domain_endpoint 搜索需要启用 Elasticsearch"
+            }));
+        }
+        let started = std::time::Instant::now();
+        let role = search_scope_role(&req, &user);
+        let (scope_type, scope_id) = if role == 1 {
+            ("global", 0)
+        } else {
+            ("user", user.id)
+        };
+        match elasticsearch
+            .search_domain_endpoints(scope_type, scope_id, filter, limit, offset, sort)
+            .await
+        {
+            Ok(result) => {
+                let dns_clue = if result.total == 0 && offset == 0 {
+                    if let Some(target) = crate::handlers::search_dsl::extract_search_target(query)
+                        && target.kind == "domain"
+                    {
+                        elasticsearch
+                            .domain_dns_clue(&target.key, scope_type, scope_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                return HttpResponse::Ok().json(serde_json::json!({
+                    "query_type": "domain_endpoint",
+                    "asset_type": "domain_endpoint",
+                    "query": query,
+                    "items": result.items,
+                    "total": result.total,
+                    "limit": limit,
+                    "offset": offset,
+                    "sort_field": sort.field_name(),
+                    "sort_order": sort.order_name(),
+                    "took_ms": started.elapsed().as_millis() as i64,
+                    "es_took_ms": result.es_took_ms as i64,
+                    "dns_clue": dns_clue,
+                }));
+            }
+            Err(error) => {
+                crate::logs::write::error_logs(&req, "DomainEndpointSearchError", &error);
+                return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                    "success": false,
+                    "message": "域名端点搜索暂时不可用"
+                }));
+            }
+        }
+    }
     let filter = match compile_search_filter(query) {
         Ok(filter) => filter,
         Err(response) => return response,
@@ -335,6 +412,36 @@ pub async fn search_v2(
         Some(query.to_owned()),
     )
     .await
+}
+
+#[allow(clippy::result_large_err)]
+fn compile_domain_endpoint_search_filter(query: &str) -> Result<serde_json::Value, HttpResponse> {
+    if query.is_empty() {
+        return Ok(serde_json::json!({"match_all": {}}));
+    }
+    match crate::handlers::search_dsl::parse_and_compile_domain_endpoint_elasticsearch(query) {
+        Ok(ElasticsearchCompilation::Supported(filter)
+        | ElasticsearchCompilation::RequiresElasticsearch(filter)) => Ok(filter),
+        Ok(ElasticsearchCompilation::Unsupported) => Err(HttpResponse::UnprocessableEntity().json(
+            serde_json::json!({"code": "SEARCH_ES_UNSUPPORTED", "message": "该查询暂不支持域名端点读路径"}),
+        )),
+        Err(error_value) => {
+            let utf16_offset = |byte_offset: usize| {
+                query
+                    .get(..byte_offset)
+                    .map(|value| value.encode_utf16().count())
+                    .unwrap_or_else(|| query.encode_utf16().count())
+            };
+            Err(HttpResponse::UnprocessableEntity().json(serde_json::json!({
+                "code": "SEARCH_SYNTAX_ERROR",
+                "message": error_value.message,
+                "span": {
+                    "start": utf16_offset(error_value.start),
+                    "end": utf16_offset(error_value.end),
+                },
+            })))
+        }
+    }
 }
 
 #[allow(clippy::result_large_err)]

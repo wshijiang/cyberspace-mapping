@@ -233,6 +233,15 @@ pub struct ServiceProbeOptions {
     pub tls_ca_pem: Option<String>,
 }
 impl ServiceProbeOptions {
+    pub fn normalized(&self) -> Self {
+        let mut out = self.clone();
+        out.server_name = out.server_name.as_deref().and_then(|s| {
+            let trimmed = s.trim().trim_end_matches('.').to_ascii_lowercase();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        out
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.mqtt_version.is_some_and(|v| !matches!(v, 4 | 5)) {
             return Err("MQTT protocol version must be 4 (3.1.1) or 5");
@@ -275,6 +284,7 @@ pub fn build_service_scan_plan_with_options(
     services: &[String],
     options: &ServiceProbeOptions,
 ) -> Result<Value, &'static str> {
+    let options = options.normalized();
     options.validate()?;
     let automatic_tcp = services.is_empty()
         && matches!(
@@ -327,7 +337,7 @@ pub fn build_service_scan_plan_with_options(
         return Err("MQTT version requires MQTT selection");
     }
     let mut plan = build_service_scan_plan(profile, services)?;
-    if *options != ServiceProbeOptions::default() {
+    if options != ServiceProbeOptions::default() {
         plan["service_probe_options"] = serde_json::json!(options);
     }
     Ok(plan)

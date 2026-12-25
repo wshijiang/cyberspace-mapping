@@ -79,6 +79,23 @@ pub enum ScannerObservation {
         #[serde(default)]
         observed_at: Option<i64>,
     },
+    DomainEndpoint {
+        domain: String,
+        #[serde(default)]
+        sni: Option<String>,
+        scheme: String,
+        ip: String,
+        port: u16,
+        protocol: String,
+        service: Option<String>,
+        #[serde(default)]
+        http_status_code: Option<u16>,
+        banner: Option<String>,
+        source: String,
+        data: Option<Value>,
+        #[serde(default)]
+        observed_at: Option<i64>,
+    },
 }
 
 #[derive(Clone, Deserialize)]

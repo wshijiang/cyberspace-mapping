@@ -16,7 +16,6 @@ use crate::system_maintenance::{
 };
 use crate::{
     result_ingest::model::SaveScannerResultsError, result_ingest::model::ScannerResultUpload,
-    result_ingest::storage::save_scanner_results,
 };
 use crate::{
     scan_control::creation::CreateTask, scan_control::creation::STask,
@@ -55,6 +54,9 @@ fn log_scanner_result_error(
             crate::result_ingest::model::ScannerObservation::Dns { .. } => dns_count += 1,
             crate::result_ingest::model::ScannerObservation::Vulnerability { .. } => {
                 vulnerability_count += 1
+            }
+            crate::result_ingest::model::ScannerObservation::DomainEndpoint { .. } => {
+                service_count += 1
             }
         }
     }
@@ -144,6 +146,12 @@ struct CreateDnsTask {
     /// follow-up tasks (the DNS parent itself never fetches web content).
     #[serde(default)]
     web_content_enabled: Option<bool>,
+    /// Enable direct SNI+Host `domain_probe` child task generation after DNS resolution.
+    #[serde(default)]
+    domain_probe_enabled: bool,
+    /// Optional explicit port expression for `domain_probe` child tasks (e.g. "80,443,8443").
+    #[serde(default)]
+    domain_probe_ports: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -243,6 +251,7 @@ pub(crate) const DNS_TASK_ADDRESS_FAMILY: &str = "ipv4";
 struct ResolvedDnsScanRequest {
     task_profile: String,
     follow_up_profile: Option<String>,
+    domain_probe: bool,
 }
 
 fn resolve_dns_scan_request(
@@ -252,6 +261,16 @@ fn resolve_dns_scan_request(
 ) -> Result<ResolvedDnsScanRequest, &'static str> {
     use crate::scan_control::profiles;
     match scan_profile {
+        "domain_probe" => {
+            if legacy_follow_up_enabled {
+                return Err("follow_up_port_scan must not be combined with domain_probe");
+            }
+            Ok(ResolvedDnsScanRequest {
+                task_profile: profiles::DNS_PARENT_PROFILE.into(),
+                follow_up_profile: None,
+                domain_probe: true,
+            })
+        }
         "dns_records" if legacy_follow_up_enabled => {
             let follow_up = profiles::ip_profile_alias(legacy_follow_up_profile)
                 .unwrap_or(legacy_follow_up_profile);
@@ -261,11 +280,13 @@ fn resolve_dns_scan_request(
             Ok(ResolvedDnsScanRequest {
                 task_profile: profiles::DNS_PARENT_PROFILE.into(),
                 follow_up_profile: Some(follow_up.into()),
+                domain_probe: false,
             })
         }
         "dns_records" => Ok(ResolvedDnsScanRequest {
             task_profile: profiles::DNS_PARENT_PROFILE.into(),
             follow_up_profile: None,
+            domain_probe: false,
         }),
         // Unified domain modes always run DNS first. The server then creates
         // address-family-specific child tasks from authorized A/AAAA answers.
@@ -278,6 +299,7 @@ fn resolve_dns_scan_request(
             Ok(ResolvedDnsScanRequest {
                 task_profile: profiles::DNS_PARENT_PROFILE.into(),
                 follow_up_profile: Some(follow_up.into()),
+                domain_probe: false,
             })
         }
         // Retired in-scanner DNS profiles converge onto the unified flow: the
@@ -292,6 +314,7 @@ fn resolve_dns_scan_request(
             Ok(ResolvedDnsScanRequest {
                 task_profile: task_profile.into(),
                 follow_up_profile: Some(follow_up.into()),
+                domain_probe: false,
             })
         }
         _ => Err("invalid DNS scan profile"),
@@ -1834,7 +1857,7 @@ async fn get_task(
     let task_id = task_id.into_inner().to_string();
     let task = match connection
         .query_opt(
-            "SELECT t.id, t.task_id, CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::text[] END AS display_targets, \
+            "SELECT t.id, t.task_id, CASE WHEN t.task_kind IN ('dns', 'domain_probe') THEN t.dns_targets ELSE t.task_target::text[] END AS display_targets, \
              t.task_kind, t.task_port, t.task_initiator, \
              t.task_level, t.task_create_time, t.task_start_time, t.task_end_time, \
              t.task_status, t.lease_expires_at, t.attempt_count, t.failure_reason, t.cancel_requested, \
@@ -2892,20 +2915,63 @@ async fn create_dns_task(
             "旧 DNS 扫描模式已映射为统一域名流程，请更新调用方"
         );
     }
+    let domain_probe_requested = resolved_scan.domain_probe || input.domain_probe_enabled;
+    let domain_probe_policy = if let Some(settings) =
+        req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>()
+    {
+        settings.domain_probe.get().await.value
+    } else {
+        crate::domain_probe::DomainProbeConfig::default()
+    };
+    if domain_probe_requested && !domain_probe_policy.enabled {
+        return HttpResponse::Conflict().json(json!({
+            "success": false,
+            "message": "域名直连探测（domain_probe）策略已禁用，请在运行时配置中启用 domain_probe"
+        }));
+    }
     if resolved_scan.follow_up_profile.is_some() && !dns_follow_up.get().await.value.enabled {
         return HttpResponse::Conflict().json(json!({
             "success": false,
             "message": "DNS 解析后自动扫描未启用，请配置授权网段并启用 dns_follow_up"
         }));
     }
-    let task_port = match resolve_dns_task_port(
-        &resolved_scan.task_profile,
-        resolved_scan.follow_up_profile.is_some(),
-        input.port.as_deref(),
-    ) {
-        Ok(port) => port,
-        Err(message) => {
-            return HttpResponse::BadRequest().json(json!({"success": false, "message": message}));
+    let effective_domain_probe_ports = input
+        .domain_probe_ports
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            (resolved_scan.domain_probe)
+                .then(|| {
+                    input
+                        .port
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                })
+                .flatten()
+        });
+    if let Some(ports) = effective_domain_probe_ports
+        && !crate::scan_control::target::check_port(ports)
+    {
+        return HttpResponse::BadRequest()
+            .json(json!({"success": false, "message": "invalid domain_probe_ports expression"}));
+    }
+    let task_port = if resolved_scan.domain_probe {
+        effective_domain_probe_ports
+            .unwrap_or(domain_probe_policy.default_ports.as_str())
+            .to_owned()
+    } else {
+        match resolve_dns_task_port(
+            &resolved_scan.task_profile,
+            resolved_scan.follow_up_profile.is_some(),
+            input.port.as_deref(),
+        ) {
+            Ok(port) => port,
+            Err(message) => {
+                return HttpResponse::BadRequest()
+                    .json(json!({"success": false, "message": message}));
+            }
         }
     };
     let mut domains = match input
@@ -3102,7 +3168,8 @@ async fn create_dns_task(
         }
     };
     let task_id = Uuid::now_v7().to_string();
-    let generation_metadata = if let Some(follow_up_profile) = &resolved_scan.follow_up_profile {
+    let mut generation_metadata = json!({});
+    if let Some(follow_up_profile) = &resolved_scan.follow_up_profile {
         let mut follow_up = json!({
             "enabled": true,
             "scan_profile": follow_up_profile,
@@ -3110,10 +3177,18 @@ async fn create_dns_task(
         if let Some(enabled) = input.web_content_enabled {
             follow_up["web_content_enabled"] = json!(enabled);
         }
-        json!({"dns_follow_up": follow_up})
-    } else {
-        json!({})
-    };
+        generation_metadata["dns_follow_up"] = follow_up;
+    }
+    if domain_probe_requested {
+        let mut probe_meta = json!({"enabled": true});
+        if let Some(ports) = effective_domain_probe_ports {
+            probe_meta["ports"] = json!(ports);
+        }
+        if let Some(enabled) = input.web_content_enabled {
+            probe_meta["web_content_enabled"] = json!(enabled);
+        }
+        generation_metadata["domain_probe"] = probe_meta;
+    }
     let transaction = match connection.build_transaction().start().await {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -3450,14 +3525,22 @@ async fn upload_scanner_result_handler(
     }
 
     let dns_follow_up = dns_follow_up.get().await.value;
+    let domain_probe = if let Some(settings) =
+        req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>()
+    {
+        settings.domain_probe.get().await.value
+    } else {
+        crate::domain_probe::DomainProbeConfig::default()
+    };
     match crate::result_ingest::telemetry::UPLOAD_REQUEST_ID
         .scope(
             crate::logs::write::request_id(&req),
-            save_scanner_results(
+            crate::result_ingest::save_scanner_results_with_domain_probe(
                 pool.get_ref(),
                 maxmind.get_ref(),
                 elasticsearch.get_ref(),
                 &dns_follow_up,
+                &domain_probe,
                 &upload_data,
                 token,
                 &security.scanner_token_pepper,

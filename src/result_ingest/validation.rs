@@ -212,8 +212,8 @@ pub(crate) fn normalize_upload_observations(
                         enrichment: enrichment.clone(),
                     }
                 }
-                ScannerObservation::Dns { .. } => {
-                    unreachable!("DNS observations are handled before endpoint normalization")
+                ScannerObservation::Dns { .. } | ScannerObservation::DomainEndpoint { .. } => {
+                    unreachable!("DNS and DomainEndpoint observations are handled before endpoint normalization")
                 }
                 ScannerObservation::Vulnerability {
                     ip,

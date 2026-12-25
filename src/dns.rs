@@ -59,6 +59,127 @@ pub struct DnsAnswer {
     pub port: Option<u16>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SvcbHint {
+    pub record_type: String,
+    pub priority: u16,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv4hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv6hints: Vec<String>,
+}
+
+/// Parse RFC 9460 `HTTPS` / `SVCB` presentation RDATA (`priority target [params...]`)
+/// into structured target, ALPN, port, and IP hints.
+pub fn parse_svcb_rdata(record_type: &str, value: &str) -> Option<SvcbHint> {
+    let record_type = record_type.trim().to_ascii_uppercase();
+    if !matches!(record_type.as_str(), "HTTPS" | "SVCB") {
+        return None;
+    }
+    let mut parts = value.split_whitespace();
+    let priority: u16 = parts.next()?.parse().ok()?;
+    let raw_target = parts.next()?;
+    let target = if raw_target == "." {
+        ".".to_owned()
+    } else {
+        canonical_domain(raw_target).unwrap_or_else(|_| raw_target.trim_end_matches('.').to_owned())
+    };
+    let mut alpn = Vec::new();
+    let mut port = None;
+    let mut ipv4hints = Vec::new();
+    let mut ipv6hints = Vec::new();
+    for token in parts {
+        let Some((key, raw_val)) = token.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = raw_val.trim().trim_matches('"');
+        match key.as_str() {
+            "alpn" => {
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !alpn.iter().any(|existing| existing == item) {
+                        alpn.push(item.to_owned());
+                    }
+                }
+            }
+            "port" => {
+                if let Ok(parsed) = val.parse::<u16>()
+                    && parsed > 0
+                {
+                    port = Some(parsed);
+                }
+            }
+            "ipv4hint" => {
+                for raw_ip in val.split(',').map(str::trim) {
+                    if let Ok(IpAddr::V4(ip)) = raw_ip.parse::<IpAddr>() {
+                        let s = ip.to_string();
+                        if !ipv4hints.contains(&s) {
+                            ipv4hints.push(s);
+                        }
+                    }
+                }
+            }
+            "ipv6hint" => {
+                for raw_ip in val.split(',').map(str::trim) {
+                    if let Ok(IpAddr::V6(ip)) = raw_ip.parse::<IpAddr>() {
+                        let s = ip.to_string();
+                        if !ipv6hints.contains(&s) {
+                            ipv6hints.push(s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(SvcbHint {
+        record_type,
+        priority,
+        target,
+        alpn,
+        port,
+        ipv4hints,
+        ipv6hints,
+    })
+}
+
+/// Extract ordered, cycle-safe CNAME chain for `domain` from a batch of DNS observations.
+pub fn extract_cname_chain(domain: &str, observations: &[DnsObservation]) -> Vec<String> {
+    let mut direct: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for obs in observations
+        .iter()
+        .filter(|obs| obs.response_code.eq_ignore_ascii_case("NOERROR"))
+    {
+        let owner = obs.question.name.to_ascii_lowercase();
+        for ans in obs
+            .answers
+            .iter()
+            .filter(|ans| ans.record_type.eq_ignore_ascii_case("CNAME"))
+        {
+            if let Ok(target) = canonical_domain(&ans.value) {
+                direct.entry(owner.clone()).or_insert(target);
+            }
+        }
+    }
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current = domain.to_ascii_lowercase();
+    seen.insert(current.clone());
+    while let Some(next) = direct.get(&current) {
+        if !seen.insert(next.clone()) || chain.len() >= 16 {
+            break;
+        }
+        chain.push(next.clone());
+        current = next.clone();
+    }
+    chain
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalDnsRecord {
     pub id: String,
@@ -795,5 +916,26 @@ mod tests {
                 "expected empty {record_type} value to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_https_and_svcb_hints_structured() {
+        let hint = parse_svcb_rdata(
+            "HTTPS",
+            r#"1 edge.example.net. alpn="h3,h2" port=8443 ipv4hint=104.18.1.1,104.18.1.2 ipv6hint=2606:4700::1"#,
+        )
+        .expect("valid HTTPS rdata");
+        assert_eq!(hint.record_type, "HTTPS");
+        assert_eq!(hint.priority, 1);
+        assert_eq!(hint.target, "edge.example.net");
+        assert_eq!(hint.alpn, vec!["h3", "h2"]);
+        assert_eq!(hint.port, Some(8443));
+        assert_eq!(hint.ipv4hints, vec!["104.18.1.1", "104.18.1.2"]);
+        assert_eq!(hint.ipv6hints, vec!["2606:4700::1"]);
+
+        let alias = parse_svcb_rdata("SVCB", "0 cdn.example.net.").expect("alias mode");
+        assert_eq!(alias.priority, 0);
+        assert_eq!(alias.target, "cdn.example.net");
+        assert!(alias.port.is_none());
     }
 }

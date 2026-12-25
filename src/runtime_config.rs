@@ -35,6 +35,7 @@ pub const SYSLOG_NAMESPACE: &str = crate::syslog::config::NAMESPACE;
 
 pub const FEDERATION_NAMESPACE: &str = crate::federation::policy::NAMESPACE;
 pub const DOMAIN_DISCOVERY_NAMESPACE: &str = crate::domain_scope::runtime::NAMESPACE;
+pub const DOMAIN_PROBE_NAMESPACE: &str = crate::domain_probe::NAMESPACE;
 pub const CDN_NAMESPACE: &str = crate::cdn::settings::NAMESPACE;
 
 #[derive(Clone, Debug)]
@@ -94,6 +95,7 @@ pub struct RuntimeSettings {
     pub syslog: RuntimeConfig<crate::syslog::SyslogConfig>,
     pub federation: RuntimeConfig<crate::federation::policy::FederationPolicy>,
     pub domain_discovery: RuntimeConfig<crate::domain_scope::runtime::DomainDiscoveryConfig>,
+    pub domain_probe: RuntimeConfig<crate::domain_probe::DomainProbeConfig>,
 }
 
 #[derive(Clone)]
@@ -132,7 +134,7 @@ impl RuntimeSettings {
         pool: &Pool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = pool.get().await?;
-        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery');", &[]).await?;
+        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery', 'domain_probe');", &[]).await?;
         for row in rows {
             let namespace: String = row.get("namespace");
             let document: Value = row.get("document");
@@ -182,6 +184,14 @@ impl RuntimeSettings {
                     self.domain_discovery
                         .replace(
                             parse_domain_discovery(document).map_err(std::io::Error::other)?,
+                            revision,
+                        )
+                        .await
+                }
+                DOMAIN_PROBE_NAMESPACE => {
+                    self.domain_probe
+                        .replace(
+                            parse_domain_probe(document).map_err(std::io::Error::other)?,
                             revision,
                         )
                         .await
@@ -313,6 +323,14 @@ impl RuntimeSettings {
                 Default::default(),
                 Default::default(),
                 crate::domain_scope::runtime::DomainDiscoveryConfig::validate,
+            )
+            .await?,
+            domain_probe: load_namespace(
+                pool,
+                DOMAIN_PROBE_NAMESPACE,
+                Default::default(),
+                Default::default(),
+                crate::domain_probe::DomainProbeConfig::validate,
             )
             .await?,
         })
@@ -611,6 +629,9 @@ pub fn parse_automatic_target(value: Value) -> Result<AutomaticTargetConfig, Str
 }
 pub fn parse_dns_follow_up(value: Value) -> Result<DnsFollowUpConfig, String> {
     parse(value, validate_dns_follow_up)
+}
+pub fn parse_domain_probe(value: Value) -> Result<crate::domain_probe::DomainProbeConfig, String> {
+    parse(value, crate::domain_probe::DomainProbeConfig::validate)
 }
 pub fn parse_dns_resolvers(value: Value) -> Result<DnsResolverSettings, String> {
     parse(value, validate_dns_resolvers)

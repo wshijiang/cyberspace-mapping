@@ -17,6 +17,7 @@ pub(crate) use export_read::ExportReadPlan;
 mod domain_assets;
 pub(crate) use domain_assets::reversed_domain;
 mod domain_discovery;
+pub(crate) mod domain_endpoints;
 mod os_detection;
 pub(crate) mod product_rules;
 mod projection;
@@ -229,6 +230,7 @@ struct ElasticsearchInner {
     scan_indices_ready: AtomicBool,
     observation_compatibility_ready: AtomicBool,
     domain_asset_index_ready: AtomicBool,
+    domain_endpoint_index_ready: AtomicBool,
     restore_mode: AtomicBool,
 }
 
@@ -581,6 +583,7 @@ impl ElasticsearchService {
                 scan_indices_ready: AtomicBool::new(false),
                 observation_compatibility_ready: AtomicBool::new(false),
                 domain_asset_index_ready: AtomicBool::new(false),
+                domain_endpoint_index_ready: AtomicBool::new(false),
                 restore_mode: AtomicBool::new(initial_restore_mode),
             }),
         })
@@ -601,6 +604,9 @@ impl ElasticsearchService {
                 .store(false, Ordering::Release);
             self.inner
                 .domain_asset_index_ready
+                .store(false, Ordering::Release);
+            self.inner
+                .domain_endpoint_index_ready
                 .store(false, Ordering::Release);
             self.update_runtime(|runtime| {
                 runtime.connected = false;
@@ -623,6 +629,9 @@ impl ElasticsearchService {
                 .store(false, Ordering::Release);
             self.inner
                 .domain_asset_index_ready
+                .store(false, Ordering::Release);
+            self.inner
+                .domain_endpoint_index_ready
                 .store(false, Ordering::Release);
             self.update_runtime(|runtime| {
                 runtime.read_ready = false;
@@ -651,6 +660,8 @@ impl ElasticsearchService {
             self.inner.config.dns_record_index.clone(),
             format!("{}-discovery-v1", self.inner.config.dns_record_index),
             format!("{}-domain-asset-v1", self.inner.config.dns_record_index),
+            format!("{}-domain-endpoint-v1", self.inner.config.dns_record_index),
+            format!("{}-domain-favicon-v1", self.inner.config.dns_record_index),
         ];
         patterns.sort();
         patterns.dedup();
@@ -5241,6 +5252,9 @@ fn scan_observation_compatibility_mapping() -> Value {
         "ip_network": {"type": "ip_range"},
         "latitude": {"type": "double"},
         "longitude": {"type": "double"},
+        "http_status_code": {"type": "integer"},
+        "http_host": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 255},
+        "tls_sni": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 255},
         "tls_mode": {"type": "keyword", "normalizer": "lowercase_normalizer"},
         "tls_version": {"type": "keyword", "normalizer": "lowercase_normalizer"},
         "tls_cipher_suite": {"type": "keyword", "normalizer": "lowercase_normalizer"},
@@ -5551,6 +5565,9 @@ fn scan_endpoint_index_definition(replicas: u32) -> Value {
                 "http_body_truncated": {"type": "boolean"},
                 "http_header": {"type": "wildcard"},
                 "http_headers": http_headers_mapping(),
+                "http_status_code": {"type": "integer"},
+                "http_host": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 255},
+                "tls_sni": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 255},
                 "tls_mode": {"type": "keyword", "normalizer": "lowercase_normalizer"},
                 "tls_version": {"type": "keyword", "normalizer": "lowercase_normalizer"},
                 "tls_cipher_suite": {"type": "keyword", "normalizer": "lowercase_normalizer"},
@@ -5803,6 +5820,9 @@ fn endpoint_projection_document(
         "http_body_truncated": observation.get("http_body_truncated").cloned().unwrap_or(json!(false)),
         "http_header": http_header_lines,
         "http_headers": search_http_headers,
+        "http_status_code": observation.get("http_status_code").cloned().unwrap_or(Value::Null),
+        "http_host": observation.get("http_host").cloned().unwrap_or(Value::Null),
+        "tls_sni": observation.get("tls_sni").cloned().unwrap_or(Value::Null),
         "tls_mode": observation.get("tls_mode").cloned().unwrap_or(Value::Null),
         "tls_version": observation.get("tls_version").cloned().unwrap_or(Value::Null),
         "tls_cipher_suite": observation.get("tls_cipher_suite").cloned().unwrap_or(Value::Null),
@@ -6200,6 +6220,9 @@ fn index_mapping_update() -> Value {
             "cdn_input_keys": {"type": "keyword", "ignore_above": 512},
             "http_header": {"type": "wildcard"},
             "http_headers": http_headers_mapping(),
+            "http_status_code": {"type": "integer"},
+            "http_host": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 255},
+            "tls_sni": {"type": "keyword", "normalizer": "lowercase_normalizer", "ignore_above": 255},
             "tags": {"properties": tag_mapping_properties()}
         }
     });

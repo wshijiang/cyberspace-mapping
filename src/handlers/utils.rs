@@ -21,13 +21,14 @@ use crate::config::{
 use crate::monitor::MonitorHandle;
 use crate::runtime_config::{
     ANALYTICS_SNAPSHOT_NAMESPACE, AUTOMATIC_TARGET_NAMESPACE, DNS_FOLLOW_UP_NAMESPACE,
-    DNS_RESOLVERS_NAMESPACE, DOMAIN_DISCOVERY_NAMESPACE, FEDERATION_NAMESPACE, GENERAL_NAMESPACE,
-    MONITOR_NAMESPACE, PersistError, REPORT_MAIL_NAMESPACE, REQUESTS_NAMESPACE,
-    RuntimeConfigResponse, RuntimeSettings, SCAN_ROUTING_NAMESPACE, SCANNER_HEALTH_NAMESPACE,
-    SYSLOG_NAMESPACE, UpdateRuntimeConfigRequest, parse_analytics_snapshot, parse_automatic_target,
-    parse_dns_follow_up, parse_dns_resolvers, parse_domain_discovery, parse_federation,
-    parse_general, parse_monitor, parse_report_mail, parse_requests, parse_scan_routing,
-    parse_scanner_health, parse_syslog, persist,
+    DNS_RESOLVERS_NAMESPACE, DOMAIN_DISCOVERY_NAMESPACE, DOMAIN_PROBE_NAMESPACE,
+    FEDERATION_NAMESPACE, GENERAL_NAMESPACE, MONITOR_NAMESPACE, PersistError,
+    REPORT_MAIL_NAMESPACE, REQUESTS_NAMESPACE, RuntimeConfigResponse, RuntimeSettings,
+    SCAN_ROUTING_NAMESPACE, SCANNER_HEALTH_NAMESPACE, SYSLOG_NAMESPACE, UpdateRuntimeConfigRequest,
+    parse_analytics_snapshot, parse_automatic_target, parse_dns_follow_up, parse_dns_resolvers,
+    parse_domain_discovery, parse_domain_probe, parse_federation, parse_general, parse_monitor,
+    parse_report_mail, parse_requests, parse_scan_routing, parse_scanner_health, parse_syslog,
+    persist,
 };
 use crate::statistics::{
     NAMESPACE as STATISTICS_CACHE_NAMESPACE, parse_config as parse_statistics_cache,
@@ -225,6 +226,10 @@ async fn get_runtime_config_h(
         DNS_FOLLOW_UP_NAMESPACE => {
             let value = settings.dns_follow_up.get().await;
             HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: DNS_FOLLOW_UP_NAMESPACE, revision: value.revision, document: value.value }}))
+        }
+        DOMAIN_PROBE_NAMESPACE => {
+            let value = settings.domain_probe.get().await;
+            HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: DOMAIN_PROBE_NAMESPACE, revision: value.revision, document: value.value }}))
         }
         DNS_RESOLVERS_NAMESPACE => {
             let value = settings.dns_resolvers.get().await;
@@ -441,6 +446,12 @@ async fn save_runtime_config_h(
             DNS_FOLLOW_UP_NAMESPACE,
             parse_dns_follow_up,
             dns_follow_up,
+            |_| {}
+        ),
+        DOMAIN_PROBE_NAMESPACE => publish!(
+            DOMAIN_PROBE_NAMESPACE,
+            parse_domain_probe,
+            domain_probe,
             |_| {}
         ),
         DNS_RESOLVERS_NAMESPACE => publish!(

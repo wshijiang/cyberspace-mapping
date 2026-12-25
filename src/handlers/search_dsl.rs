@@ -72,6 +72,8 @@ pub(crate) enum Field {
     CdnKind,
     CdnStatus,
     Title,
+    HttpStatus,
+    HttpHost,
     HttpBody,
     HttpHeader,
     HttpHeaderName,
@@ -79,6 +81,9 @@ pub(crate) enum Field {
     IconMd5,
     JsName,
     JsMd5,
+    Sni,
+    Scheme,
+    Cert,
     TlsMode,
     TlsVersion,
     TlsCipherSuite,
@@ -193,8 +198,24 @@ fn expr_has_field(expr: &Expr, predicate: fn(Field) -> bool) -> bool {
 pub(crate) fn parse_and_compile_elasticsearch(
     query: &str,
 ) -> Result<ElasticsearchCompilation, SearchSyntaxError> {
+    parse_and_compile_elasticsearch_with_mode(query, false)
+}
+
+pub(crate) fn parse_and_compile_domain_endpoint_elasticsearch(
+    query: &str,
+) -> Result<ElasticsearchCompilation, SearchSyntaxError> {
+    parse_and_compile_elasticsearch_with_mode(query, true)
+}
+
+fn parse_and_compile_elasticsearch_with_mode(
+    query: &str,
+    domain_endpoint_mode: bool,
+) -> Result<ElasticsearchCompilation, SearchSyntaxError> {
     let (expression, normalized_query) = parse_expression(query)?;
-    let mut compiler = ElasticsearchCompiler::default();
+    let mut compiler = ElasticsearchCompiler {
+        domain_endpoint_mode,
+        ..Default::default()
+    };
     let Some(filter) = compiler.compile_expr(&expression, false)? else {
         return Ok(ElasticsearchCompilation::Unsupported);
     };
@@ -262,9 +283,18 @@ pub(crate) fn extract_search_target(query: &str) -> Option<SearchTarget> {
 struct ElasticsearchCompiler {
     predicate_count: usize,
     requires_elasticsearch: bool,
+    domain_endpoint_mode: bool,
 }
 
 impl ElasticsearchCompiler {
+    fn target_field(&self, field: Field) -> &'static str {
+        if self.domain_endpoint_mode {
+            es_domain_endpoint_field(field)
+        } else {
+            es_field(field)
+        }
+    }
+
     fn compile_expr(
         &mut self,
         expression: &Expr,
@@ -481,7 +511,7 @@ impl ElasticsearchCompiler {
             return self.compile_http_header_value(predicate, operator);
         }
         if operator == Operator::Exists {
-            return Ok(json!({"exists": {"field": es_field(predicate.field)}}));
+            return Ok(json!({"exists": {"field": self.target_field(predicate.field)}}));
         }
         if predicate.values.is_empty() {
             return Err(SearchSyntaxError::new("搜索值不能为空", 0, 0));
@@ -491,7 +521,8 @@ impl ElasticsearchCompiler {
             Field::Domain | Field::DomainSuffix => {
                 self.compile_domain(predicate.field, operator, &predicate.values)
             }
-            Field::Port | Field::TagId | Field::OsScore => {
+            Field::Cert => self.compile_cert(operator, &predicate.values),
+            Field::Port | Field::TagId | Field::OsScore | Field::HttpStatus => {
                 self.compile_integer(predicate.field, operator, &predicate.values)
             }
             Field::FirstSeen | Field::LastSeen | Field::TlsNotBefore | Field::TlsNotAfter => {
@@ -504,12 +535,137 @@ impl ElasticsearchCompiler {
         }
     }
 
+    fn compile_cert(
+        &mut self,
+        operator: Operator,
+        values: &[String],
+    ) -> Result<Value, SearchSyntaxError> {
+        let contains = matches!(operator, Operator::Contains | Operator::NotContains);
+        if !matches!(
+            operator,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Contains
+                | Operator::NotContains
+                | Operator::In
+                | Operator::NotIn
+        ) {
+            return Err(unsupported_operator(Field::Cert));
+        }
+        let mut clauses = Vec::new();
+        for value in values {
+            let escaped = escape_es_wildcard(value);
+            let pattern = if contains {
+                format!("*{escaped}*")
+            } else {
+                escaped
+            };
+            let lower = value.to_ascii_lowercase();
+            clauses.push(json!({
+                "bool": {
+                    "should": [
+                        {"wildcard": {"tls_subject": {"value": pattern, "case_insensitive": true}}},
+                        {"wildcard": {"tls_issuer": {"value": pattern, "case_insensitive": true}}},
+                        {"wildcard": {"tls_names": {"value": pattern, "case_insensitive": true}}},
+                        {"term": {"tls_fingerprint_sha256": lower}}
+                    ],
+                    "minimum_should_match": 1
+                }
+            }));
+        }
+        let positive = if clauses.len() == 1 {
+            clauses.remove(0)
+        } else {
+            json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+        };
+        Ok(negative_filter(operator, "tls_subject", positive, true))
+    }
+
     fn compile_domain(
         &mut self,
         field: Field,
         operator: Operator,
         values: &[String],
     ) -> Result<Value, SearchSyntaxError> {
+        if self.domain_endpoint_mode {
+            self.requires_elasticsearch = true;
+            if field == Field::DomainSuffix {
+                if !matches!(
+                    operator,
+                    Operator::Eq | Operator::NotEq | Operator::In | Operator::NotIn
+                ) {
+                    return Err(unsupported_operator(field));
+                }
+                let mut clauses = Vec::with_capacity(values.len());
+                for value in values {
+                    let canonical = crate::dns::canonical_domain(value).map_err(|_| {
+                        SearchSyntaxError::new(
+                            format!("{} 必须是有效域名", field.display_name()),
+                            0,
+                            0,
+                        )
+                    })?;
+                    let reversed = crate::elasticsearch::reversed_domain(&canonical);
+                    clauses.push(json!({"prefix": {"domain_reversed": reversed}}));
+                }
+                let positive = if clauses.len() == 1 {
+                    clauses.remove(0)
+                } else {
+                    json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+                };
+                return Ok(negative_filter(
+                    operator,
+                    "domain_reversed",
+                    positive,
+                    false,
+                ));
+            }
+            let contains = matches!(operator, Operator::Contains | Operator::NotContains);
+            if !matches!(
+                operator,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Contains
+                    | Operator::NotContains
+                    | Operator::In
+                    | Operator::NotIn
+            ) {
+                return Err(unsupported_operator(field));
+            }
+            let positive = if contains {
+                let clauses: Vec<Value> = values
+                    .iter()
+                    .map(|value| {
+                        let escaped = escape_es_wildcard(&value.to_ascii_lowercase());
+                        json!({"wildcard": {"domain": {"value": format!("*{escaped}*"), "case_insensitive": true}}})
+                    })
+                    .collect();
+                if clauses.len() == 1 {
+                    clauses[0].clone()
+                } else {
+                    json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+                }
+            } else {
+                let normalized: Vec<String> = values
+                    .iter()
+                    .map(|value| {
+                        crate::dns::canonical_domain(value).map_err(|_| {
+                            SearchSyntaxError::new(
+                                format!("{} 必须是有效域名", field.display_name()),
+                                0,
+                                0,
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if normalized.len() == 1 {
+                    json!({"term": {"domain": normalized[0]}})
+                } else {
+                    json!({"terms": {"domain": normalized}})
+                }
+            };
+            return Ok(negative_filter(operator, "domain", positive, false));
+        }
         let operator = match (field, operator) {
             (Field::DomainSuffix, Operator::Eq | Operator::In) => "suffix",
             (Field::DomainSuffix, Operator::NotEq | Operator::NotIn) => "not_suffix",
@@ -681,7 +837,6 @@ impl ElasticsearchCompiler {
         for value in values {
             validate_text_value(field, value)?;
         }
-        let name = es_field(field);
         let contains = matches!(operator, Operator::Contains | Operator::NotContains);
         let exact_keyword = matches!(
             field,
@@ -710,6 +865,9 @@ impl ElasticsearchCompiler {
                 | Field::Jarm
                 | Field::IconMd5
                 | Field::JsMd5
+                | Field::Sni
+                | Field::Scheme
+                | Field::HttpHost
         );
         let normalized_values = values
             .iter()
@@ -729,8 +887,15 @@ impl ElasticsearchCompiler {
                 }
             })
             .collect::<Vec<_>>();
+        let name = self.target_field(field);
         let positive = if contains || !exact_keyword {
-            let wildcard_name = es_contains_field(field);
+            let wildcard_name = if self.domain_endpoint_mode && field == Field::HttpBody {
+                "http_body"
+            } else if self.domain_endpoint_mode && matches!(field, Field::Sni | Field::Scheme) {
+                name
+            } else {
+                es_contains_field(field)
+            };
             let clauses = normalized_values
                 .iter()
                 .map(|value| {
@@ -926,7 +1091,7 @@ impl ElasticsearchCompiler {
                 0,
             )
         })?;
-        let name = es_field(field);
+        let name = self.target_field(field);
         Ok(negative_filter(
             operator,
             name,
@@ -988,6 +1153,8 @@ pub(crate) fn es_field(field: Field) -> &'static str {
         Field::CdnStatus => "cdn.status",
 
         Field::Title => "title",
+        Field::HttpStatus => "http_status_code",
+        Field::HttpHost => "http_host",
         Field::HttpBody => "http_body",
         Field::HttpHeader => "http_header",
         Field::HttpHeaderName => "http_headers.name",
@@ -995,6 +1162,9 @@ pub(crate) fn es_field(field: Field) -> &'static str {
         Field::IconMd5 => "icon_md5",
         Field::JsName => "js_name",
         Field::JsMd5 => "js_md5",
+        Field::Sni => "tls_sni",
+        Field::Scheme => "service",
+        Field::Cert => "tls_subject",
         Field::TlsMode => "tls_mode",
         Field::TlsVersion => "tls_version",
         Field::TlsCipherSuite => "tls_cipher_suite",
@@ -1010,6 +1180,15 @@ pub(crate) fn es_field(field: Field) -> &'static str {
         Field::Scanner => "scanner_name",
         Field::FirstSeen => "first_seen",
         Field::LastSeen => "last_seen",
+    }
+}
+
+fn es_domain_endpoint_field(field: Field) -> &'static str {
+    match field {
+        Field::Sni => "sni",
+        Field::Scheme | Field::Service => "scheme",
+        Field::Cdn => "cdn_flag",
+        other => es_field(other),
     }
 }
 
@@ -1046,7 +1225,7 @@ impl Field {
         match value.to_ascii_lowercase().as_str() {
             "ip" | "network" => Some(Self::Ip),
             "domain" | "dns.domain" => Some(Self::Domain),
-            "domain.suffix" => Some(Self::DomainSuffix),
+            "domain.suffix" | "domain_suffix" => Some(Self::DomainSuffix),
             "asn" => Some(Self::Asn),
             "isp" => Some(Self::Isp),
             "org" | "as_org" => Some(Self::Org),
@@ -1070,18 +1249,25 @@ impl Field {
             "product" => Some(Self::Product),
             "jarm" => Some(Self::Jarm),
             "web.status" => Some(Self::WebStatus),
-            "cdn" | "cdn.is_cdn" => Some(Self::Cdn),
+            "cdn" | "cdn.is_cdn" | "cdn_flag" => Some(Self::Cdn),
             "cdn.provider" => Some(Self::CdnProvider),
             "cdn.kind" => Some(Self::CdnKind),
             "cdn.status" => Some(Self::CdnStatus),
 
             "title" | "http.title" => Some(Self::Title),
+            "http.status" | "http_status" | "status_code" | "http.status_code" => {
+                Some(Self::HttpStatus)
+            }
+            "http.host" | "http_host" => Some(Self::HttpHost),
             "http_body" | "http.body" => Some(Self::HttpBody),
             "http.header" | "header" | "http_header" => Some(Self::HttpHeader),
             "http.header_name" | "header_name" | "http_header_name" => Some(Self::HttpHeaderName),
             "icon_md5" | "icon" | "web.icon" => Some(Self::IconMd5),
             "js_name" | "js.name" => Some(Self::JsName),
             "js_md5" | "js.md5" => Some(Self::JsMd5),
+            "sni" | "tls.sni" => Some(Self::Sni),
+            "scheme" => Some(Self::Scheme),
+            "cert" | "tls.cert" => Some(Self::Cert),
             "tls.mode" => Some(Self::TlsMode),
             "tls.version" => Some(Self::TlsVersion),
             "tls.cipher" | "tls.cipher_suite" => Some(Self::TlsCipherSuite),
@@ -1135,12 +1321,17 @@ impl Field {
             Self::CdnStatus => "cdn.status",
 
             Self::Title => "title",
+            Self::HttpStatus => "http.status",
+            Self::HttpHost => "http.host",
             Self::HttpBody => "http_body",
             Self::HttpHeader | Self::HttpHeaderValue => "http.header",
             Self::HttpHeaderName => "http.header_name",
             Self::IconMd5 => "icon_md5",
             Self::JsName => "js_name",
             Self::JsMd5 => "js_md5",
+            Self::Sni => "sni",
+            Self::Scheme => "scheme",
+            Self::Cert => "cert",
             Self::TlsMode => "tls.mode",
             Self::TlsVersion => "tls.version",
             Self::TlsCipherSuite => "tls.cipher",
@@ -1181,6 +1372,8 @@ impl Field {
                 | Self::CdnKind
                 | Self::CdnStatus
                 | Self::Title
+                | Self::HttpStatus
+                | Self::HttpHost
                 | Self::HttpBody
                 | Self::HttpHeader
                 | Self::HttpHeaderName
@@ -1188,6 +1381,9 @@ impl Field {
                 | Self::IconMd5
                 | Self::JsName
                 | Self::JsMd5
+                | Self::Sni
+                | Self::Scheme
+                | Self::Cert
                 | Self::TlsMode
                 | Self::TlsVersion
                 | Self::TlsCipherSuite
@@ -1212,6 +1408,7 @@ impl Field {
             | Self::HttpHeader
             | Self::HttpHeaderValue
             | Self::JsName
+            | Self::Cert
             | Self::TlsSubject
             | Self::TlsIssuer
             | Self::TlsNames
@@ -1255,6 +1452,10 @@ impl Field {
             | Self::IconMd5
             | Self::JsMd5
             | Self::HttpHeaderName
+            | Self::HttpStatus
+            | Self::HttpHost
+            | Self::Sni
+            | Self::Scheme
             | Self::Source
             | Self::FirstSeen
             | Self::LastSeen => Operator::Eq,
@@ -2389,5 +2590,27 @@ mod web_tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn domain_endpoint_compiler_maps_domain_sni_scheme_status_cdn_flag_and_cert_natively() {
+        let compiled = parse_and_compile_domain_endpoint_elasticsearch(
+            r#"domain = "App.Example.COM" AND domain_suffix = "example.com" AND sni = "app.example.com" AND scheme = "https" AND http.status = 200 AND cdn_flag = true AND cert ~ "Let's Encrypt""#,
+        )
+        .expect("valid domain_endpoint query");
+        let filter = match compiled {
+            ElasticsearchCompilation::Supported(v)
+            | ElasticsearchCompilation::RequiresElasticsearch(v) => v,
+            ElasticsearchCompilation::Unsupported => panic!("must be supported"),
+        };
+        let rendered = filter.to_string();
+        assert!(!rendered.contains("network_mapping_domain"));
+        assert!(rendered.contains(r#""domain":"app.example.com""#));
+        assert!(rendered.contains(r#""domain_reversed":"com.example.""#));
+        assert!(rendered.contains(r#""sni":"app.example.com""#));
+        assert!(rendered.contains(r#""scheme":"https""#));
+        assert!(rendered.contains(r#""http_status_code":200"#));
+        assert!(rendered.contains(r#""cdn_flag":true"#));
+        assert!(rendered.contains("tls_fingerprint_sha256"));
     }
 }

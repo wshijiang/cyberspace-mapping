@@ -42,9 +42,12 @@ impl HttpHeader {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SearchContent {
     pub(crate) title: Option<String>,
+    pub(crate) http_status_code: Option<u16>,
+    pub(crate) http_host: Option<String>,
     pub(crate) http_body: Option<String>,
     pub(crate) http_body_truncated: bool,
     pub(crate) http_headers: Vec<HttpHeader>,
+    pub(crate) tls_sni: Option<String>,
     pub(crate) tls_mode: Option<String>,
     pub(crate) tls_version: Option<String>,
     pub(crate) tls_cipher_suite: Option<String>,
@@ -148,12 +151,18 @@ pub(crate) fn extract_search_content(data: Option<&Value>) -> SearchContent {
         });
 
     let http_headers = extract_http_headers(Some(data));
+    let http_status_code = extract_http_status_code(data);
+    let http_host = extract_http_host(data);
+    let tls_sni = extract_tls_sni(handshake, data);
 
     SearchContent {
         title,
+        http_status_code,
+        http_host,
         http_body,
         http_body_truncated,
         http_headers,
+        tls_sni,
         tls_mode,
         tls_version,
         tls_cipher_suite,
@@ -166,6 +175,85 @@ pub(crate) fn extract_search_content(data: Option<&Value>) -> SearchContent {
         tls_fingerprint_sha256,
         tls_self_signed,
     }
+}
+
+fn extract_http_status_code(data: &Value) -> Option<u16> {
+    if let Some(evidence) = data.get("evidence").and_then(Value::as_array) {
+        let mut landing_code = None;
+        for item in evidence {
+            let module = item.get("module").and_then(Value::as_str).unwrap_or("");
+            if matches!(module, "https" | "http")
+                && let Some(code) = item
+                    .pointer("/result/response/status_code")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+            {
+                return Some(code);
+            }
+            if module == "web_assets"
+                && landing_code.is_none()
+                && let Some(code) = item
+                    .pointer("/result/landing/status_code")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+            {
+                landing_code = Some(code);
+            }
+        }
+        if landing_code.is_some() {
+            return landing_code;
+        }
+    }
+    data.pointer("/response/status_code")
+        .or_else(|| data.pointer("/result/response/status_code"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+}
+
+fn extract_http_host(data: &Value) -> Option<String> {
+    if let Some(evidence) = data.get("evidence").and_then(Value::as_array) {
+        for item in evidence {
+            let module = item.get("module").and_then(Value::as_str).unwrap_or("");
+            if matches!(module, "https" | "http")
+                && let Some(host) = item
+                    .pointer("/result/response/request/host")
+                    .or_else(|| item.pointer("/result/response/request/url/host"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            {
+                return Some(
+                    host.chars()
+                        .take(255)
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+            }
+        }
+    }
+    data.pointer("/response/request/host")
+        .or_else(|| data.pointer("/result/response/request/host"))
+        .or_else(|| data.get("domain"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(255).collect::<String>().to_ascii_lowercase())
+}
+
+fn extract_tls_sni(handshake: &Value, data: &Value) -> Option<String> {
+    handshake
+        .pointer("/client_hello/server_name")
+        .or_else(|| data.get("sni"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.trim_end_matches('.')
+                .chars()
+                .take(253)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
 }
 
 pub(crate) fn normalize_http_header_name(name: &str) -> Option<String> {
