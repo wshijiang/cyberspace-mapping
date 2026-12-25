@@ -199,13 +199,13 @@ CREATE INDEX IF NOT EXISTS intel_record_attack_types ON intel_record USING GIN (
 CREATE INDEX IF NOT EXISTS intel_record_queue ON intel_record(status,created_at);
 CREATE INDEX IF NOT EXISTS intel_record_status_created_id ON intel_record(status,created_at DESC,id DESC);
 CREATE INDEX IF NOT EXISTS intel_record_source_status_created_id ON intel_record(source_id,status,created_at DESC,id DESC);
+ALTER TABLE intel_record ADD COLUMN IF NOT EXISTS observed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS intel_record_approved_state_cover ON intel_record(source_id,(COALESCE(observed_at,created_at))) INCLUDE (kind,origin,valid_until,observed_at,created_at,id) WHERE status='approved';
 CREATE INDEX IF NOT EXISTS intel_record_approved_valid_until ON intel_record(source_id,valid_until) INCLUDE (kind,origin,observed_at,created_at,id) WHERE status='approved' AND valid_until IS NOT NULL;
 CREATE INDEX IF NOT EXISTS intel_record_observed_at_missing ON intel_record(id) WHERE observed_at IS NULL;
 ALTER TABLE intel_record SET (autovacuum_vacuum_insert_scale_factor = 0.05, autovacuum_vacuum_insert_threshold = 1000);
 CREATE INDEX IF NOT EXISTS intel_sync_source_history ON intel_sync_run(source_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS intel_article_pending ON intel_article(available_at,created_at) WHERE status IN ('queued','running');
-ALTER TABLE intel_record ADD COLUMN IF NOT EXISTS observed_at TIMESTAMPTZ;
 CREATE OR REPLACE FUNCTION intel_observed_time(value TEXT) RETURNS TIMESTAMPTZ LANGUAGE plpgsql STABLE AS $$
 BEGIN
  IF value IS NULL OR length(value)>100 THEN RETURN NULL; END IF;

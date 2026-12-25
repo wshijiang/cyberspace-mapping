@@ -91,6 +91,7 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | 环境变量 | 类型 | 容器默认值 | 作用与约束 |
 | --- | --- | --- | --- |
 | `NM__SERVER__HOST` | 字符串 | `0.0.0.0` | 容器内监听地址，不能为空；宿主机绑定地址由 `SERVER_BIND_ADDRESS` 控制 |
+| `NM__SERVER__HOSTS` | JSON 字符串数组 | `[]` | 可选多地址监听列表（支持仅主机/IP 复用端口或 `host:port` / `[ipv6]:port`），非空时优先于 `NM__SERVER__HOST` |
 | `NM__SERVER__PORT` | 整数 | `9999` | 容器监听端口，正常部署使用 1–65535；Compose 映射与镜像健康检查均使用此变量 |
 | `NM__SERVER__ENCRYPT_KEY` | 字符串 | 无可用默认值，必填 | 32 字节 Base64 密钥，通常为 44 字符；用 `openssl rand -base64 32` 生成并长期保存 |
 | `NM__SERVER__MAX_BODY_SIZE` | 整数，字节 | `67108864` | 全局请求体上限，必须大于 0；部分接口有独立上限，见[扫描器诊断](SCANNER_DIAGNOSTICS.md) |
