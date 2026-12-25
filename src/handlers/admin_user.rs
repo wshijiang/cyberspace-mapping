@@ -36,6 +36,9 @@ struct NormalizedUserListQuery {
     status: String,
 }
 
+const ACTIVE_LOCK_CONDITION_SQL: &str = "(u.limit_login = TRUE AND (u.limit_at IS NULL OR u.limit_time IS NULL OR u.limit_time <= 0 OR u.limit_at + u.limit_time::BIGINT * 1000 > (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT))";
+const NOT_ACTIVE_LOCK_CONDITION_SQL: &str = "(u.limit_login = FALSE OR (u.limit_at IS NOT NULL AND u.limit_time IS NOT NULL AND u.limit_time > 0 AND u.limit_at + u.limit_time::BIGINT * 1000 <= (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT))";
+
 fn user_list_filter<'a>(
     search: &'a Option<String>,
     role: &'a Option<i32>,
@@ -55,16 +58,17 @@ fn user_list_filter<'a>(
         params.push(value);
         conditions.push(format!("u.role = ${}", params.len()));
     }
-    conditions.push(
-        match status {
-            "deleted" => "u.deleted_at IS NOT NULL",
-            "active" => "u.deleted_at IS NULL AND u.disabled_at IS NULL AND u.limit_login = FALSE",
-            "disabled" => "u.deleted_at IS NULL AND u.disabled_at IS NOT NULL",
-            "locked" => "u.deleted_at IS NULL AND u.disabled_at IS NULL AND u.limit_login = TRUE",
-            _ => "u.deleted_at IS NULL",
-        }
-        .to_owned(),
-    );
+    conditions.push(match status {
+        "deleted" => "u.deleted_at IS NOT NULL".to_owned(),
+        "active" => format!(
+            "u.deleted_at IS NULL AND u.disabled_at IS NULL AND {NOT_ACTIVE_LOCK_CONDITION_SQL}"
+        ),
+        "disabled" => "u.deleted_at IS NULL AND u.disabled_at IS NOT NULL".to_owned(),
+        "locked" => format!(
+            "u.deleted_at IS NULL AND u.disabled_at IS NULL AND {ACTIVE_LOCK_CONDITION_SQL}"
+        ),
+        _ => "u.deleted_at IS NULL".to_owned(),
+    });
     (conditions.join(" AND "), params)
 }
 
@@ -269,7 +273,7 @@ pub async fn list_users(
          (cardinality(u.login_ip_allowlist) + cardinality(u.login_ip_group_ids)) AS login_ip_allowlist_count, \
          CASE WHEN u.deleted_at IS NOT NULL THEN 'deleted' \
               WHEN u.disabled_at IS NOT NULL THEN 'disabled' \
-              WHEN u.limit_login THEN 'locked' ELSE 'active' END AS status, \
+              WHEN (u.limit_login = TRUE AND (u.limit_at IS NULL OR u.limit_time IS NULL OR u.limit_time <= 0 OR u.limit_at + u.limit_time::BIGINT * 1000 > (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT)) THEN 'locked' ELSE 'active' END AS status, \
          (SELECT COUNT(*) FROM session s WHERE s.user_id = u.id AND s.is_enable = TRUE \
           AND s.deleted_at IS NULL \
           AND s.create_time + s.ttl::BIGINT * 1000 > \
@@ -307,9 +311,9 @@ pub async fn list_users(
     let stats = match conn
         .query_one(
             "SELECT COUNT(*) AS total, \
-             COUNT(*) FILTER (WHERE disabled_at IS NULL AND limit_login = FALSE) AS active, \
+             COUNT(*) FILTER (WHERE disabled_at IS NULL AND (limit_login = FALSE OR (limit_at IS NOT NULL AND limit_time IS NOT NULL AND limit_time > 0 AND limit_at + limit_time::BIGINT * 1000 <= (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT))) AS active, \
              COUNT(*) FILTER (WHERE disabled_at IS NOT NULL) AS disabled, \
-             COUNT(*) FILTER (WHERE disabled_at IS NULL AND limit_login = TRUE) AS locked, \
+             COUNT(*) FILTER (WHERE disabled_at IS NULL AND limit_login = TRUE AND (limit_at IS NULL OR limit_time IS NULL OR limit_time <= 0 OR limit_at + limit_time::BIGINT * 1000 > (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT)) AS locked, \
              (SELECT COUNT(*) FROM session s JOIN users su ON su.id = s.user_id \
               WHERE s.is_enable = TRUE AND s.deleted_at IS NULL \
               AND su.role IN (1, 2, 3, 4) AND su.deleted_at IS NULL \
@@ -387,13 +391,15 @@ pub async fn get_user_detail(
     };
     let row = match conn
         .query_opt(
-            "SELECT u.id, u.username, u.email, u.role, u.enable_2fa, u.limit_login, u.sso_only, \
+            "SELECT u.id, u.username, u.email, u.role, u.enable_2fa, \
+             (u.limit_login = TRUE AND (u.limit_at IS NULL OR u.limit_time IS NULL OR u.limit_time <= 0 OR u.limit_at + u.limit_time::BIGINT * 1000 > (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT)) AS limit_login, \
+             u.sso_only, \
              u.create_time, u.update_at, u.last_login_at, u.last_login_ip, u.disabled_at, u.deleted_at, \
              u.access_policy, \
              (cardinality(u.login_ip_allowlist) + cardinality(u.login_ip_group_ids)) AS login_ip_allowlist_count, \
              CASE WHEN u.deleted_at IS NOT NULL THEN 'deleted' \
                   WHEN u.disabled_at IS NOT NULL THEN 'disabled' \
-                  WHEN u.limit_login THEN 'locked' ELSE 'active' END AS status, \
+                  WHEN (u.limit_login = TRUE AND (u.limit_at IS NULL OR u.limit_time IS NULL OR u.limit_time <= 0 OR u.limit_at + u.limit_time::BIGINT * 1000 > (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT)) THEN 'locked' ELSE 'active' END AS status, \
              (SELECT COUNT(*) FROM session s WHERE s.user_id = u.id AND s.is_enable = TRUE \
               AND s.deleted_at IS NULL \
               AND s.create_time + s.ttl::BIGINT * 1000 > \

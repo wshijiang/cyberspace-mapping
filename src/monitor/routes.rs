@@ -170,6 +170,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/config/sso/pilot", "读取 SSO 试点绑定状态"),
     ("GET /api/config/sso/scim", "读取 SCIM v2 配置"),
     ("GET /api/domain-discovery/settings", "读取域名发现代理"),
+    ("GET /api/config/security/login-lockout", "读取登录锁定策略"),
     ("GET /api/config/security/session", "读取会话有效期"),
     (
         "GET /api/config/security/trusted-proxies",
@@ -345,6 +346,10 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "POST /api/domain-discovery/settings/test",
         "测试域名发现代理",
     ),
+    (
+        "POST /api/config/security/login-lockout",
+        "提交登录锁定策略",
+    ),
     ("POST /api/config/security/session", "提交会话有效期"),
     (
         "POST /api/config/security/trusted-proxies",
@@ -365,6 +370,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "POST /api/federation/sources/{id}/test",
         "测试联测数据源连接",
     ),
+    ("POST /api/auth/session/keepalive", "保活延长当前会话有效期"),
     ("POST /api/login", "提交账户登录"),
     ("POST /api/mail/smtp/test", "系统设置 · 提交"),
     (

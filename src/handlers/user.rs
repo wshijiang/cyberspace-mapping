@@ -1,5 +1,5 @@
 use actix_web::cookie::time::OffsetDateTime;
-use actix_web::http::header;
+use actix_web::http::{StatusCode, header};
 use actix_web::{HttpRequest, HttpResponse, Responder, cookie, cookie::Cookie, get, post, web};
 use deadpool_postgres::Pool;
 use serde_json::json;
@@ -19,7 +19,9 @@ use crate::client_ip::request_ip;
 use crate::config::{PasswordHashConfig, SecurityConfig, ServerConfig};
 use crate::handlers::ReceiveLoginInfo;
 use crate::handlers::login_record::{login_failure_event, record_completed_login};
-use crate::login::{LoginInvalidCredentials, LoginIpNotAllowlisted, user_login};
+use crate::login::{
+    LoginAccountLocked, LoginInvalidCredentials, LoginIpNotAllowlisted, user_login,
+};
 use crate::login_allowlist::{load_login_allowlist, login_ip_is_allowed};
 use crate::logs::write::{error_logs, error_logs_error, info_logs};
 use crate::mail_template::send_login_notification;
@@ -182,76 +184,98 @@ pub(crate) async fn user_login_h(
             duration_ms = verification_start.elapsed().as_millis() as u64
         );
     }
-    let login_result =
-        match user_login(&receiveinfo.username, &receiveinfo.password, source_ip, p).await {
-            Ok(value) => value,
-            Err(e) => {
-                let ip_denied = e.downcast_ref::<LoginIpNotAllowlisted>();
-                let invalid_credentials = e.downcast_ref::<LoginInvalidCredentials>().is_some();
-                let reason = if ip_denied.is_some() {
-                    "ip_not_allowlisted"
-                } else if invalid_credentials {
-                    "invalid_credentials"
-                } else {
-                    "login_internal_error"
-                };
-                set_reason(&req, reason);
-                let mut audit_event =
-                    login_failure_event(None, &receiveinfo.username, reason, "password");
-                if let Ok(device_val) =
-                    serde_json::to_value(crate::client_device::parse_from_request(&req))
-                {
-                    audit_event.metadata["client_device"] = device_val;
-                }
-                if !invalid_credentials && ip_denied.is_none() {
-                    audit_event.response_status = Some(500);
-                }
-                if let Some(denied) = ip_denied {
-                    audit_event.resource_type = Some("user".to_owned());
-                    audit_event.resource_id = Some(denied.user_id.to_string());
-                    audit_event.response_status = Some(403);
-                }
-                write_standalone(p, &AuditContext::from_request(&req), &audit_event).await;
-                if invalid_credentials || ip_denied.is_some() {
-                    warn!(
-                        event = "UserLoginRejected",
-                        operation = "authenticate_user",
-                        reason_code = reason,
-                        outcome = "login_denied",
-                        username = %receiveinfo.username,
-                    );
-                } else {
-                    error_logs_error(&req, "UserLoginError", "authenticate_user", e.as_ref());
-                }
-                let body = if ip_denied.is_some() {
-                    json!({
-                        "success": false,
-                        "code": "login_ip_not_allowlisted",
-                        "message": "当前 IP 不在该账号的登录白名单中"
-                    })
-                } else {
-                    json!({
-                        "success": false,
-                        "message": "登录失败"
-                    })
-                };
-                let total_es = total_start.elapsed();
-                let login_function = start.elapsed();
-                tracing::debug!(
-                    event = "LoginCompleted",
-                    total_ms = total_es.as_millis() as u64,
-                    authentication_ms = login_function.as_millis() as u64,
-                    reason_code = reason
-                );
-                return if ip_denied.is_some() {
-                    HttpResponse::Forbidden().json(body)
-                } else if !invalid_credentials {
-                    HttpResponse::InternalServerError().json(body)
-                } else {
-                    HttpResponse::Unauthorized().json(body)
-                };
+    let login_result = match user_login(&receiveinfo.username, &receiveinfo.password, source_ip, p)
+        .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            let ip_denied = e.downcast_ref::<LoginIpNotAllowlisted>();
+            let account_locked = e.downcast_ref::<LoginAccountLocked>();
+            let invalid_credentials = e.downcast_ref::<LoginInvalidCredentials>().is_some();
+            let reason = if ip_denied.is_some() {
+                "ip_not_allowlisted"
+            } else if account_locked.is_some() {
+                "account_locked"
+            } else if invalid_credentials {
+                "invalid_credentials"
+            } else {
+                "login_internal_error"
+            };
+            set_reason(&req, reason);
+            let mut audit_event =
+                login_failure_event(None, &receiveinfo.username, reason, "password");
+            if let Ok(device_val) =
+                serde_json::to_value(crate::client_device::parse_from_request(&req))
+            {
+                audit_event.metadata["client_device"] = device_val;
             }
-        };
+            if !invalid_credentials && ip_denied.is_none() && account_locked.is_none() {
+                audit_event.response_status = Some(500);
+            }
+            if let Some(denied) = ip_denied {
+                audit_event.resource_type = Some("user".to_owned());
+                audit_event.resource_id = Some(denied.user_id.to_string());
+                audit_event.response_status = Some(403);
+            } else if let Some(locked) = account_locked {
+                audit_event.resource_type = Some("user".to_owned());
+                audit_event.resource_id = Some(locked.user_id.to_string());
+                audit_event.response_status = Some(423);
+                audit_event.metadata["remaining_seconds"] = json!(locked.remaining_seconds);
+            }
+            write_standalone(p, &AuditContext::from_request(&req), &audit_event).await;
+            if invalid_credentials || ip_denied.is_some() || account_locked.is_some() {
+                warn!(
+                    event = "UserLoginRejected",
+                    operation = "authenticate_user",
+                    reason_code = reason,
+                    outcome = "login_denied",
+                    username = %receiveinfo.username,
+                );
+            } else {
+                error_logs_error(&req, "UserLoginError", "authenticate_user", e.as_ref());
+            }
+            let body = if ip_denied.is_some() {
+                json!({
+                    "success": false,
+                    "code": "login_ip_not_allowlisted",
+                    "message": "当前 IP 不在该账号的登录白名单中"
+                })
+            } else if let Some(locked) = account_locked {
+                let remaining_minutes = locked.remaining_seconds.saturating_add(59) / 60;
+                json!({
+                    "success": false,
+                    "code": "login_account_locked",
+                    "message": "账号已被临时锁定",
+                    "description": format!("连续登录失败次数过多，请约 {} 分钟后再试。", remaining_minutes.max(1)),
+                    "retry_after": locked.remaining_seconds
+                })
+            } else {
+                json!({
+                    "success": false,
+                    "message": "登录失败"
+                })
+            };
+            let total_es = total_start.elapsed();
+            let login_function = start.elapsed();
+            tracing::debug!(
+                event = "LoginCompleted",
+                total_ms = total_es.as_millis() as u64,
+                authentication_ms = login_function.as_millis() as u64,
+                reason_code = reason
+            );
+            return if ip_denied.is_some() {
+                HttpResponse::Forbidden().json(body)
+            } else if let Some(locked) = account_locked {
+                HttpResponse::build(StatusCode::LOCKED)
+                    .insert_header((header::RETRY_AFTER, locked.remaining_seconds.to_string()))
+                    .json(body)
+            } else if !invalid_credentials {
+                HttpResponse::InternalServerError().json(body)
+            } else {
+                HttpResponse::Unauthorized().json(body)
+            };
+        }
+    };
     let t_session = login_result.session;
     let csrf_token = login_result.csrf_token;
     let enable_twofa = login_result.enable_2fa;

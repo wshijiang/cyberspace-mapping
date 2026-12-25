@@ -489,6 +489,7 @@ ALTER TABLE session ADD COLUMN IF NOT EXISTS deleted_by_user_id INT;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS account_binding_verified_until TIMESTAMPTZ;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS account_profile_verified_until TIMESTAMPTZ;
 ALTER TABLE session ADD COLUMN IF NOT EXISTS pending_totp_authorized BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE session ADD COLUMN IF NOT EXISTS keepalive_extended_seconds INT NOT NULL DEFAULT 0;
 DO $$
 BEGIN
 	IF NOT EXISTS (
@@ -1065,6 +1066,18 @@ CREATE TABLE IF NOT EXISTS runtime_configuration_revision (
 
 INSERT INTO setting (item_type, key, value)
 VALUES ('security', 'session_ttl_seconds', '2700')
+ON CONFLICT (item_type, key) DO NOTHING;
+
+INSERT INTO setting (item_type, key, value)
+VALUES ('security', 'session_keepalive_max_seconds', '0')
+ON CONFLICT (item_type, key) DO NOTHING;
+
+INSERT INTO setting (item_type, key, value)
+VALUES ('security', 'login_max_retries', '3')
+ON CONFLICT (item_type, key) DO NOTHING;
+
+INSERT INTO setting (item_type, key, value)
+VALUES ('security', 'login_lock_minutes', '30')
 ON CONFLICT (item_type, key) DO NOTHING;
 
 INSERT INTO setting (item_type, key, value)

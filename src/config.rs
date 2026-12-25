@@ -1703,10 +1703,70 @@ pub struct ScanSettingsResponse {
     pub default_scan_profile: String,
 }
 
+pub const DEFAULT_LOGIN_MAX_RETRIES: i32 = 3;
+pub const MIN_LOGIN_MAX_RETRIES: i32 = 1;
+pub const MAX_LOGIN_MAX_RETRIES: i32 = 4;
+pub const DEFAULT_LOGIN_LOCK_MINUTES: i32 = 30;
+pub const MIN_LOGIN_LOCK_MINUTES: i32 = 1;
+pub const MAX_LOGIN_LOCK_MINUTES: i32 = 24 * 60;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginLockoutSettingsRequest {
+    pub max_login_retries: i32,
+    pub lock_minutes: i32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginLockoutSettingsResponse {
+    pub max_login_retries: i32,
+    pub lock_minutes: i32,
+    pub minimum_retries: i32,
+    pub maximum_retries: i32,
+    pub minimum_lock_minutes: i32,
+    pub maximum_lock_minutes: i32,
+}
+
+impl LoginLockoutSettingsResponse {
+    pub fn new(max_login_retries: i32, lock_minutes: i32) -> Self {
+        Self {
+            max_login_retries,
+            lock_minutes,
+            minimum_retries: MIN_LOGIN_MAX_RETRIES,
+            maximum_retries: MAX_LOGIN_MAX_RETRIES,
+            minimum_lock_minutes: MIN_LOGIN_LOCK_MINUTES,
+            maximum_lock_minutes: MAX_LOGIN_LOCK_MINUTES,
+        }
+    }
+}
+
+pub fn validate_login_lockout_settings(
+    max_login_retries: i32,
+    lock_minutes: i32,
+) -> Result<(i32, i32), &'static str> {
+    if !(MIN_LOGIN_MAX_RETRIES..=MAX_LOGIN_MAX_RETRIES).contains(&max_login_retries) {
+        return Err("限制登录错误次数必须在 1 到 4 次之间");
+    }
+    if !(MIN_LOGIN_LOCK_MINUTES..=MAX_LOGIN_LOCK_MINUTES).contains(&lock_minutes) {
+        return Err("锁定时间必须在 1 分钟到 24 小时之间");
+    }
+    Ok((max_login_retries, lock_minutes))
+}
+
+pub const DEFAULT_SESSION_KEEPALIVE_MAX_MINUTES: i32 = 0;
+pub const MIN_SESSION_KEEPALIVE_MAX_MINUTES: i32 = 0;
+pub const MAX_SESSION_KEEPALIVE_MAX_MINUTES: i32 = 360;
+pub const SESSION_KEEPALIVE_STEP_MINUTES: i32 = 10;
+pub const SESSION_KEEPALIVE_INCREMENT_SECONDS: i32 = SESSION_KEEPALIVE_STEP_MINUTES * 60;
+pub const SESSION_KEEPALIVE_WINDOW_SECONDS: i32 = 120;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSettingsRequest {
     pub session_ttl_minutes: i32,
+    #[serde(default)]
+    pub keepalive_max_minutes: Option<i32>,
     #[serde(default)]
     pub invalidate_other_sessions: bool,
 }
@@ -1717,15 +1777,29 @@ pub struct SessionSettingsResponse {
     pub session_ttl_minutes: i32,
     pub minimum_minutes: i32,
     pub maximum_minutes: i32,
+    pub keepalive_max_minutes: i32,
+    pub keepalive_minimum_minutes: i32,
+    pub keepalive_maximum_minutes: i32,
+    pub keepalive_step_minutes: i32,
+    pub keepalive_increment_minutes: i32,
     pub invalidated_session_count: u64,
 }
 
 impl SessionSettingsResponse {
-    pub fn new(session_ttl_seconds: i32, invalidated_session_count: u64) -> Self {
+    pub fn new(
+        session_ttl_seconds: i32,
+        keepalive_max_seconds: i32,
+        invalidated_session_count: u64,
+    ) -> Self {
         Self {
             session_ttl_minutes: session_ttl_seconds / 60,
             minimum_minutes: MIN_SESSION_TTL_MINUTES,
             maximum_minutes: MAX_SESSION_TTL_MINUTES,
+            keepalive_max_minutes: keepalive_max_seconds / 60,
+            keepalive_minimum_minutes: MIN_SESSION_KEEPALIVE_MAX_MINUTES,
+            keepalive_maximum_minutes: MAX_SESSION_KEEPALIVE_MAX_MINUTES,
+            keepalive_step_minutes: SESSION_KEEPALIVE_STEP_MINUTES,
+            keepalive_increment_minutes: SESSION_KEEPALIVE_STEP_MINUTES,
             invalidated_session_count,
         }
     }
@@ -1736,6 +1810,18 @@ pub fn session_ttl_seconds_from_minutes(minutes: i32) -> Result<i32, &'static st
         return Err("会话有效期必须在 5 分钟到 24 小时之间");
     }
     minutes.checked_mul(60).ok_or("会话有效期超出允许范围")
+}
+
+pub fn session_keepalive_max_seconds_from_minutes(minutes: i32) -> Result<i32, &'static str> {
+    if !(MIN_SESSION_KEEPALIVE_MAX_MINUTES..=MAX_SESSION_KEEPALIVE_MAX_MINUTES).contains(&minutes) {
+        return Err("保活延长会话有效期必须在 0 到 360 分钟之间");
+    }
+    if minutes % SESSION_KEEPALIVE_STEP_MINUTES != 0 {
+        return Err("保活延长会话有效期必须为 10 分钟的整数倍");
+    }
+    minutes
+        .checked_mul(60)
+        .ok_or("保活延长会话有效期超出允许范围")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2343,6 +2429,30 @@ mod tests {
         assert_eq!(session_ttl_seconds_from_minutes(1440), Ok(86_400));
         assert!(session_ttl_seconds_from_minutes(4).is_err());
         assert!(session_ttl_seconds_from_minutes(1441).is_err());
+    }
+
+    #[test]
+    fn login_lockout_settings_are_bounded() {
+        use crate::config::validate_login_lockout_settings;
+        assert_eq!(validate_login_lockout_settings(3, 30), Ok((3, 30)));
+        assert_eq!(validate_login_lockout_settings(1, 1), Ok((1, 1)));
+        assert_eq!(validate_login_lockout_settings(4, 1440), Ok((4, 1440)));
+        assert!(validate_login_lockout_settings(0, 30).is_err());
+        assert!(validate_login_lockout_settings(5, 30).is_err());
+        assert!(validate_login_lockout_settings(3, 0).is_err());
+        assert!(validate_login_lockout_settings(3, 1441).is_err());
+    }
+
+    #[test]
+    fn session_keepalive_minutes_are_bounded_and_stepped_by_ten() {
+        use crate::config::session_keepalive_max_seconds_from_minutes;
+        assert_eq!(session_keepalive_max_seconds_from_minutes(0), Ok(0));
+        assert_eq!(session_keepalive_max_seconds_from_minutes(10), Ok(600));
+        assert_eq!(session_keepalive_max_seconds_from_minutes(360), Ok(21_600));
+        assert!(session_keepalive_max_seconds_from_minutes(-10).is_err());
+        assert!(session_keepalive_max_seconds_from_minutes(5).is_err());
+        assert!(session_keepalive_max_seconds_from_minutes(365).is_err());
+        assert!(session_keepalive_max_seconds_from_minutes(370).is_err());
     }
 
     #[test]

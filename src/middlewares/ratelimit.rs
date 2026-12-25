@@ -175,6 +175,11 @@ fn policy_for_path(path: &str) -> Option<RateLimitPolicy> {
             window: Duration::from_secs(60),
             message: "登录尝试过于频繁，请稍后再试",
         }),
+        "/api/auth/session/keepalive" => Some(RateLimitPolicy {
+            max_requests: 30,
+            window: Duration::from_secs(60),
+            message: "会话保活请求过于频繁，请稍后再试",
+        }),
         "/api/totp/verify" => Some(RateLimitPolicy {
             max_requests: 10,
             window: Duration::from_secs(60),

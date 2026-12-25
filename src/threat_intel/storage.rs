@@ -904,6 +904,190 @@ pub(super) async fn records(pool: &Pool, user: &UserBaseI, q: &ListQuery) -> Res
         return Err(Error::bad("intel_invalid_query"));
     }
     let c = pool.get().await?;
+    let has_text_or_attack = !query.is_empty() || !attack.is_empty();
+    if !has_text_or_attack && matches!(status, "approved" | "expired") {
+        let mut filter_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> =
+            Vec::new();
+        let source_filter = if let Some(source_id) = q.source_id {
+            filter_params.push(Box::new(source_id));
+            format!(" AND s.id=${}", filter_params.len())
+        } else {
+            String::new()
+        };
+        let kind_filter = if !kind.is_empty() {
+            filter_params.push(Box::new(kind.to_owned()));
+            format!(" AND r.kind=${}", filter_params.len())
+        } else {
+            String::new()
+        };
+        let base_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = filter_params
+            .iter()
+            .map(|param| param.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let mut page_params = base_params.clone();
+        let offset_param_idx = page_params.len() + 1;
+        page_params.push(&offset);
+
+        let page_sql = if status == "approved" {
+            format!(
+                "WITH active_ai AS MATERIALIZED ( \
+                    SELECT DISTINCT l.record_id \
+                    FROM intel_article_record l \
+                    JOIN intel_article a ON a.id=l.article_id \
+                    WHERE a.deleted_at IS NULL \
+                 ), \
+                 page AS ( \
+                    SELECT r.*, s.name AS source_name, \
+                        LEAST(r.valid_until, CASE WHEN s.expiry_months>0 THEN COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months) END) AS effective_valid_until, \
+                        FALSE AS expired \
+                    FROM intel_record r \
+                    JOIN intel_source s ON s.id=r.source_id \
+                    WHERE s.deleted_at IS NULL{source_filter} \
+                      AND r.status='approved'{kind_filter} \
+                      AND (r.valid_until IS NULL OR r.valid_until>NOW()) \
+                      AND (s.expiry_months=0 OR COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months)>NOW()) \
+                      AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai)) \
+                    ORDER BY r.created_at DESC, r.id DESC \
+                    LIMIT 50 OFFSET ${offset_param_idx} \
+                 ) \
+                 SELECT p.*, \
+                    CASE WHEN p.origin='ai' THEN ( \
+                        SELECT a.id FROM intel_article_record l \
+                        JOIN intel_article a ON a.id=l.article_id \
+                        WHERE l.record_id=p.id AND a.source_id=p.source_id AND a.deleted_at IS NULL \
+                        ORDER BY (a.id=p.article_id) DESC, a.created_at DESC, a.id DESC LIMIT 1 \
+                    ) END AS active_article_id, \
+                    COALESCE(rv.attribution,'{{}}'::JSONB) AS reviewed_attribution \
+                 FROM page p \
+                 LEFT JOIN intel_review rv ON rv.id=p.review_id AND rv.record_id=p.id \
+                 ORDER BY p.created_at DESC, p.id DESC"
+            )
+        } else {
+            format!(
+                "WITH active_ai AS MATERIALIZED ( \
+                    SELECT DISTINCT l.record_id \
+                    FROM intel_article_record l \
+                    JOIN intel_article a ON a.id=l.article_id \
+                    WHERE a.deleted_at IS NULL \
+                 ), \
+                 expired_ids AS ( \
+                    SELECT r.id, r.created_at \
+                    FROM intel_source s \
+                    JOIN intel_record r ON r.source_id=s.id \
+                    WHERE s.deleted_at IS NULL{source_filter} \
+                      AND s.expiry_months>0 \
+                      AND r.status='approved'{kind_filter} \
+                      AND COALESCE(r.observed_at,r.created_at)<=NOW()-make_interval(months=>s.expiry_months)+INTERVAL '4 days' \
+                      AND COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months)<=NOW() \
+                      AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai)) \
+                    UNION ALL \
+                    SELECT r.id, r.created_at \
+                    FROM intel_source s \
+                    JOIN intel_record r ON r.source_id=s.id \
+                    WHERE s.deleted_at IS NULL{source_filter} \
+                      AND r.status='approved'{kind_filter} \
+                      AND r.valid_until IS NOT NULL AND r.valid_until<=NOW() \
+                      AND (s.expiry_months=0 OR COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months)>NOW()) \
+                      AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai)) \
+                 ), \
+                 page_ids AS ( \
+                    SELECT id, created_at FROM expired_ids \
+                    ORDER BY created_at DESC, id DESC \
+                    LIMIT 50 OFFSET ${offset_param_idx} \
+                 ), \
+                 page AS ( \
+                    SELECT r.*, s.name AS source_name, \
+                        LEAST(r.valid_until, CASE WHEN s.expiry_months>0 THEN COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months) END) AS effective_valid_until, \
+                        TRUE AS expired \
+                    FROM page_ids pi \
+                    JOIN intel_record r ON r.id=pi.id \
+                    JOIN intel_source s ON s.id=r.source_id \
+                 ) \
+                 SELECT p.*, \
+                    CASE WHEN p.origin='ai' THEN ( \
+                        SELECT a.id FROM intel_article_record l \
+                        JOIN intel_article a ON a.id=l.article_id \
+                        WHERE l.record_id=p.id AND a.source_id=p.source_id AND a.deleted_at IS NULL \
+                        ORDER BY (a.id=p.article_id) DESC, a.created_at DESC, a.id DESC LIMIT 1 \
+                    ) END AS active_article_id, \
+                    COALESCE(rv.attribution,'{{}}'::JSONB) AS reviewed_attribution \
+                 FROM page p \
+                 LEFT JOIN intel_review rv ON rv.id=p.review_id AND rv.record_id=p.id \
+                 ORDER BY p.created_at DESC, p.id DESC"
+            )
+        };
+        let rows = c.query(&page_sql, &page_params).await?;
+        let total = if offset == 0 && rows.len() < 50 {
+            rows.len() as i64
+        } else if status == "approved" {
+            let count_sql = format!(
+                "WITH active_ai AS MATERIALIZED ( \
+                    SELECT DISTINCT l.record_id \
+                    FROM intel_article_record l \
+                    JOIN intel_article a ON a.id=l.article_id \
+                    WHERE a.deleted_at IS NULL \
+                 ) \
+                 SELECT COALESCE(SUM( \
+                    CASE WHEN s.expiry_months=0 THEN ( \
+                        SELECT COUNT(*)::BIGINT FROM intel_record r \
+                        WHERE r.status='approved' AND r.source_id=s.id{kind_filter} \
+                          AND (r.valid_until IS NULL OR r.valid_until>NOW()) \
+                          AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai)) \
+                    ) ELSE ( \
+                        SELECT COUNT(*)::BIGINT FROM intel_record r \
+                        WHERE r.status='approved' AND r.source_id=s.id{kind_filter} \
+                          AND COALESCE(r.observed_at,r.created_at)>NOW()-make_interval(months=>s.expiry_months)-INTERVAL '4 days' \
+                          AND COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months)>NOW() \
+                          AND (r.valid_until IS NULL OR r.valid_until>NOW()) \
+                          AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai)) \
+                    ) END \
+                 ), 0)::BIGINT \
+                 FROM intel_source s \
+                 WHERE s.deleted_at IS NULL{source_filter}"
+            );
+            c.query_one(&count_sql, &base_params)
+                .await?
+                .get::<_, i64>(0)
+        } else {
+            let count_sql = format!(
+                "WITH active_ai AS MATERIALIZED ( \
+                    SELECT DISTINCT l.record_id \
+                    FROM intel_article_record l \
+                    JOIN intel_article a ON a.id=l.article_id \
+                    WHERE a.deleted_at IS NULL \
+                 ) \
+                 SELECT COALESCE(SUM( \
+                    CASE WHEN s.expiry_months=0 THEN ( \
+                        SELECT COUNT(*)::BIGINT FROM intel_record r \
+                        WHERE r.status='approved' AND r.source_id=s.id{kind_filter} \
+                          AND r.valid_until IS NOT NULL AND r.valid_until<=NOW() \
+                          AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai)) \
+                    ) ELSE ( \
+                        (SELECT COUNT(*)::BIGINT FROM intel_record r \
+                         WHERE r.status='approved' AND r.source_id=s.id{kind_filter} \
+                           AND COALESCE(r.observed_at,r.created_at)<=NOW()-make_interval(months=>s.expiry_months)+INTERVAL '4 days' \
+                           AND COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months)<=NOW() \
+                           AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai))) \
+                        + \
+                        (SELECT COUNT(*)::BIGINT FROM intel_record r \
+                         WHERE r.status='approved' AND r.source_id=s.id{kind_filter} \
+                           AND r.valid_until IS NOT NULL AND r.valid_until<=NOW() \
+                           AND COALESCE(r.observed_at,r.created_at)+make_interval(months=>s.expiry_months)>NOW() \
+                           AND (r.origin<>'ai' OR r.id IN (SELECT record_id FROM active_ai))) \
+                    ) END \
+                 ), 0)::BIGINT \
+                 FROM intel_source s \
+                 WHERE s.deleted_at IS NULL{source_filter}"
+            );
+            c.query_one(&count_sql, &base_params)
+                .await?
+                .get::<_, i64>(0)
+        };
+        return Ok(
+            json!({"items":rows.iter().map(record_json).collect::<Vec<_>>(),"total":total,"offset":offset}),
+        );
+    }
+
     let mut conditions = Vec::new();
     let mut params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
     match status {
@@ -940,27 +1124,51 @@ pub(super) async fn records(pool: &Pool, user: &UserBaseI, q: &ListQuery) -> Res
         .collect();
     let offset_param_idx = page_params.len() + 1;
     page_params.push(&offset);
-    let page_sql = format!(
-        "WITH page AS ( \
-            SELECT r.* FROM intel_record_state r \
-            WHERE {where_sql} \
-            ORDER BY r.created_at DESC, r.id DESC \
-            LIMIT 50 OFFSET ${offset_param_idx} \
-         ) \
-         SELECT p.*, \
-            CASE WHEN p.origin='ai' THEN ( \
-                SELECT a.id FROM intel_article_record l \
-                JOIN intel_article a ON a.id=l.article_id \
-                WHERE l.record_id=p.id AND a.source_id=p.source_id AND a.deleted_at IS NULL \
-                ORDER BY (a.id=p.article_id) DESC, a.created_at DESC, a.id DESC LIMIT 1 \
-            ) END AS active_article_id, \
-            COALESCE(rv.attribution,'{{}}'::JSONB) AS reviewed_attribution \
-         FROM page p \
-         LEFT JOIN intel_review rv ON rv.id=p.review_id AND rv.record_id=p.id \
-         ORDER BY p.created_at DESC, p.id DESC"
-    );
+    let page_sql = if has_text_or_attack {
+        format!(
+            "WITH page AS ( \
+                SELECT r.*, COUNT(*) OVER()::BIGINT AS total_count FROM intel_record_state r \
+                WHERE {where_sql} \
+                ORDER BY r.created_at DESC, r.id DESC \
+                LIMIT 50 OFFSET ${offset_param_idx} \
+             ) \
+             SELECT p.*, \
+                CASE WHEN p.origin='ai' THEN ( \
+                    SELECT a.id FROM intel_article_record l \
+                    JOIN intel_article a ON a.id=l.article_id \
+                    WHERE l.record_id=p.id AND a.source_id=p.source_id AND a.deleted_at IS NULL \
+                    ORDER BY (a.id=p.article_id) DESC, a.created_at DESC, a.id DESC LIMIT 1 \
+                ) END AS active_article_id, \
+                COALESCE(rv.attribution,'{{}}'::JSONB) AS reviewed_attribution \
+             FROM page p \
+             LEFT JOIN intel_review rv ON rv.id=p.review_id AND rv.record_id=p.id \
+             ORDER BY p.created_at DESC, p.id DESC"
+        )
+    } else {
+        format!(
+            "WITH page AS ( \
+                SELECT r.* FROM intel_record_state r \
+                WHERE {where_sql} \
+                ORDER BY r.created_at DESC, r.id DESC \
+                LIMIT 50 OFFSET ${offset_param_idx} \
+             ) \
+             SELECT p.*, \
+                CASE WHEN p.origin='ai' THEN ( \
+                    SELECT a.id FROM intel_article_record l \
+                    JOIN intel_article a ON a.id=l.article_id \
+                    WHERE l.record_id=p.id AND a.source_id=p.source_id AND a.deleted_at IS NULL \
+                    ORDER BY (a.id=p.article_id) DESC, a.created_at DESC, a.id DESC LIMIT 1 \
+                ) END AS active_article_id, \
+                COALESCE(rv.attribution,'{{}}'::JSONB) AS reviewed_attribution \
+             FROM page p \
+             LEFT JOIN intel_review rv ON rv.id=p.review_id AND rv.record_id=p.id \
+             ORDER BY p.created_at DESC, p.id DESC"
+        )
+    };
     let rows = c.query(&page_sql, &page_params).await?;
-    let total = if offset == 0 && rows.len() < 50 {
+    let total = if let Some(first) = rows.first().filter(|_| has_text_or_attack) {
+        first.get::<_, i64>("total_count")
+    } else if offset == 0 && rows.len() < 50 {
         rows.len() as i64
     } else {
         let count_params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params

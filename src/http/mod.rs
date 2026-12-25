@@ -152,6 +152,8 @@ fn configuration(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::utils::save_runtime_config_h);
     cfg.service(handlers::utils::get_mail_settings_h);
     cfg.service(handlers::utils::save_mail_settings_h);
+    cfg.service(handlers::utils::get_login_lockout_settings_h);
+    cfg.service(handlers::utils::save_login_lockout_settings_h);
     cfg.service(handlers::utils::get_session_settings_h);
     cfg.service(handlers::utils::save_session_settings_h);
     cfg.service(handlers::utils::get_trusted_proxy_settings_h);

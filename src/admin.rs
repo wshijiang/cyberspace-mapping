@@ -21,10 +21,15 @@ use uuid::Uuid;
 use crate::audit::{AuditContext, AuditEvent, write as write_audit};
 use crate::client_ip::display_ip;
 use crate::config::{
-    DEFAULT_SESSION_TTL_SECONDS, EmailConfig, MAX_SESSION_TTL_MINUTES, MIN_SESSION_TTL_MINUTES,
-    MailSettingsRequest, MailSettingsResponse, NotificationPreferences, PasswordHashConfig,
+    DEFAULT_LOGIN_LOCK_MINUTES, DEFAULT_LOGIN_MAX_RETRIES, DEFAULT_SESSION_KEEPALIVE_MAX_MINUTES,
+    DEFAULT_SESSION_TTL_SECONDS, EmailConfig, LoginLockoutSettingsRequest,
+    LoginLockoutSettingsResponse, MAX_LOGIN_LOCK_MINUTES, MAX_LOGIN_MAX_RETRIES,
+    MAX_SESSION_KEEPALIVE_MAX_MINUTES, MAX_SESSION_TTL_MINUTES, MIN_LOGIN_LOCK_MINUTES,
+    MIN_LOGIN_MAX_RETRIES, MIN_SESSION_TTL_MINUTES, MailSettingsRequest, MailSettingsResponse,
+    NotificationPreferences, PasswordHashConfig, SESSION_KEEPALIVE_INCREMENT_SECONDS,
     ScanSettingsRequest, ScanSettingsResponse, SessionSettingsRequest, SessionSettingsResponse,
-    SystemConfig, session_ttl_seconds_from_minutes,
+    SystemConfig, session_keepalive_max_seconds_from_minutes, session_ttl_seconds_from_minutes,
+    validate_login_lockout_settings,
 };
 use crate::{identity::decrypt_data, identity::encrypt_data};
 use crate::{
@@ -42,6 +47,9 @@ const NOTIFICATION_SETTING_TYPE: &str = "notification";
 const SMTP_SENDER_KEY: &str = "sender_key";
 const SECURITY_SETTING_TYPE: &str = "security";
 const SESSION_TTL_SETTING_KEY: &str = "session_ttl_seconds";
+const SESSION_KEEPALIVE_MAX_SETTING_KEY: &str = "session_keepalive_max_seconds";
+const LOGIN_MAX_RETRIES_SETTING_KEY: &str = "login_max_retries";
+const LOGIN_LOCK_MINUTES_SETTING_KEY: &str = "login_lock_minutes";
 const SCAN_SETTING_TYPE: &str = "scan";
 const DEFAULT_SCAN_PROFILE_SETTING_KEY: &str = "default_profile";
 const FALLBACK_SCAN_PROFILE: &str = crate::scan_control::profiles::FALLBACK_DEFAULT_PROFILE;
@@ -1300,6 +1308,96 @@ pub async fn write_scan_settings_to_database(
     })
 }
 
+/// 读取登录锁定策略。缺失或损坏的设置回退到默认 3 次 / 30 分钟。
+pub async fn get_login_lockout_policy_from_database(
+    pool: &deadpool_postgres::Pool,
+) -> Result<(i32, i32), Box<dyn std::error::Error>> {
+    let conn = pool.get().await?;
+    login_lockout_policy(&conn).await
+}
+
+pub(crate) async fn login_lockout_policy(
+    client: &impl deadpool_postgres::GenericClient,
+) -> Result<(i32, i32), Box<dyn std::error::Error>> {
+    let rows = client
+        .query(
+            "SELECT key, value FROM setting WHERE item_type = $1 AND key IN ($2, $3);",
+            &[
+                &SECURITY_SETTING_TYPE,
+                &LOGIN_MAX_RETRIES_SETTING_KEY,
+                &LOGIN_LOCK_MINUTES_SETTING_KEY,
+            ],
+        )
+        .await?;
+    let mut max_retries = DEFAULT_LOGIN_MAX_RETRIES;
+    let mut lock_minutes = DEFAULT_LOGIN_LOCK_MINUTES;
+    for row in rows {
+        let key: String = row.get("key");
+        let value: String = row.get("value");
+        match key.as_str() {
+            LOGIN_MAX_RETRIES_SETTING_KEY => {
+                if let Ok(parsed) = value.parse::<i32>()
+                    && (MIN_LOGIN_MAX_RETRIES..=MAX_LOGIN_MAX_RETRIES).contains(&parsed)
+                {
+                    max_retries = parsed;
+                }
+            }
+            LOGIN_LOCK_MINUTES_SETTING_KEY => {
+                if let Ok(parsed) = value.parse::<i32>()
+                    && (MIN_LOGIN_LOCK_MINUTES..=MAX_LOGIN_LOCK_MINUTES).contains(&parsed)
+                {
+                    lock_minutes = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((max_retries, lock_minutes))
+}
+
+pub async fn get_login_lockout_settings_from_database(
+    pool: &deadpool_postgres::Pool,
+) -> Result<LoginLockoutSettingsResponse, Box<dyn std::error::Error>> {
+    let (max_retries, lock_minutes) = get_login_lockout_policy_from_database(pool).await?;
+    Ok(LoginLockoutSettingsResponse::new(max_retries, lock_minutes))
+}
+
+pub async fn write_login_lockout_settings_to_database(
+    pool: &deadpool_postgres::Pool,
+    settings: &LoginLockoutSettingsRequest,
+) -> Result<LoginLockoutSettingsResponse, Box<dyn std::error::Error>> {
+    let (max_retries, lock_minutes) =
+        validate_login_lockout_settings(settings.max_login_retries, settings.lock_minutes)?;
+    let max_retries_value = max_retries.to_string();
+    let lock_minutes_value = lock_minutes.to_string();
+    let mut conn = pool.get().await?;
+    let transaction = conn.transaction().await?;
+    transaction
+        .execute(
+            "INSERT INTO setting (item_type, key, value) VALUES ($1, $2, $3) \
+             ON CONFLICT (item_type, key) DO UPDATE SET value = EXCLUDED.value, update_at = NOW();",
+            &[
+                &SECURITY_SETTING_TYPE,
+                &LOGIN_MAX_RETRIES_SETTING_KEY,
+                &max_retries_value,
+            ],
+        )
+        .await?;
+    transaction
+        .execute(
+            "INSERT INTO setting (item_type, key, value) VALUES ($1, $2, $3) \
+             ON CONFLICT (item_type, key) DO UPDATE SET value = EXCLUDED.value, update_at = NOW();",
+            &[
+                &SECURITY_SETTING_TYPE,
+                &LOGIN_LOCK_MINUTES_SETTING_KEY,
+                &lock_minutes_value,
+            ],
+        )
+        .await?;
+    transaction.commit().await?;
+    Ok(LoginLockoutSettingsResponse::new(max_retries, lock_minutes))
+}
+
 /// 读取用于新登录会话的绝对有效期。缺失或损坏的设置回退到 45 分钟。
 pub async fn get_session_ttl_seconds_from_database(
     pool: &deadpool_postgres::Pool,
@@ -1327,11 +1425,43 @@ pub(crate) async fn session_ttl_seconds(
         .unwrap_or(DEFAULT_SESSION_TTL_SECONDS))
 }
 
+/// 读取会话保活最大可延长秒数。缺失或损坏的设置回退到 0（关闭保活）。
+pub async fn get_session_keepalive_max_seconds_from_database(
+    pool: &deadpool_postgres::Pool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let conn = pool.get().await?;
+    session_keepalive_max_seconds(&conn).await
+}
+
+pub(crate) async fn session_keepalive_max_seconds(
+    client: &impl deadpool_postgres::GenericClient,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let row = client
+        .query_opt(
+            "SELECT value FROM setting WHERE item_type = $1 AND key = $2 LIMIT 1;",
+            &[&SECURITY_SETTING_TYPE, &SESSION_KEEPALIVE_MAX_SETTING_KEY],
+        )
+        .await?;
+    let maximum_seconds = MAX_SESSION_KEEPALIVE_MAX_MINUTES * 60;
+    Ok(row
+        .and_then(|row| row.get::<_, String>("value").parse::<i32>().ok())
+        .filter(|seconds| {
+            *seconds >= 0
+                && *seconds <= maximum_seconds
+                && *seconds % SESSION_KEEPALIVE_INCREMENT_SECONDS == 0
+        })
+        .unwrap_or(DEFAULT_SESSION_KEEPALIVE_MAX_MINUTES * 60))
+}
+
 pub async fn get_session_settings_from_database(
     pool: &deadpool_postgres::Pool,
 ) -> Result<SessionSettingsResponse, Box<dyn std::error::Error>> {
+    let conn = pool.get().await?;
+    let ttl_seconds = session_ttl_seconds(&conn).await?;
+    let keepalive_max_seconds = session_keepalive_max_seconds(&conn).await?;
     Ok(SessionSettingsResponse::new(
-        get_session_ttl_seconds_from_database(pool).await?,
+        ttl_seconds,
+        keepalive_max_seconds,
         0,
     ))
 }
@@ -1343,6 +1473,10 @@ pub async fn write_session_settings_to_database(
     current_session: &str,
 ) -> Result<SessionSettingsResponse, Box<dyn std::error::Error>> {
     let ttl_seconds = session_ttl_seconds_from_minutes(settings.session_ttl_minutes)?;
+    let requested_keepalive_seconds = match settings.keepalive_max_minutes {
+        Some(minutes) => Some(session_keepalive_max_seconds_from_minutes(minutes)?),
+        None => None,
+    };
     let value = ttl_seconds.to_string();
     let mut conn = pool.get().await?;
     let transaction = conn.transaction().await?;
@@ -1353,6 +1487,23 @@ pub async fn write_session_settings_to_database(
             &[&SECURITY_SETTING_TYPE, &SESSION_TTL_SETTING_KEY, &value],
         )
         .await?;
+    let keepalive_max_seconds = if let Some(keepalive_seconds) = requested_keepalive_seconds {
+        let keepalive_value = keepalive_seconds.to_string();
+        transaction
+            .execute(
+                "INSERT INTO setting (item_type, key, value) VALUES ($1, $2, $3) \
+                 ON CONFLICT (item_type, key) DO UPDATE SET value = EXCLUDED.value, update_at = NOW();",
+                &[
+                    &SECURITY_SETTING_TYPE,
+                    &SESSION_KEEPALIVE_MAX_SETTING_KEY,
+                    &keepalive_value,
+                ],
+            )
+            .await?;
+        keepalive_seconds
+    } else {
+        session_keepalive_max_seconds(&transaction).await?
+    };
     let invalidated_session_count = if settings.invalidate_other_sessions {
         transaction
             .execute(
@@ -1370,6 +1521,7 @@ pub async fn write_session_settings_to_database(
     transaction.commit().await?;
     Ok(SessionSettingsResponse::new(
         ttl_seconds,
+        keepalive_max_seconds,
         invalidated_session_count,
     ))
 }

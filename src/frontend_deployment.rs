@@ -348,10 +348,12 @@ async fn audit(
 }
 
 const ADMIN_PATH: &str = "/api/config/frontend-deployment";
+pub(crate) const SESSION_KEEPALIVE_PATH: &str = "/api/auth/session/keepalive";
 
 pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     cfg.route(MANIFEST_PATH, web::get().to(manifest))
         .route(SESSION_PATH, web::get().to(session))
+        .route(SESSION_KEEPALIVE_PATH, web::post().to(keepalive))
         .service(
             web::resource(ADMIN_PATH)
                 .route(web::get().to(show))
@@ -383,14 +385,15 @@ async fn session(req: HttpRequest) -> HttpResponse {
         return HttpResponse::Unauthorized().finish();
     };
     let mut return_path: Option<String> = None;
+    let pool = req.app_data::<web::Data<Pool>>();
     if req
         .app_data::<web::Data<crate::sso::provider::Provider>>()
         .is_some()
-        && let (Some(pool), Some(session)) = (req.app_data::<web::Data<Pool>>(), session)
+        && let (Some(pool), Some(session_ref)) = (pool, session.as_ref())
     {
         let result = async {
             let client = pool.get().await.ok()?;
-            client.query_opt("SELECT oidc_return_path FROM session WHERE token=$1 AND is_enable AND deleted_at IS NULL", &[&session.session])
+            client.query_opt("SELECT oidc_return_path FROM session WHERE token=$1 AND is_enable AND deleted_at IS NULL", &[&session_ref.session])
                 .await.ok()?.map(|row|row.get(0))
         }.await;
         let Some(path) = result else {
@@ -401,10 +404,105 @@ async fn session(req: HttpRequest) -> HttpResponse {
     if pending && return_path.is_none() {
         return HttpResponse::Unauthorized().finish();
     }
+    let timing = if let (Some(pool), Some(session_ref)) = (pool, session.as_ref()) {
+        crate::login::LoginToken {
+            pool: pool.get_ref().clone(),
+        }
+        .session_timing(&session_ref.session)
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let mut payload = json!({
+        "success": true,
+        "totp_pending": pending,
+        "username": user.map(|user| user.username),
+        "redirect": return_path,
+    });
+    if let Some(timing) = timing
+        && let Some(map) = payload.as_object_mut()
+    {
+        map.insert("server_time_ms".into(), json!(timing.server_time_ms));
+        map.insert("expires_at_ms".into(), json!(timing.expires_at_ms));
+        map.insert("remaining_seconds".into(), json!(timing.remaining_seconds));
+        map.insert(
+            "keepalive_max_minutes".into(),
+            json!(timing.keepalive_max_seconds / 60),
+        );
+        map.insert(
+            "keepalive_extended_minutes".into(),
+            json!(timing.keepalive_extended_seconds / 60),
+        );
+        map.insert(
+            "keepalive_increment_minutes".into(),
+            json!(crate::config::SESSION_KEEPALIVE_STEP_MINUTES),
+        );
+        map.insert(
+            "keepalive_window_seconds".into(),
+            json!(crate::config::SESSION_KEEPALIVE_WINDOW_SECONDS),
+        );
+    }
     HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .insert_header((CSRF_HEADER, token))
-        .json(json!({"success":true,"totp_pending":pending,"username":user.map(|user|user.username),"redirect":return_path}))
+        .json(payload)
+}
+
+async fn keepalive(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user_session: crate::admin::UserSession,
+) -> HttpResponse {
+    let login_token = crate::login::LoginToken {
+        pool: pool.get_ref().clone(),
+    };
+    match login_token
+        .extend_session_keepalive(&user_session.session)
+        .await
+    {
+        Ok(Some(outcome)) => {
+            let mut builder = HttpResponse::Ok();
+            builder.insert_header((header::CACHE_CONTROL, "no-store"));
+            if outcome.extended
+                && let Some(csrf_token) = outcome.csrf_token.as_deref()
+            {
+                let ttl_seconds = outcome.timing.remaining_seconds.max(1);
+                let (session_cookie, csrf_cookie) = crate::handlers::user::session_cookies(
+                    &req,
+                    &user_session.session,
+                    csrf_token,
+                    ttl_seconds,
+                );
+                builder.cookie(session_cookie).cookie(csrf_cookie);
+            }
+            builder.json(json!({
+                "success": true,
+                "extended": outcome.extended,
+                "reason": outcome.reason,
+                "server_time_ms": outcome.timing.server_time_ms,
+                "expires_at_ms": outcome.timing.expires_at_ms,
+                "remaining_seconds": outcome.timing.remaining_seconds,
+                "keepalive_max_minutes": outcome.timing.keepalive_max_seconds / 60,
+                "keepalive_extended_minutes": outcome.timing.keepalive_extended_seconds / 60,
+                "keepalive_increment_minutes": crate::config::SESSION_KEEPALIVE_STEP_MINUTES,
+                "keepalive_window_seconds": crate::config::SESSION_KEEPALIVE_WINDOW_SECONDS,
+            }))
+        }
+        Ok(None) => HttpResponse::Unauthorized().json(json!({
+            "success": false,
+            "code": "authentication_required",
+            "message": "身份验证失败或登录已过期"
+        })),
+        Err(error) => {
+            tracing::error!(%error, "会话保活失败");
+            HttpResponse::InternalServerError().json(json!({
+                "success": false,
+                "message": "会话保活暂时不可用"
+            }))
+        }
+    }
 }
 
 async fn show(

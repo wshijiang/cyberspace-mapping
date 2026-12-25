@@ -47,6 +47,73 @@ pub struct UserLoginInfo {
     pub login_ip_allowlist: Vec<cidr::IpCidr>,
 }
 
+pub struct UserPasswordLoginCandidate {
+    pub id: i32,
+    pub password_hash: String,
+    pub info: UserLoginInfo,
+    pub limit_login: bool,
+    pub limit_at: Option<i64>,
+    pub limit_time: Option<i32>,
+    pub login_error_count: i32,
+    pub last_error_at: Option<i64>,
+}
+
+/// 判断用户是否处于永久登录锁定（例如系统账号，无临时锁定起止时间）。
+pub fn is_permanently_locked(
+    limit_login: bool,
+    limit_at: Option<i64>,
+    limit_time: Option<i32>,
+) -> bool {
+    limit_login && (limit_at.is_none() || limit_time.is_none_or(|seconds| seconds <= 0))
+}
+
+/// 若用户正处于密码错误触发的临时锁定期内，返回剩余锁定秒数（向上取整，至少 1 秒）。
+pub fn active_temporary_lock_remaining_seconds(
+    limit_login: bool,
+    limit_at: Option<i64>,
+    limit_time: Option<i32>,
+    now_ms: i64,
+) -> Option<i64> {
+    if !limit_login {
+        return None;
+    }
+    let (Some(at), Some(seconds)) = (limit_at, limit_time) else {
+        return None;
+    };
+    if seconds <= 0 {
+        return None;
+    }
+    let expires_at = at.saturating_add(i64::from(seconds).saturating_mul(1000));
+    if expires_at > now_ms {
+        let remaining_ms = expires_at.saturating_sub(now_ms);
+        Some(remaining_ms.saturating_add(999) / 1000)
+    } else {
+        None
+    }
+}
+
+/// 计算本次密码错误后的累计错误次数、是否触发锁定以及锁定时长（秒）。
+pub fn next_login_failure_state(
+    current_errors: i32,
+    last_error_at: Option<i64>,
+    now_ms: i64,
+    max_retries: i32,
+    lock_minutes: i32,
+) -> (i32, bool, i32) {
+    let max_retries = max_retries.max(1);
+    let lock_minutes = lock_minutes.max(1);
+    let window_ms = i64::from(lock_minutes).saturating_mul(60 * 1000);
+    let stale = last_error_at.is_some_and(|at| now_ms.saturating_sub(at) >= window_ms);
+    let next_errors = if stale || current_errors < 0 {
+        1
+    } else {
+        current_errors.saturating_add(1)
+    };
+    let locked = next_errors >= max_retries;
+    let lock_seconds = lock_minutes.saturating_mul(60);
+    (next_errors, locked, lock_seconds)
+}
+
 /// 生成 Argon2id 哈希
 ///
 /// 用于添加用户
@@ -58,6 +125,54 @@ pub fn generate_hash_password(
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
     Ok(argon2.hash_password(password.as_bytes())?.to_string())
+}
+
+/// 查询可用于密码登录校验的用户记录（包含临时锁定与失败计数状态）。
+pub async fn get_login_candidate_from_database(
+    pool: &deadpool_postgres::Pool,
+    username: &str,
+) -> Result<Option<UserPasswordLoginCandidate>, Box<dyn std::error::Error>> {
+    let client = pool.get().await?;
+    let Some(row) = client
+        .query_opt(
+            "SELECT id, username, password, role, email, enable_2fa, totp_secret, \
+                    login_ip_allowlist, limit_login, limit_at, limit_time, \
+                    COALESCE(login_error_count, 0) AS login_error_count, last_error_at \
+             FROM users \
+             WHERE NOT sso_only AND disabled_at IS NULL AND deleted_at IS NULL \
+               AND role IN (1, 2, 3, 4) AND username = $1;",
+            &[&username],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    let twofa = if row.get::<_, bool>("enable_2fa") {
+        Some(TotpInfo {
+            username: row.get::<_, String>("username"),
+            totp_secret: row.get::<_, String>("totp_secret"),
+        })
+    } else {
+        None
+    };
+
+    Ok(Some(UserPasswordLoginCandidate {
+        id: row.get("id"),
+        password_hash: row.get("password"),
+        info: UserLoginInfo {
+            username: username.to_string(),
+            role: row.get("role"),
+            email_address: row.get("email"),
+            login_ip_allowlist: row.get("login_ip_allowlist"),
+            twofa,
+        },
+        limit_login: row.get("limit_login"),
+        limit_at: row.get("limit_at"),
+        limit_time: row.get("limit_time"),
+        login_error_count: row.get("login_error_count"),
+        last_error_at: row.get("last_error_at"),
+    }))
 }
 
 /// 用于从数据库中获得用户的密码哈希值和在表中的 ID ，返回一个 Result<(i32, String), Error>
@@ -281,5 +396,50 @@ mod tests {
         assert!(hash.starts_with("$argon2id$v=19$m=1024,t=2,p=1$"));
         assert_ne!(hash, generate());
         assert!(verify_password("fixture", &hash));
+    }
+
+    #[test]
+    fn login_lockout_helpers_enforce_expiry_and_permanent_locks() {
+        let now = 1_700_000_000_000_i64;
+        assert!(is_permanently_locked(true, None, None));
+        assert!(is_permanently_locked(true, Some(now), None));
+        assert!(!is_permanently_locked(true, Some(now), Some(1800)));
+        assert!(!is_permanently_locked(false, None, None));
+
+        // Active temporary lock
+        assert_eq!(
+            active_temporary_lock_remaining_seconds(true, Some(now - 5_000), Some(60), now),
+            Some(55)
+        );
+        // Expired temporary lock
+        assert_eq!(
+            active_temporary_lock_remaining_seconds(true, Some(now - 60_000), Some(60), now),
+            None
+        );
+        // Permanent lock is not a temporary lock
+        assert_eq!(
+            active_temporary_lock_remaining_seconds(true, None, None, now),
+            None
+        );
+
+        // Failure counting and window reset
+        assert_eq!(
+            next_login_failure_state(0, None, now, 3, 30),
+            (1, false, 1800)
+        );
+        assert_eq!(
+            next_login_failure_state(2, Some(now - 10_000), now, 3, 30),
+            (3, true, 1800)
+        );
+        // Stale failure window resets counter back to 1
+        assert_eq!(
+            next_login_failure_state(2, Some(now - 31 * 60 * 1000), now, 3, 30),
+            (1, false, 1800)
+        );
+        // Max retries = 1 locks on first failure
+        assert_eq!(
+            next_login_failure_state(0, None, now, 1, 15),
+            (1, true, 900)
+        );
     }
 }

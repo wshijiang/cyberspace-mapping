@@ -433,6 +433,7 @@ impl Access {
                 path,
                 "/api/totp/verify"
                     | "/api/totp/bind"
+                    | crate::frontend_deployment::SESSION_KEEPALIVE_PATH
                     | crate::sso::browser::INVITATION_START
                     | crate::sso::browser::LOGOUT
                     | "/api/user/password/update"
