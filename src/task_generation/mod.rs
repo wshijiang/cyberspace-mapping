@@ -138,7 +138,11 @@ impl Policy {
             "sequential_subnet" | "smart_refresh"
         ) || !matches!(
             self.scan_profile.as_str(),
-            "port_only" | "service_inventory" | "vulnerability_scan" | "udp_inventory"
+            "port_only"
+                | "service_inventory"
+                | "vulnerability_scan"
+                | "full_scan"
+                | "udp_inventory"
         ) {
             return Err("请选择顺序覆盖或智能刷新，以及有效的 IP 扫描配置".into());
         }

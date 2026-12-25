@@ -194,7 +194,11 @@ impl Policy {
             || self.profiles.iter().any(|s| {
                 !matches!(
                     s.as_str(),
-                    "port_only" | "service_inventory" | "dns_records" | "vulnerability_scan"
+                    "port_only"
+                        | "service_inventory"
+                        | "dns_records"
+                        | "vulnerability_scan"
+                        | "full_scan"
                 )
             })
         {

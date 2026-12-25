@@ -1856,12 +1856,15 @@ pub const MAX_SESSION_TTL_MINUTES: i32 = 24 * 60;
 #[serde(rename_all = "camelCase")]
 pub struct ScanSettingsRequest {
     pub default_scan_profile: String,
+    #[serde(default)]
+    pub custom_profiles: Option<Vec<crate::scan_control::profiles::CustomScanProfile>>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanSettingsResponse {
     pub default_scan_profile: String,
+    pub custom_profiles: Vec<crate::scan_control::profiles::CustomScanProfile>,
 }
 
 pub const DEFAULT_LOGIN_MAX_RETRIES: i32 = 3;

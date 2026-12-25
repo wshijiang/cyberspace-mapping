@@ -2,12 +2,15 @@
 
 ## 任务计划
 
-创建扫描页与域名任务 API 使用以下四种用户模式：
+创建扫描页与扫描设置使用以下核心用户模式：
 
-- “全部”/`vulnerability_scan`：端口发现、可选服务识别和必需漏洞检测；
+- “全部”/`full_scan`：端口发现、必需服务识别（支持 TCP / TCP+UDP 混合）与必需漏洞检测；
+- “漏洞扫描”/`vulnerability_scan`：端口发现、可选服务识别和必需漏洞检测；
 - “仅端口”/`port_only`：只执行端口发现；
-- “服务识别”/`service_inventory`：端口发现后执行必需的服务识别；
+- “服务识别”/`service_inventory`：端口发现后执行必需的服务识别（支持 TCP / UDP / TCP+UDP）；
 - “仅 DNS”/`dns_records`：只查询并归档 DNS 记录，只允许域名目标。
+
+管理员还可在「扫描设置」中配置最多 32 个自定义扫描模式（`custom:<id>`），自定义基础模式、协议类型（仅 TCP / 仅 UDP / TCP+UDP）、TCP/UDP 服务协议集合与默认端口，并可设为系统默认扫描模式。
 
 IP/CIDR 使用 `POST /api/task/create`；域名使用 `POST /api/task/create-dns`。域名选择前三种
 模式时，服务端先保存一个 `dns_records` 父任务，再从其 A/AAAA 结果中筛选授权地址，按
@@ -256,4 +259,4 @@ PostgreSQL 模式下 `scan_observation` 是事实来源，`ips`、`ports` 是资
 
 ## 扩展服务协议
 
-DNS TCP/UDP、DoH、DoT、VNC、工业 TCP/UDP 发现与实时流量被动接收已接入任务、能力、Worker 和端点存储。完整协议表、请求示例、参数、限制和停服投影迁移步骤见[服务协议识别与部署](SERVICE_PROTOCOLS.md)。TCP 沿用 plan v1；UDP 使用独立 plan v2 profiles，暂不混合 TCP/UDP 或自动域名后续任务。模块部署要求 IPC 3 Worker。
+DNS TCP/UDP、DoH、DoT、VNC、工业 TCP/UDP、NATS、SOCKS5、RTSP、NBNS、SIP、Memcached UDP 等协议已接入任务、能力、Worker 和端点存储。完整协议表、请求示例、参数与限制见[服务协议识别与部署](SERVICE_PROTOCOLS.md)。标准 TCP 使用 plan v1，TCP 服务筛选使用 plan v3，独立 UDP 发现（`udp_inventory`）与混合 TCP+UDP（`service_inventory` / `full_scan`）使用 plan v4（向下兼容旧节点 v2/v3），调度层同时校验节点 `plan_versions` 与 `service_protocols` 能力。模块部署要求 IPC 3 Worker。

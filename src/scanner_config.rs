@@ -446,6 +446,13 @@ pub fn required_stage_engine_gate(scanner_alias: &str, plan_expr: &str) -> Strin
          OR COALESCE({scanner_alias}.scan_capabilities->'plan_versions','[]'::jsonb) \
             @> jsonb_build_array(({plan_expr})::jsonb->'version')) \
          AND NOT EXISTS ( \
+         SELECT 1 FROM jsonb_array_elements_text(COALESCE(({plan_expr})::jsonb->'tcp_services','[]'::jsonb)) AS nm_tcp_service \
+         WHERE nm_tcp_service = ANY(ARRAY[\
+            'dns','vnc','dot','doh','modbus','enip','s7','opcua','mqtt','mqtts',\
+            'ldap','ldaps','amqp','amqps','mssql','rpcbind','elasticsearch_transport','nats','socks5','rtsp'\
+         ]) \
+         AND NOT (COALESCE({scanner_alias}.scan_capabilities->'service_protocols','[]'::jsonb) ? nm_tcp_service)) \
+         AND NOT EXISTS ( \
          SELECT 1 FROM jsonb_array_elements(COALESCE(({plan_expr})::jsonb->'stages','[]'::jsonb)) AS nm_required_stage \
          WHERE COALESCE((nm_required_stage->>'required')::BOOLEAN, FALSE) AND ( \
          (nm_required_stage->>'type' = 'vulnerability_detection' AND NOT {nuclei}) \

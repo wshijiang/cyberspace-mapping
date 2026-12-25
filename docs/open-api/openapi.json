@@ -550,6 +550,7 @@
               "port_only",
               "service_inventory",
               "vulnerability_scan",
+              "full_scan",
               "dns_records"
             ],
             "type": "string"

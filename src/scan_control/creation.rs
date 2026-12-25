@@ -145,7 +145,7 @@ fn skip_open_tcp() -> bool {
     true
 }
 
-const TCP_PROBES: [&str; 41] = [
+pub(crate) const TCP_PROBES: [&str; 41] = [
     "modbus",
     "enip",
     "s7",
@@ -197,7 +197,7 @@ impl TransportInventory {
         options: &ServiceProbeOptions,
         targets: &[String],
     ) -> Result<Value, &'static str> {
-        if profile != "service_inventory"
+        if !matches!(profile, "service_inventory" | "full_scan")
             || !required_services.is_empty()
             || (self.tcp_services.is_empty() && self.udp.is_none())
             || self.tcp_services.len() > TCP_PROBES.len()
@@ -288,8 +288,11 @@ pub fn build_service_scan_plan_with_options(
     options: &ServiceProbeOptions,
 ) -> Result<Value, &'static str> {
     options.validate()?;
-    let automatic_tcp =
-        services.is_empty() && matches!(profile, "service_inventory" | "vulnerability_scan");
+    let automatic_tcp = services.is_empty()
+        && matches!(
+            profile,
+            "service_inventory" | "vulnerability_scan" | "full_scan"
+        );
     let udp_tls = profile == "udp_inventory"
         && (services.is_empty()
             || services
@@ -367,6 +370,11 @@ pub fn build_scan_plan(profile: &str) -> Result<Value, &'static str> {
             {"type": "service_detection", "required": false},
             {"type": "vulnerability_detection", "required": true}
         ]),
+        "full_scan" => serde_json::json!([
+            {"type": "port_discovery", "required": true},
+            {"type": "service_detection", "required": true},
+            {"type": "vulnerability_detection", "required": true}
+        ]),
         "dns_records" | "dns_enum" | "dns_cdn_probe" => serde_json::json!([
             {"type": "dns_lookup", "required": true}
         ]),
@@ -425,7 +433,7 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
                     | "opcua"
                     | "mqtt"
                     | "mqtts"
-            ) || (profile == "service_inventory"
+            ) || (matches!(profile, "service_inventory" | "full_scan")
                 && TCP_INVENTORY_ONLY_SERVICES.contains(&s.as_str())))
         })
         || services
@@ -433,7 +441,11 @@ pub fn build_service_scan_plan(profile: &str, services: &[String]) -> Result<Val
             .collect::<std::collections::HashSet<_>>()
             .len()
             != services.len()
-        || (!services.is_empty() && !matches!(profile, "service_inventory" | "vulnerability_scan"))
+        || (!services.is_empty()
+            && !matches!(
+                profile,
+                "service_inventory" | "vulnerability_scan" | "full_scan"
+            ))
     {
         return Err("unsupported required service protocols or scan profile");
     }
@@ -488,6 +500,10 @@ mod service_plan_tests {
         assert_eq!(plan["udp_inventory"]["ports"], "53,443");
         assert_eq!(plan["udp_inventory"]["skip_open_tcp"], true);
         assert!(build("service_inventory", &["192.0.0.0/16".into()]).is_ok());
+        let full_plan = build("full_scan", &targets).unwrap();
+        assert_eq!(full_plan["version"], UDP_RANGE_PLAN_VERSION);
+        assert_eq!(full_plan["stages"].as_array().unwrap().len(), 3);
+        assert_eq!(full_plan["stages"][1]["required"], true);
         assert!(build("vulnerability_scan", &targets).is_err());
     }
 

@@ -1,4 +1,6 @@
-use crate::admin::{UserBaseI, get_default_scan_profile_from_database};
+use crate::admin::{
+    UserBaseI, get_custom_scan_profiles_from_database, get_scan_settings_from_database,
+};
 use crate::audit::{self, AuditContext};
 use crate::client_ip::{normalize_ip, request_ip};
 use crate::config::SecurityConfig;
@@ -268,7 +270,7 @@ fn resolve_dns_scan_request(
         // Unified domain modes always run DNS first. The server then creates
         // address-family-specific child tasks from authorized A/AAAA answers.
         // A requested `legacy` follow-up is normalized to `port_only`.
-        "legacy" | "port_only" | "service_inventory" | "vulnerability_scan" => {
+        "legacy" | "port_only" | "service_inventory" | "vulnerability_scan" | "full_scan" => {
             if legacy_follow_up_enabled {
                 return Err("follow_up_port_scan must not be combined with a unified scan profile");
             }
@@ -481,6 +483,7 @@ impl ScannerScanCapabilities {
                     | "port_only"
                     | "service_inventory"
                     | "vulnerability_scan"
+                    | "full_scan"
                     | "dns_records"
                     | "dns_enum"
                     | "dns_cdn_probe"
@@ -717,7 +720,9 @@ fn should_load_endpoint_results(task_kind: &str, result_count: i64) -> bool {
 }
 
 fn should_load_vulnerabilities(task_kind: &str, scan_profile: &str, result_count: i64) -> bool {
-    task_kind == "ip" && scan_profile == "vulnerability_scan" && result_count > 0
+    task_kind == "ip"
+        && matches!(scan_profile, "vulnerability_scan" | "full_scan")
+        && result_count > 0
 }
 
 async fn load_execution_results_from_elasticsearch(
@@ -2327,10 +2332,134 @@ pub(crate) async fn create_task(
     let user_id = user_base_i.id;
     let user_name = user_base_i.username.clone();
 
+    let (requested_profile, resolved_custom) = match create_data
+        .scan_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+    {
+        Some(profile) => {
+            let lower = profile.to_lowercase();
+            if let Some(custom_id) = crate::scan_control::profiles::parse_custom_profile_ref(&lower)
+            {
+                let profiles = match get_custom_scan_profiles_from_database(database_conn).await {
+                    Ok(items) => items,
+                    Err(error_value) => {
+                        error_logs(
+                            &req,
+                            "ReadCustomScanProfilesError",
+                            &error_value.to_string(),
+                        );
+                        return HttpResponse::InternalServerError().json(serde_json::json!({
+                            "success": false,
+                            "message": "自定义扫描模式暂时无法读取"
+                        }));
+                    }
+                };
+                let Some(custom) = profiles.into_iter().find(|item| item.id == custom_id) else {
+                    return HttpResponse::BadRequest().json(serde_json::json!({
+                        "success": false,
+                        "message": "指定的自定义扫描模式不存在"
+                    }));
+                };
+                (custom.effective_profile().to_owned(), Some(custom))
+            } else {
+                (lower, None)
+            }
+        }
+        None => match get_scan_settings_from_database(database_conn).await {
+            Ok(settings) => {
+                if let Some(custom_id) = crate::scan_control::profiles::parse_custom_profile_ref(
+                    &settings.default_scan_profile,
+                ) && let Some(custom) = settings
+                    .custom_profiles
+                    .into_iter()
+                    .find(|item| item.id == custom_id)
+                {
+                    (custom.effective_profile().to_owned(), Some(custom))
+                } else {
+                    (settings.default_scan_profile, None)
+                }
+            }
+            Err(error_value) => {
+                error_logs(
+                    &req,
+                    "ReadDefaultScanProfileError",
+                    &error_value.to_string(),
+                );
+                return HttpResponse::InternalServerError().json(serde_json::json!({
+                    "success": false,
+                    "message": "默认扫描模式暂时无法读取"
+                }));
+            }
+        },
+    };
+    let effective_port = if create_data.port.trim().is_empty()
+        && let Some(custom) = &resolved_custom
+        && !custom.ports.is_empty()
+    {
+        custom.ports.clone()
+    } else {
+        create_data.port.clone()
+    };
+    let effective_required_services = if create_data.required_services.is_empty()
+        && let Some(custom) = &resolved_custom
+        && custom.protocol_type == "udp"
+    {
+        custom.udp_services.clone()
+    } else {
+        create_data.required_services.clone()
+    };
+    let effective_inventory = if create_data.inventory.is_some() {
+        create_data.inventory.as_ref().map(|inv| {
+            crate::scan_control::creation::TransportInventory {
+                tcp_services: inv.tcp_services.clone(),
+                udp: inv
+                    .udp
+                    .as_ref()
+                    .map(|u| crate::scan_control::creation::UdpInventory {
+                        ports: u.ports.clone(),
+                        services: u.services.clone(),
+                        skip_open_tcp: u.skip_open_tcp,
+                    }),
+            }
+        })
+    } else if let Some(custom) = &resolved_custom
+        && custom.protocol_type != "udp"
+        && (custom.protocol_type == "both" || !custom.tcp_services.is_empty())
+    {
+        let udp = (custom.protocol_type == "both").then(|| {
+            let ports = if !custom.udp_ports.is_empty() {
+                custom.udp_ports.clone()
+            } else if !effective_port.trim().is_empty() {
+                effective_port.clone()
+            } else {
+                crate::scan_control::creation::DEFAULT_SCAN_PORTS.to_owned()
+            };
+            crate::scan_control::creation::UdpInventory {
+                ports,
+                services: custom.udp_services.clone(),
+                skip_open_tcp: custom.skip_open_tcp,
+            }
+        });
+        Some(crate::scan_control::creation::TransportInventory {
+            tcp_services: custom.tcp_services.clone(),
+            udp,
+        })
+    } else {
+        None
+    };
+    let effective_web_content_enabled = create_data.web_content_enabled.or_else(|| {
+        resolved_custom
+            .as_ref()
+            .filter(|custom| custom.protocol_type != "udp" && custom.base_profile != "port_only")
+            .map(|custom| custom.web_content_enabled)
+    });
+
     let task_info = match STask::new(
         TargetIP::S(&create_data.ip),
         &user_name,
-        Some(&create_data.port),
+        Some(&effective_port),
         create_data.remark.as_deref(),
     ) {
         Ok(task) => task,
@@ -2348,28 +2477,7 @@ pub(crate) async fn create_task(
                 .json(serde_json::json!({"success": false, "message": message}));
         }
     };
-    let scan_profile = match create_data
-        .scan_profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|profile| !profile.is_empty())
-    {
-        Some(profile) => profile.to_lowercase(),
-        None => match get_default_scan_profile_from_database(database_conn).await {
-            Ok(profile) => profile,
-            Err(error_value) => {
-                error_logs(
-                    &req,
-                    "ReadDefaultScanProfileError",
-                    &error_value.to_string(),
-                );
-                return HttpResponse::InternalServerError().json(serde_json::json!({
-                    "success": false,
-                    "message": "默认扫描模式暂时无法读取"
-                }));
-            }
-        },
-    };
+    let scan_profile = requested_profile;
     if scan_profile == "udp_passive" {
         return HttpResponse::BadRequest().json(serde_json::json!({
             "success": false,
@@ -2403,17 +2511,17 @@ pub(crate) async fn create_task(
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
-    let plan = if let Some(inventory) = &create_data.inventory {
+    let plan = if let Some(inventory) = &effective_inventory {
         inventory.build_plan(
             &scan_profile,
-            &create_data.required_services,
+            &effective_required_services,
             &create_data.service_probe_options,
             &targets,
         )
     } else {
         crate::scan_control::creation::build_service_scan_plan_with_options(
             &scan_profile,
-            &create_data.required_services,
+            &effective_required_services,
             &create_data.service_probe_options,
         )
     };
@@ -2424,12 +2532,12 @@ pub(crate) async fn create_task(
                 .json(serde_json::json!({"success": false, "message": message}));
         }
     };
-    if let Some(enabled) = create_data.web_content_enabled {
+    if let Some(enabled) = effective_web_content_enabled {
         scan_plan["web_content"] = serde_json::json!({"enabled": enabled});
     }
     if let Err(message) = crate::scan_control::creation::validate_tcp_inventory_ports(
-        &create_data.required_services,
-        &create_data.port,
+        &effective_required_services,
+        &effective_port,
     ) {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"success": false, "message": message}));
@@ -2437,7 +2545,7 @@ pub(crate) async fn create_task(
     if let Err(message) = crate::scan_control::creation::validate_udp_targets(
         &scan_profile,
         &targets,
-        &create_data.port,
+        &effective_port,
     ) {
         return HttpResponse::BadRequest()
             .json(serde_json::json!({"success":false,"message":message}));
@@ -2466,10 +2574,9 @@ pub(crate) async fn create_task(
         if !access.allows(crate::access::Permission::CreateScan)
             || access.policy.as_ref().is_none_or(|policy| {
                 !policy.allows_dispatch(&dispatch_mode, &create_data.scanner_ids)
-                    || (!create_data.port.is_empty()
-                        && !crate::scan_control::target::check_port(&create_data.port))
-                    || create_data
-                        .inventory
+                    || (!effective_port.is_empty()
+                        && !crate::scan_control::target::check_port(&effective_port))
+                    || effective_inventory
                         .as_ref()
                         .and_then(|inventory| inventory.udp.as_ref())
                         .is_some_and(|udp| {
@@ -3709,9 +3816,13 @@ mod tests {
             "port_only",
             "service_inventory",
             "vulnerability_scan",
+            "full_scan",
+            "udp_inventory",
             "dns_records",
             "dns_ports",
             "dns_full",
+            "dns_enum",
+            "dns_cdn_probe",
         ] {
             assert!(
                 initialization_sql.contains(&format!("'{profile}'")),

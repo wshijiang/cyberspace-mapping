@@ -144,9 +144,17 @@ async fn validate(pool: &Pool, user: &UserBaseI, input: &RuleInput) -> Result<Va
     let mut profile = input.scan_profile.trim().to_ascii_lowercase();
     match input.target_type.as_str() {
         "ip" => {
-            if !["port_only", "service_inventory", "vulnerability_scan"].contains(&profile.as_str())
+            if ![
+                "port_only",
+                "service_inventory",
+                "vulnerability_scan",
+                "full_scan",
+            ]
+            .contains(&profile.as_str())
             {
-                return Err(Error::bad("IP 监控仅支持端口发现、服务识别或漏洞扫描模式"));
+                return Err(Error::bad(
+                    "IP 监控仅支持端口发现、服务识别、漏洞扫描或全部模式",
+                ));
             }
             if ports.is_empty() {
                 ports = crate::scan_control::creation::DEFAULT_SCAN_PORTS.to_owned();

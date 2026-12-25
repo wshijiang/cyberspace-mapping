@@ -127,12 +127,14 @@ ALTER TABLE scan_task ADD CONSTRAINT scan_task_profile_check
         'port_only',
         'service_inventory',
         'vulnerability_scan',
+        'full_scan',
         'udp_inventory',
         'udp_passive',
         'dns_records',
         'dns_ports',
         'dns_full',
-        'dns_enum'
+        'dns_enum',
+        'dns_cdn_probe'
     ));
 DO $$
 BEGIN

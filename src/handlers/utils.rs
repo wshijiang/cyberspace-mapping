@@ -1103,7 +1103,8 @@ async fn get_scan_settings_h(
                 "success": true,
                 "data": {
                     "defaultScanProfile": settings.default_scan_profile,
-                    "defaultScanPorts": default_scan_ports
+                    "defaultScanPorts": default_scan_ports,
+                    "customProfiles": settings.custom_profiles
                 }
             }))
         }
@@ -1154,10 +1155,21 @@ async fn save_scan_settings_h(
         }));
     }
     let requested_profile = settings.default_scan_profile.trim().to_lowercase();
-    if !crate::scan_control::profiles::is_defaultable_profile(&requested_profile) {
+    let is_custom_ref =
+        crate::scan_control::profiles::parse_custom_profile_ref(&requested_profile).is_some();
+    if !crate::scan_control::profiles::is_defaultable_profile(&requested_profile) && !is_custom_ref
+    {
         return HttpResponse::BadRequest().json(json!({
             "success": false,
             "message": "不支持的默认扫描模式"
+        }));
+    }
+    if let Some(items) = &settings.custom_profiles
+        && let Err(message) = crate::scan_control::profiles::validate_custom_scan_profiles(items)
+    {
+        return HttpResponse::BadRequest().json(json!({
+            "success": false,
+            "message": message
         }));
     }
 
@@ -1172,7 +1184,8 @@ async fn save_scan_settings_h(
             .resource("setting", "scan.default_profile");
             audit_event.response_status = Some(200);
             audit_event.changes = Some(json!({
-                "default_scan_profile": saved_settings.default_scan_profile
+                "default_scan_profile": saved_settings.default_scan_profile,
+                "custom_profile_count": saved_settings.custom_profiles.len()
             }));
             write_standalone(
                 pool.get_ref(),
@@ -1187,6 +1200,13 @@ async fn save_scan_settings_h(
             }))
         }
         Err(error_value) => {
+            let msg = error_value.to_string();
+            if msg.contains("不支持的默认扫描模式") || msg.contains("自定义模式") {
+                return HttpResponse::BadRequest().json(json!({
+                    "success": false,
+                    "message": msg
+                }));
+            }
             error!(
                 event = "SaveScanSettingsError",
                 operation = "save_scan_settings",

@@ -52,6 +52,7 @@ const LOGIN_MAX_RETRIES_SETTING_KEY: &str = "login_max_retries";
 const LOGIN_LOCK_MINUTES_SETTING_KEY: &str = "login_lock_minutes";
 const SCAN_SETTING_TYPE: &str = "scan";
 const DEFAULT_SCAN_PROFILE_SETTING_KEY: &str = "default_profile";
+const CUSTOM_SCAN_PROFILES_SETTING_KEY: &str = "custom_profiles";
 const FALLBACK_SCAN_PROFILE: &str = crate::scan_control::profiles::FALLBACK_DEFAULT_PROFILE;
 const MAX_CONCURRENT_SMTP_SENDS: usize = 4;
 const BACKGROUND_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
@@ -1257,12 +1258,38 @@ pub async fn write_config_to_database(
     }
 }
 
-/// Read the scan profile used when a task does not explicitly select one.
-/// Invalid or retired values (including a stored `legacy` default) are ignored
-/// so task creation always has a safe, defaultable fallback.
-pub async fn get_default_scan_profile_from_database(
+/// Read saved custom scan profiles from the `setting` table.
+pub async fn get_custom_scan_profiles_from_database(
     pool: &deadpool_postgres::Pool,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    Vec<crate::scan_control::profiles::CustomScanProfile>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let conn = pool.get().await?;
+    let row = conn
+        .query_opt(
+            "SELECT value FROM setting WHERE item_type = $1 AND key = $2 LIMIT 1;",
+            &[&SCAN_SETTING_TYPE, &CUSTOM_SCAN_PROFILES_SETTING_KEY],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(Vec::new());
+    };
+    let raw: String = row.get("value");
+    let parsed: Vec<crate::scan_control::profiles::CustomScanProfile> =
+        match serde_json::from_str(&raw) {
+            Ok(items) => items,
+            Err(_) => return Ok(Vec::new()),
+        };
+    Ok(crate::scan_control::profiles::validate_custom_scan_profiles(&parsed).unwrap_or_default())
+}
+
+/// Read the raw default scan profile setting (built-in or `"custom:<id>"`)
+/// together with all valid custom profiles.
+pub async fn get_scan_settings_from_database(
+    pool: &deadpool_postgres::Pool,
+) -> Result<ScanSettingsResponse, Box<dyn std::error::Error + Send + Sync>> {
+    let custom_profiles = get_custom_scan_profiles_from_database(pool).await?;
     let conn = pool.get().await?;
     let row = conn
         .query_opt(
@@ -1270,30 +1297,60 @@ pub async fn get_default_scan_profile_from_database(
             &[&SCAN_SETTING_TYPE, &DEFAULT_SCAN_PROFILE_SETTING_KEY],
         )
         .await?;
-    Ok(row
-        .map(|row| row.get::<_, String>("value").trim().to_lowercase())
-        .filter(|profile| crate::scan_control::profiles::is_defaultable_profile(profile))
-        .unwrap_or_else(|| FALLBACK_SCAN_PROFILE.to_owned()))
+    let raw = row.map(|row| row.get::<_, String>("value").trim().to_lowercase());
+    let default_scan_profile = match raw {
+        Some(value) if crate::scan_control::profiles::is_defaultable_profile(&value) => value,
+        Some(value)
+            if crate::scan_control::profiles::parse_custom_profile_ref(&value)
+                .is_some_and(|id| custom_profiles.iter().any(|item| item.id == id)) =>
+        {
+            value
+        }
+        _ => FALLBACK_SCAN_PROFILE.to_owned(),
+    };
+    Ok(ScanSettingsResponse {
+        default_scan_profile,
+        custom_profiles,
+    })
 }
 
-pub async fn get_scan_settings_from_database(
+/// Read the default IP scan profile used by automatic generators and callers
+/// that require a canonical IP profile string. When the system default points
+/// to a custom mode, returns its underlying IP profile (`base_profile`).
+pub async fn get_default_scan_profile_from_database(
     pool: &deadpool_postgres::Pool,
-) -> Result<ScanSettingsResponse, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(ScanSettingsResponse {
-        default_scan_profile: get_default_scan_profile_from_database(pool).await?,
-    })
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let settings = get_scan_settings_from_database(pool).await?;
+    if let Some(id) =
+        crate::scan_control::profiles::parse_custom_profile_ref(&settings.default_scan_profile)
+        && let Some(custom) = settings.custom_profiles.iter().find(|item| item.id == id)
+    {
+        return Ok(custom.ip_default_profile().to_owned());
+    }
+    Ok(settings.default_scan_profile)
 }
 
 pub async fn write_scan_settings_to_database(
     pool: &deadpool_postgres::Pool,
     settings: &ScanSettingsRequest,
 ) -> Result<ScanSettingsResponse, Box<dyn std::error::Error>> {
+    let custom_profiles = match &settings.custom_profiles {
+        Some(items) => crate::scan_control::profiles::validate_custom_scan_profiles(items)
+            .map_err(|msg| -> Box<dyn std::error::Error> { msg.into() })?,
+        None => get_custom_scan_profiles_from_database(pool)
+            .await
+            .map_err(|err| -> Box<dyn std::error::Error> { err.to_string().into() })?,
+    };
     let profile = settings.default_scan_profile.trim().to_lowercase();
-    if !crate::scan_control::profiles::is_defaultable_profile(&profile) {
-        return Err("unsupported default IP scan profile".into());
+    let valid_default = crate::scan_control::profiles::is_defaultable_profile(&profile)
+        || crate::scan_control::profiles::parse_custom_profile_ref(&profile)
+            .is_some_and(|id| custom_profiles.iter().any(|item| item.id == id));
+    if !valid_default {
+        return Err("不支持的默认扫描模式".into());
     }
-    let conn = pool.get().await?;
-    conn.execute(
+    let mut conn = pool.get().await?;
+    let tx = conn.transaction().await?;
+    tx.execute(
         "INSERT INTO setting (item_type, key, value) VALUES ($1, $2, $3) \
          ON CONFLICT (item_type, key) DO UPDATE SET value = EXCLUDED.value, update_at = NOW();",
         &[
@@ -1303,8 +1360,23 @@ pub async fn write_scan_settings_to_database(
         ],
     )
     .await?;
+    if settings.custom_profiles.is_some() {
+        let serialized = serde_json::to_string(&custom_profiles)?;
+        tx.execute(
+            "INSERT INTO setting (item_type, key, value) VALUES ($1, $2, $3) \
+             ON CONFLICT (item_type, key) DO UPDATE SET value = EXCLUDED.value, update_at = NOW();",
+            &[
+                &SCAN_SETTING_TYPE,
+                &CUSTOM_SCAN_PROFILES_SETTING_KEY,
+                &serialized,
+            ],
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(ScanSettingsResponse {
         default_scan_profile: profile,
+        custom_profiles,
     })
 }
 
