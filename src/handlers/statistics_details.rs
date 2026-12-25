@@ -46,6 +46,13 @@ pub(crate) async fn details(
     user: UserBaseI,
 ) -> HttpResponse {
     let body = body.into_inner();
+    if body.data_type == "service" && !crate::access::allows_service_identification(&req, &user) {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "code": "PERMISSION_DENIED",
+            "message": "当前账号未获授予查看服务识别权限"
+        }));
+    }
     if !matches!(
         body.data_type.as_str(),
         "discovery" | "port" | "service" | "tasks" | "scanners"

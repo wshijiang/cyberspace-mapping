@@ -165,6 +165,31 @@ pub(crate) fn parse_query_ast(query: &str) -> Result<Expr, SearchSyntaxError> {
     parse_expression(query).map(|(expression, _)| expression)
 }
 
+pub(crate) fn expr_uses_web_detection(expr: &Expr) -> bool {
+    expr_has_field(expr, |field| {
+        matches!(field, Field::Technology | Field::WebStatus)
+    })
+}
+
+pub(crate) fn expr_uses_service_identification(expr: &Expr) -> bool {
+    expr_has_field(expr, |field| {
+        matches!(
+            field,
+            Field::Service | Field::Banner | Field::Product | Field::Jarm
+        )
+    })
+}
+
+fn expr_has_field(expr: &Expr, predicate: fn(Field) -> bool) -> bool {
+    match expr {
+        Expr::Predicate(item) => predicate(item.field),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            expr_has_field(left, predicate) || expr_has_field(right, predicate)
+        }
+        Expr::Not(inner) | Expr::HasEndpoint(inner) => expr_has_field(inner, predicate),
+    }
+}
+
 pub(crate) fn parse_and_compile_elasticsearch(
     query: &str,
 ) -> Result<ElasticsearchCompilation, SearchSyntaxError> {

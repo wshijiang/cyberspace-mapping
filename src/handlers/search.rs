@@ -10,7 +10,10 @@ use crate::admin::UserBaseI;
 use crate::elasticsearch::{
     ElasticsearchService, SearchSort, SearchStatisticsGroup, SearchValueField,
 };
-use crate::handlers::search_dsl::{ElasticsearchCompilation, parse_and_compile_elasticsearch};
+use crate::handlers::search_dsl::{
+    ElasticsearchCompilation, Field, expr_uses_service_identification, expr_uses_web_detection,
+    parse_and_compile_elasticsearch, parse_query_ast,
+};
 use crate::handlers::tags::AssetTag;
 
 fn search_scope_role(req: &HttpRequest, user: &UserBaseI) -> i32 {
@@ -185,6 +188,35 @@ fn validate_keyword(value: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn forbidden(message: &'static str) -> HttpResponse {
+    HttpResponse::Forbidden().json(serde_json::json!({
+        "code": "PERMISSION_DENIED",
+        "message": message,
+    }))
+}
+
+#[allow(clippy::result_large_err)]
+fn ensure_query_permissions(
+    req: &HttpRequest,
+    user: &UserBaseI,
+    query: &str,
+) -> Result<(), HttpResponse> {
+    let allow_web = crate::access::allows_web_detection(req, user);
+    let allow_service = crate::access::allows_service_identification(req, user);
+    if allow_web && allow_service {
+        return Ok(());
+    }
+    if let Ok(expr) = parse_query_ast(query) {
+        if !allow_web && expr_uses_web_detection(&expr) {
+            return Err(forbidden("当前账号未获授予查看技术识别权限"));
+        }
+        if !allow_service && expr_uses_service_identification(&expr) {
+            return Err(forbidden("当前账号未获授予查看服务识别权限"));
+        }
+    }
+    Ok(())
+}
+
 fn bad_request(message: impl Into<String>) -> HttpResponse {
     HttpResponse::BadRequest().json(serde_json::json!({ "message": message.into() }))
 }
@@ -232,6 +264,19 @@ pub(crate) async fn search_values(
     query: web::Query<SearchValuesQuery>,
     user: UserBaseI,
 ) -> impl Responder {
+    match query.field.field() {
+        Field::Technology | Field::WebStatus
+            if !crate::access::allows_web_detection(&req, &user) =>
+        {
+            return forbidden("当前账号未获授予查看技术识别权限");
+        }
+        Field::Service | Field::Product
+            if !crate::access::allows_service_identification(&req, &user) =>
+        {
+            return forbidden("当前账号未获授予查看服务识别权限");
+        }
+        _ => {}
+    }
     let values = elasticsearch
         .suggest_search_values(search_scope_role(&req, &user), user.id, query.field)
         .await;
@@ -264,6 +309,9 @@ pub async fn search_v2(
         Ok(filter) => filter,
         Err(response) => return response,
     };
+    if let Err(response) = ensure_query_permissions(&req, &user, query) {
+        return response;
+    }
 
     let may_generate = crate::access::Access::from_request(&req)
         .is_some_and(|access| access.allows_automatic_scan());
@@ -330,6 +378,20 @@ pub(crate) async fn search_statistics(
         Ok(filter) => filter,
         Err(response) => return response,
     };
+    if let Err(response) = ensure_query_permissions(&req, &user, query) {
+        return response;
+    }
+    match payload.group_by {
+        SearchStatisticsGroup::Tech if !crate::access::allows_web_detection(&req, &user) => {
+            return forbidden("当前账号未获授予查看技术识别权限");
+        }
+        SearchStatisticsGroup::Service
+            if !crate::access::allows_service_identification(&req, &user) =>
+        {
+            return forbidden("当前账号未获授予查看服务识别权限");
+        }
+        _ => {}
+    }
     let es_started = std::time::Instant::now();
     match elasticsearch
         .search_statistics(
@@ -577,6 +639,21 @@ async fn respond_search_elasticsearch(
             } else {
                 None
             };
+            let allow_web = crate::access::allows_web_detection(req, user);
+            let allow_service = crate::access::allows_service_identification(req, user);
+            if !allow_web || !allow_service {
+                for item in &mut items {
+                    if !allow_web {
+                        item.web = None;
+                    }
+                    if !allow_service {
+                        item.service = None;
+                        item.banner = None;
+                        item.products.clear();
+                        item.product_identification = None;
+                    }
+                }
+            }
             let owner = (scope_role != crate::access::ADMIN).then_some(user.id);
             let dns_started = std::time::Instant::now();
             let associated_domains = elasticsearch
@@ -918,6 +995,64 @@ mod tests {
     use super::{normalize_cidr, pagination};
 
     #[test]
+    fn query_permissions_block_unauthorized_web_and_service_fields() {
+        use crate::access::{Access, Permission, Policy, READ_ONLY};
+        use actix_web::{HttpMessage, test::TestRequest};
+
+        let user = crate::admin::UserBaseI {
+            id: 7,
+            username: "reader".into(),
+            role: READ_ONLY,
+            email: None,
+            limit_login: false,
+            enable_2fa: false,
+        };
+        let req_with = |permissions: Vec<Permission>| {
+            let req = TestRequest::default().to_http_request();
+            req.extensions_mut().insert(Access {
+                role: READ_ONLY,
+                version: 1,
+                policy: Some(Policy {
+                    permissions,
+                    ..Policy::default()
+                }),
+            });
+            req
+        };
+
+        let plain = req_with(vec![Permission::ReadResults]);
+        assert!(
+            super::ensure_query_permissions(&plain, &user, "ip = 192.0.2.1 AND port = 443").is_ok()
+        );
+        assert!(super::ensure_query_permissions(&plain, &user, "tech = nginx").is_err());
+        assert!(super::ensure_query_permissions(&plain, &user, "web.status = identified").is_err());
+        assert!(super::ensure_query_permissions(&plain, &user, "service = https").is_err());
+        assert!(super::ensure_query_permissions(&plain, &user, "banner ~ nginx").is_err());
+        assert!(super::ensure_query_permissions(&plain, &user, "product = sliver").is_err());
+        assert!(
+            super::ensure_query_permissions(&plain, &user, "has_endpoint(jarm = \"000\")").is_err()
+        );
+
+        let with_web = req_with(vec![Permission::ReadResults, Permission::ReadWebDetection]);
+        assert!(super::ensure_query_permissions(&with_web, &user, "tech = nginx").is_ok());
+        assert!(super::ensure_query_permissions(&with_web, &user, "service = https").is_err());
+
+        let with_service = req_with(vec![
+            Permission::ReadResults,
+            Permission::ReadServiceIdentification,
+        ]);
+        assert!(
+            super::ensure_query_permissions(
+                &with_service,
+                &user,
+                "service = https AND product = sliver"
+            )
+            .is_ok()
+        );
+        assert!(super::ensure_query_permissions(&with_service, &user, "tech = nginx").is_err());
+    }
+
+    #[test]
     fn field_value_query_is_limited_to_a_canonical_field() {
         assert!(
             actix_web::web::Query::<super::SearchValuesQuery>::from_query("field=os.family")
@@ -1211,6 +1346,9 @@ pub async fn search_service(
     query: web::Query<SearchQuery>,
     user: UserBaseI,
 ) -> impl Responder {
+    if !crate::access::allows_service_identification(&req, &user) {
+        return forbidden("当前账号未获授予查看服务识别权限");
+    }
     let q = query.q.trim();
     if let Err(message) = validate_keyword(q, "服务名") {
         return bad_request(message);
@@ -1248,6 +1386,9 @@ pub async fn search_banner(
     query: web::Query<SearchQuery>,
     user: UserBaseI,
 ) -> impl Responder {
+    if !crate::access::allows_service_identification(&req, &user) {
+        return forbidden("当前账号未获授予查看服务识别权限");
+    }
     let q = query.q.trim();
     if let Err(message) = validate_keyword(q, "Banner 关键字") {
         return bad_request(message);

@@ -387,6 +387,7 @@ async fn export_task_from_elasticsearch(
     if user.role != 1 {
         filters.push(json!({"term": {"user_id": user.id}}));
     }
+    let allow_service = crate::access::allows_service_identification(req, user);
     let mut search_after = None;
     let mut rows = Vec::new();
     loop {
@@ -418,7 +419,7 @@ async fn export_task_from_elasticsearch(
             .unwrap_or_default();
         for hit in &hits {
             if let Some(source) = hit.get("_source") {
-                rows.push(json!({
+                let mut row = json!({
                     "execution_id": source.get("execution_id"),
                     "scanner_id": source.get("scanner_id"),
                     "scanner_name": source.get("scanner_name"),
@@ -426,9 +427,19 @@ async fn export_task_from_elasticsearch(
                     "isp": source.get("isp"), "port": source.get("port"),
                     "as_org": source.get("as_org"), "country_code": source.get("country_code"),
                     "country_name": source.get("country_name"), "city_name": source.get("city_name"),
-                    "protocol": source.get("protocol"), "service": source.get("service"),
-                    "banner": source.get("banner"), "scan_time": source.get("observed_at_ms")
-                }));
+                    "protocol": source.get("protocol"), "scan_time": source.get("observed_at_ms")
+                });
+                if allow_service && let Some(obj) = row.as_object_mut() {
+                    obj.insert(
+                        "service".to_owned(),
+                        source.get("service").cloned().unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "banner".to_owned(),
+                        source.get("banner").cloned().unwrap_or(Value::Null),
+                    );
+                }
+                rows.push(row);
             }
         }
         search_after = hits.last().and_then(|hit| hit.get("sort")).cloned();
@@ -439,37 +450,56 @@ async fn export_task_from_elasticsearch(
     if format == Some("json") {
         return HttpResponse::Ok().json(json!({"task_id": task_id, "results": rows}));
     }
-    let mut csv = String::from(
-        "execution_id,scanner_id,scanner_name,ip,asn,as_org,isp,country_code,country_name,city_name,port,protocol,service,banner,scan_time\n",
-    );
-    let fields = [
-        "execution_id",
-        "scanner_id",
-        "scanner_name",
-        "ip",
-        "asn",
-        "as_org",
-        "isp",
-        "country_code",
-        "country_name",
-        "city_name",
-        "port",
-        "protocol",
-        "service",
-        "banner",
-        "scan_time",
-    ];
+    let fields: Vec<&str> = if allow_service {
+        vec![
+            "execution_id",
+            "scanner_id",
+            "scanner_name",
+            "ip",
+            "asn",
+            "as_org",
+            "isp",
+            "country_code",
+            "country_name",
+            "city_name",
+            "port",
+            "protocol",
+            "service",
+            "banner",
+            "scan_time",
+        ]
+    } else {
+        vec![
+            "execution_id",
+            "scanner_id",
+            "scanner_name",
+            "ip",
+            "asn",
+            "as_org",
+            "isp",
+            "country_code",
+            "country_name",
+            "city_name",
+            "port",
+            "protocol",
+            "scan_time",
+        ]
+    };
+    let mut csv = format!("{}\n", fields.join(","));
     for row in rows {
-        let values = fields.map(|field| {
-            row.get(field)
-                .and_then(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| value.as_i64().map(|number| number.to_string()))
-                })
-                .unwrap_or_default()
-        });
+        let values: Vec<String> = fields
+            .iter()
+            .map(|field| {
+                row.get(*field)
+                    .and_then(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| value.as_i64().map(|number| number.to_string()))
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
         csv.push_str(
             &values
                 .iter()

@@ -26,6 +26,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 #[serde(try_from = "String")]
 pub(crate) struct SearchValueField(Field);
 
+impl SearchValueField {
+    pub(crate) fn field(self) -> Field {
+        self.0
+    }
+}
+
 impl TryFrom<String> for SearchValueField {
     type Error = &'static str;
 

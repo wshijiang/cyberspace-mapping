@@ -23,6 +23,8 @@ pub(super) fn role_label(role: i32) -> &'static str {
 pub(super) fn permission_label(permission: Permission) -> &'static str {
     match permission {
         Permission::ReadResults => "read_results",
+        Permission::ReadWebDetection => "read_web_detection",
+        Permission::ReadServiceIdentification => "read_service_identification",
         Permission::SearchAllData => "search_all_data",
         Permission::ReadAllAssets => "read_all_assets",
         Permission::AccessAnalysis => "access_analysis",
@@ -52,6 +54,8 @@ pub(super) fn parse_permission(value: &str) -> Result<Permission, &'static str> 
         .unwrap_or(&normalized);
     match key {
         "read_results" => Ok(Permission::ReadResults),
+        "read_web_detection" => Ok(Permission::ReadWebDetection),
+        "read_service_identification" => Ok(Permission::ReadServiceIdentification),
         "search_all_data" => Ok(Permission::SearchAllData),
         "read_all_assets" => Ok(Permission::ReadAllAssets),
         "access_analysis" => Ok(Permission::AccessAnalysis),
@@ -508,7 +512,12 @@ mod tests {
         assert_eq!(role, READ_ONLY);
         assert_eq!(
             policy.permissions,
-            vec![Permission::ReadResults, Permission::ExportResults]
+            vec![
+                Permission::ReadResults,
+                Permission::ReadWebDetection,
+                Permission::ReadServiceIdentification,
+                Permission::ExportResults,
+            ]
         );
     }
 
@@ -520,7 +529,12 @@ mod tests {
         assert_eq!(role, READ_ONLY);
         assert_eq!(
             policy.permissions,
-            vec![Permission::ReadResults, Permission::ExportResults]
+            vec![
+                Permission::ReadResults,
+                Permission::ReadWebDetection,
+                Permission::ReadServiceIdentification,
+                Permission::ExportResults,
+            ]
         );
 
         let (role, _) =

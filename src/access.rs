@@ -19,6 +19,8 @@ pub(crate) const AUDITOR: i32 = 4;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Permission {
     ReadResults,
+    ReadWebDetection,
+    ReadServiceIdentification,
     SearchAllData,
     ReadAllAssets,
     AccessAnalysis,
@@ -31,8 +33,10 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::ReadResults,
+        Self::ReadWebDetection,
+        Self::ReadServiceIdentification,
         Self::SearchAllData,
         Self::ReadAllAssets,
         Self::AccessAnalysis,
@@ -50,6 +54,8 @@ impl Permission {
             USER => matches!(
                 self,
                 ReadResults
+                    | ReadWebDetection
+                    | ReadServiceIdentification
                     | SearchAllData
                     | ReadAllAssets
                     | AccessAnalysis
@@ -60,7 +66,13 @@ impl Permission {
             ),
             READ_ONLY => matches!(
                 self,
-                ReadResults | SearchAllData | ReadAllAssets | AccessAnalysis | ExportResults
+                ReadResults
+                    | ReadWebDetection
+                    | ReadServiceIdentification
+                    | SearchAllData
+                    | ReadAllAssets
+                    | AccessAnalysis
+                    | ExportResults
             ),
             AUDITOR => matches!(self, ReadAudit | ExportAudit),
             _ => false,
@@ -134,7 +146,7 @@ impl Policy {
     pub(crate) fn validate(&mut self, role: i32) -> Result<(), &'static str> {
         use Permission::*;
         if !matches!(role, USER | READ_ONLY | AUDITOR)
-            || self.permissions.len() > 10
+            || self.permissions.len() > Permission::ALL.len()
             || self.permissions.iter().any(|p| !p.grantable_to(role))
         {
             return Err("角色或权限超出可授予范围");
@@ -185,6 +197,16 @@ impl Policy {
         }
         if self.permissions.contains(&RetryScan) && !scan {
             return Err("重试扫描需要创建扫描权限");
+        }
+        if self.permissions.contains(&ReadWebDetection) && !self.permissions.contains(&ReadResults)
+        {
+            return Err("查看技术识别需要读取结果权限");
+        }
+        if self.permissions.contains(&ReadServiceIdentification)
+            && !(self.permissions.contains(&ReadResults)
+                || self.permissions.contains(&AccessAnalysis))
+        {
+            return Err("查看服务识别需要读取结果或平台数据分析权限");
         }
         if self.permissions.contains(&SearchAllData) && !self.permissions.contains(&ReadResults) {
             return Err("访问所有测绘数据需要读取结果权限");
@@ -310,7 +332,11 @@ impl Access {
             || (self.legacy_user()
                 && matches!(
                     permission,
-                    Permission::ReadResults | Permission::CancelScan | Permission::ExportResults
+                    Permission::ReadResults
+                        | Permission::ReadWebDetection
+                        | Permission::ReadServiceIdentification
+                        | Permission::CancelScan
+                        | Permission::ExportResults
                 ))
             || (permission.grantable_to(self.role)
                 && self.policy.as_ref().is_some_and(|p| {
@@ -506,12 +532,24 @@ impl Access {
                         | "/api/search/ip"
                         | "/api/search/network"
                         | "/api/search/port"
-                        | "/api/search/service"
-                        | "/api/search/banner"
                         | "/api/search/values"
-                ) || resource_route(path, "/api/task/", "")
+                ) || (self.allows(ReadServiceIdentification)
+                    && matches!(path, "/api/search/service" | "/api/search/banner"))
+                    || resource_route(path, "/api/task/", "")
                     || resource_route(path, "/api/task/", "/dns-comparison"))))
     }
+}
+
+pub(crate) fn allows_web_detection(req: &HttpRequest, user: &UserBaseI) -> bool {
+    user.role == ADMIN
+        || Access::from_request(req)
+            .is_some_and(|access| access.allows(Permission::ReadWebDetection))
+}
+
+pub(crate) fn allows_service_identification(req: &HttpRequest, user: &UserBaseI) -> bool {
+    user.role == ADMIN
+        || Access::from_request(req)
+            .is_some_and(|access| access.allows(Permission::ReadServiceIdentification))
 }
 
 fn resource_route(path: &str, prefix: &str, suffix: &str) -> bool {
@@ -751,13 +789,23 @@ mod tests {
                 USER,
                 vec![
                     ReadResults,
+                    ReadWebDetection,
+                    ReadServiceIdentification,
                     CreateScan,
                     CancelScan,
                     RetryScan,
                     ExportResults,
                 ],
             ),
-            (READ_ONLY, vec![ReadResults, ExportResults]),
+            (
+                READ_ONLY,
+                vec![
+                    ReadResults,
+                    ReadWebDetection,
+                    ReadServiceIdentification,
+                    ExportResults,
+                ],
+            ),
             (AUDITOR, vec![ReadAudit, ExportAudit]),
         ] {
             let mut policy = Policy::for_new_user(role).unwrap();
@@ -866,6 +914,50 @@ mod tests {
             assert!(!scoped(role, vec![ReadResults]).allows(SearchAllData));
         }
         assert!(!scoped(AUDITOR, vec![SearchAllData]).allows(SearchAllData));
+    }
+
+    #[test]
+    fn web_and_service_identification_permissions_follow_default_and_dependencies() {
+        use Permission::*;
+        for role in [USER, READ_ONLY] {
+            let mut only_web = Policy {
+                permissions: vec![ReadWebDetection],
+                ..Policy::default()
+            };
+            assert!(only_web.validate(role).is_err());
+            only_web.permissions.push(ReadResults);
+            assert!(only_web.validate(role).is_ok());
+
+            let mut only_service = Policy {
+                permissions: vec![ReadServiceIdentification],
+                ..Policy::default()
+            };
+            assert!(only_service.validate(role).is_err());
+            only_service.permissions.push(AccessAnalysis);
+            assert!(only_service.validate(role).is_ok());
+
+            let no_service = scoped(role, vec![ReadResults]);
+            assert!(!no_service.allows(ReadWebDetection));
+            assert!(!no_service.allows(ReadServiceIdentification));
+            assert!(!no_service.allows_route(&Method::GET, "/api/search/service"));
+            assert!(!no_service.allows_route(&Method::GET, "/api/search/banner"));
+            assert!(no_service.allows_route(&Method::GET, "/api/search/ip"));
+
+            let with_service = scoped(role, vec![ReadResults, ReadServiceIdentification]);
+            assert!(with_service.allows_route(&Method::GET, "/api/search/service"));
+            assert!(with_service.allows_route(&Method::GET, "/api/search/banner"));
+        }
+        let legacy = Access {
+            role: USER,
+            version: 0,
+            policy: None,
+        };
+        assert!(legacy.allows(ReadWebDetection));
+        assert!(legacy.allows(ReadServiceIdentification));
+        assert!(!scoped(AUDITOR, vec![ReadWebDetection]).allows(ReadWebDetection));
+        assert!(
+            !scoped(AUDITOR, vec![ReadServiceIdentification]).allows(ReadServiceIdentification)
+        );
     }
 
     #[test]

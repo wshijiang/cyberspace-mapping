@@ -215,6 +215,15 @@ pub(crate) async fn get_analysis_distribution(
         Ok(value) => value,
         Err(message) => return bad_request(message),
     };
+    if matches!(dimension, DistributionDimension::Service)
+        && !crate::access::allows_service_identification(&req, &user)
+    {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "code": "PERMISSION_DENIED",
+            "message": "当前账号未获授予查看服务识别权限"
+        }));
+    }
     let limit = query.limit.unwrap_or(5);
     if !matches!(limit, 5 | 7 | 10) {
         return bad_request("limit must be 5, 7 or 10");

@@ -725,6 +725,8 @@ async fn load_execution_results_from_elasticsearch(
     execution_id: &str,
     after: Option<Value>,
     page_size: i64,
+    allow_web: bool,
+    allow_service: bool,
 ) -> Result<(Vec<TaskResultIp>, Option<Value>), String> {
     let mut results: Vec<TaskResultIp> = Vec::new();
     let mut body = json!({"size": page_size, "query":{"term":{"execution_id":execution_id}},
@@ -763,7 +765,7 @@ async fn load_execution_results_from_elasticsearch(
         }
         if let Some(asset) = results.last_mut().filter(|asset| asset.ip == ip) {
             let kind = source.get("kind").and_then(Value::as_str).unwrap_or("port");
-            let other = if kind == "service" {
+            let other = if kind == "service" && allow_service {
                 json!({
                     "observation_kind": kind,
                     "source": source.get("source"),
@@ -771,23 +773,27 @@ async fn load_execution_results_from_elasticsearch(
                 })
             } else {
                 json!({
-                    "observation_kind": kind,
+                    "observation_kind": if allow_service { kind } else { "port" },
                     "state": source.pointer("/data/state").and_then(Value::as_str).unwrap_or("open"),
                     "source": source.get("source")
                 })
             };
             asset.ports.push(TaskResultPort {
-                web: crate::web_detection::endpoint_view(
-                    source
-                        .get("web")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok()),
-                    source
-                        .get("observed_at_ms")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
-                    chrono::Utc::now().timestamp_millis(),
-                ),
+                web: if allow_web {
+                    crate::web_detection::endpoint_view(
+                        source
+                            .get("web")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok()),
+                        source
+                            .get("observed_at_ms")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_default(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                } else {
+                    None
+                },
                 os: crate::os_detection::endpoint_view(
                     source
                         .get("os")
@@ -812,14 +818,22 @@ async fn load_execution_results_from_elasticsearch(
                     .get("protocol")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                service: source
-                    .get("service")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                banner: source
-                    .get("banner")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                service: if allow_service {
+                    source
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
+                banner: if allow_service {
+                    source
+                        .get("banner")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
                 other: Some(other),
                 scan_time: source.get("observed_at_ms").and_then(Value::as_i64),
             });
@@ -1939,6 +1953,8 @@ async fn get_task(
     let stored_scan_profile = task.get::<_, String>("scan_profile");
     // Rows own their values; permission checks and metadata loading are complete.
     drop(connection);
+    let allow_web = crate::access::allows_web_detection(&req, &user);
+    let allow_service = crate::access::allows_service_identification(&req, &user);
     let (results, next_after, endpoint_results_available) =
         if should_load_endpoint_results(&task_kind, result_count) {
             match load_execution_results_from_elasticsearch(
@@ -1946,6 +1962,8 @@ async fn get_task(
                 selected_execution.get::<_, String>("execution_id").as_str(),
                 after,
                 page_size,
+                allow_web,
+                allow_service,
             )
             .await
             {

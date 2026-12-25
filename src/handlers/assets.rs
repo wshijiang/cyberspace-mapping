@@ -63,8 +63,8 @@ struct AssetPortCurrent {
     os: Option<crate::os_detection::OsInference>,
     web: Option<crate::web_detection::WebInference>,
     cdn: Option<crate::cdn::CdnInference>,
-    #[serde(flatten)]
-    products: crate::service_products::Products,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    products: Option<crate::service_products::Products>,
     c2_fingerprint: Value,
     c2_fingerprint_stale: bool,
     last_c2_fingerprint: Option<Value>,
@@ -115,8 +115,8 @@ struct AssetObservationHistoryItem {
     data: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     c2_fingerprint: Option<Value>,
-    #[serde(flatten)]
-    products: crate::service_products::Products,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    products: Option<crate::service_products::Products>,
     observed_at: i64,
     execution_id: String,
     task_id: String,
@@ -211,6 +211,12 @@ pub(crate) async fn get_asset_ports(
         ) => query.fingerprint.as_deref(),
         _ => return bad_request("不支持的服务端指纹类型"),
     };
+    if fingerprint.is_some() && !crate::access::allows_service_identification(&req, &user) {
+        return HttpResponse::Forbidden().json(json!({
+            "code": "PERMISSION_DENIED",
+            "message": "当前账号未获授予查看服务识别权限"
+        }));
+    }
 
     return get_asset_ports_from_elasticsearch(
         &req,
@@ -612,10 +618,14 @@ async fn get_asset_summary_from_elasticsearch(
         latitude: number("latitude"),
         longitude: number("longitude"),
         port_count: es_total(&current),
-        service_count: current
-            .pointer("/aggregations/services/value")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as i64,
+        service_count: if crate::access::allows_service_identification(req, user) {
+            current
+                .pointer("/aggregations/services/value")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as i64
+        } else {
+            0
+        },
         scanner_count: current
             .pointer("/aggregations/scanners/value")
             .and_then(Value::as_f64)
@@ -671,6 +681,8 @@ async fn get_asset_ports_from_elasticsearch(
     if total == 0 && fingerprint.is_none() {
         return HttpResponse::NotFound().json(json!({"message": "没有可访问的资产观察记录"}));
     }
+    let allow_web = crate::access::allows_web_detection(req, user);
+    let allow_service = crate::access::allows_service_identification(req, user);
     let mut items = result
         .pointer("/hits/hits")
         .and_then(Value::as_array)
@@ -683,74 +695,106 @@ async fn get_asset_ports_from_elasticsearch(
                 .and_then(Value::as_i64)
                 .or_else(|| es_time_ms(source.get("last_seen")))
                 .unwrap_or(0);
-            let service_observed_at = source.get("service_observed_at_ms").and_then(Value::as_i64);
+            let service_observed_at = if allow_service {
+                source.get("service_observed_at_ms").and_then(Value::as_i64)
+            } else {
+                None
+            };
             // In a legacy projection, data may be from a different observation
             // than the service summary, for example after a port-only update.
             let legacy_service =
                 source["kind"] == "service" && service_observed_at == Some(last_seen_at);
-            let c2_fingerprint = fingerprint_view(source, last_seen_at, legacy_service);
-            let c2_fingerprint_stale = c2_fingerprint["observed_at"]
-                .as_i64()
-                .is_some_and(|at| at < last_seen_at);
-            let last_c2_fingerprint = (c2_fingerprint["status"] == "insufficient_evidence")
-                .then(|| {
-                    source
-                        .get("last_c2_fingerprint")
-                        .filter(|value| !value.is_null())
-                        .cloned()
-                })
-                .flatten();
+            let (c2_fingerprint, c2_fingerprint_stale, last_c2_fingerprint) = if allow_service {
+                let c2 = fingerprint_view(source, last_seen_at, legacy_service);
+                let stale = c2["observed_at"]
+                    .as_i64()
+                    .is_some_and(|at| at < last_seen_at);
+                let last = (c2["status"] == "insufficient_evidence")
+                    .then(|| {
+                        source
+                            .get("last_c2_fingerprint")
+                            .filter(|value| !value.is_null())
+                            .cloned()
+                    })
+                    .flatten();
+                (c2, stale, last)
+            } else {
+                (Value::Null, false, None)
+            };
             AssetPortCurrent {
-                products: crate::service_products::view(
-                    source,
-                    last_seen_at,
-                    legacy_service
-                        && !matches!(
-                            source["task_source"].as_str(),
-                            Some("import" | "federation")
-                        ),
-                ),
-                data: source.get("data").filter(|d| !d.is_null()).cloned(),
+                products: allow_service.then(|| {
+                    crate::service_products::view(
+                        source,
+                        last_seen_at,
+                        legacy_service
+                            && !matches!(
+                                source["task_source"].as_str(),
+                                Some("import" | "federation")
+                            ),
+                    )
+                }),
+                data: if allow_service {
+                    source.get("data").filter(|d| !d.is_null()).cloned()
+                } else {
+                    None
+                },
                 intel: Default::default(),
                 port: source.get("port").and_then(Value::as_i64).unwrap_or(0) as i32,
                 protocol: source
                     .get("protocol")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                service: source
-                    .get("service")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                banner: source
-                    .get("banner")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                service: if allow_service {
+                    source
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
+                banner: if allow_service {
+                    source
+                        .get("banner")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
                 source: source
                     .get("source")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_owned(),
-                service_source: source
-                    .get("service")
-                    .and_then(Value::as_str)
-                    .and_then(|_| source.get("source"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                service_source: if allow_service {
+                    source
+                        .get("service")
+                        .and_then(Value::as_str)
+                        .and_then(|_| source.get("source"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                },
                 first_seen_at: es_time_ms(source.get("first_seen")).unwrap_or(last_seen_at),
                 last_seen_at,
                 service_observed_at,
-                service_stale: service_observed_at.is_some_and(|time| time < last_seen_at),
+                service_stale: allow_service
+                    && service_observed_at.is_some_and(|time| time < last_seen_at),
                 c2_fingerprint,
                 c2_fingerprint_stale,
                 last_c2_fingerprint,
-                web: crate::web_detection::endpoint_view(
-                    source
-                        .get("web")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok()),
-                    last_seen_at,
-                    chrono::Utc::now().timestamp_millis(),
-                ),
+                web: if allow_web {
+                    crate::web_detection::endpoint_view(
+                        source
+                            .get("web")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok()),
+                        last_seen_at,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                } else {
+                    None
+                },
                 cdn: source
                     .get("cdn")
                     .cloned()
@@ -881,6 +925,7 @@ async fn get_asset_history_from_elasticsearch(
         }
     };
     let total = es_total(&result);
+    let allow_service = crate::access::allows_service_identification(req, user);
     let items = result
         .pointer("/hits/hits")
         .and_then(Value::as_array)
@@ -888,15 +933,17 @@ async fn get_asset_history_from_elasticsearch(
         .flatten()
         .filter_map(|hit| Some((hit.get("_id")?.as_str()?, hit.get("_source")?)))
         .map(|(id, source)| AssetObservationHistoryItem {
-            products: crate::service_products::view(
-                source,
-                es_time_ms(source.get("observed_at")).unwrap_or_default(),
-                source["kind"] == "service"
-                    && !matches!(
-                        source["task_source"].as_str(),
-                        Some("import" | "federation")
-                    ),
-            ),
+            products: allow_service.then(|| {
+                crate::service_products::view(
+                    source,
+                    es_time_ms(source.get("observed_at")).unwrap_or_default(),
+                    source["kind"] == "service"
+                        && !matches!(
+                            source["task_source"].as_str(),
+                            Some("import" | "federation")
+                        ),
+                )
+            }),
             id: i64::from_str_radix(&id[..id.len().min(15)], 16).unwrap_or_default(),
             kind: source
                 .get("kind")
@@ -912,21 +959,33 @@ async fn get_asset_history_from_elasticsearch(
                 .get("protocol")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            service: source
-                .get("service")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            banner: source
-                .get("banner")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            service: if allow_service {
+                source
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            },
+            banner: if allow_service {
+                source
+                    .get("banner")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            },
             source: source
                 .get("source")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned(),
-            data: source.get("data").cloned().filter(|value| !value.is_null()),
-            c2_fingerprint: (source["kind"] == "service").then(|| {
+            data: if allow_service {
+                source.get("data").cloned().filter(|value| !value.is_null())
+            } else {
+                None
+            },
+            c2_fingerprint: (allow_service && source["kind"] == "service").then(|| {
                 fingerprint_view(
                     source,
                     es_time_ms(source.get("observed_at")).unwrap_or_default(),

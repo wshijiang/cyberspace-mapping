@@ -50,9 +50,16 @@ fn definitions() -> Value {
 }
 
 #[get("/api/analysis/statistics/catalog")]
-pub(crate) async fn catalog(_user: UserBaseI) -> HttpResponse {
-    HttpResponse::Ok()
-        .json(json!({"success":true,"data":{"types":definitions(),"max_range_days":366}}))
+pub(crate) async fn catalog(req: HttpRequest, user: UserBaseI) -> HttpResponse {
+    let allow_service = crate::access::allows_service_identification(&req, &user);
+    let types = definitions()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| allow_service || entry["id"] != "service")
+        .collect::<Vec<_>>();
+    HttpResponse::Ok().json(json!({"success":true,"data":{"types":types,"max_range_days":366}}))
 }
 
 fn valid_combination(kind: &str, group: &str) -> bool {
@@ -168,6 +175,13 @@ pub(crate) async fn query(
     user: UserBaseI,
 ) -> HttpResponse {
     let mut body = body.into_inner();
+    if body.data_type == "service" && !crate::access::allows_service_identification(&req, &user) {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "code": "PERMISSION_DENIED",
+            "message": "当前账号未获授予查看服务识别权限"
+        }));
+    }
     if !valid_combination(&body.data_type, &body.group_by)
         || body.comparison.as_deref().is_some_and(|v| v != "previous")
     {
