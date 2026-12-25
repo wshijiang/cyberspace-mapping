@@ -1752,6 +1752,8 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
             "dns_udp",
             "enip_udp",
             "bacnet",
+            "ntp",
+            "stun",
             "snmp",
             "coap",
             "rpcbind_udp",
@@ -1759,7 +1761,10 @@ async fn native_service_creation_and_preview_agree_on_node_capabilities() {
             "http3",
             "quic",
             "dtls",
-            "tftp"
+            "tftp",
+            "nbns",
+            "sip",
+            "memcached_udp"
         ])
     );
     assert_eq!(plan["service_probe_options"]["server_name"], "web.example");
