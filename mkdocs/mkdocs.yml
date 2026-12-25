@@ -84,6 +84,7 @@ nav:
       - 智能目标与扫描器分配: SMART_SCANNING.md
       - 搜索触发目标更新: SEARCH_TARGET_GENERATION.md
       - DNS 测绘: DNS_MAPPING.md
+      - 域名直连探测: DOMAIN_DIRECT_PROBE.md
       - 证书透明度域名发现: DOMAIN_DISCOVERY.md
       - 资产端口状态与历史: ASSET_PORT_HISTORY.md
       - 扫描器任务恢复协议: scanner-recovery.md
