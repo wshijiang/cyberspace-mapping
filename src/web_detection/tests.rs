@@ -825,3 +825,145 @@ fn expanded_catalog_avoids_false_positives() {
         assert!(web.technologies.is_empty(), "{class}");
     }
 }
+
+#[test]
+fn infrastructure_and_database_rules_reject_spoofed_or_incomplete_inputs() {
+    // Qdrant requires HTTP 200, JSON content-type, exact title, valid semver, and valid hex commit.
+    let qdrant_ok = infer(
+        Some("http"),
+        None,
+        Some(
+            &json!({"schema_version":2,"evidence":[{"module":"http","result":{"response":{
+                "status_code":200,
+                "headers":{"content-type":"application/json"},
+                "body":"{\"title\":\"qdrant - vector search engine\",\"version\":\"1.21.0\",\"commit\":\"59dc45d1027ff33546093a6448b28a53d719544b\"}"
+            }}}]}),
+        ),
+        6333,
+        1000,
+        None,
+    );
+    assert_eq!(qdrant_ok.technologies.len(), 1);
+    assert_eq!(qdrant_ok.technologies[0].id, "qdrant");
+    assert_eq!(qdrant_ok.technologies[0].version.as_deref(), Some("1.21.0"));
+
+    for (status, ctype, body) in [
+        (
+            404,
+            "application/json",
+            r#"{"title":"qdrant - vector search engine","version":"1.21.0"}"#,
+        ),
+        (
+            200,
+            "text/html",
+            r#"{"title":"qdrant - vector search engine","version":"1.21.0"}"#,
+        ),
+        (
+            200,
+            "application/json",
+            r#"{"title":"other","version":"1.21.0"}"#,
+        ),
+        (
+            200,
+            "application/json",
+            r#"{"title":"qdrant - vector search engine","version":"bad"}"#,
+        ),
+        (
+            200,
+            "application/json",
+            r#"{"title":"qdrant - vector search engine","version":"1.21.0","commit":"NOT_HEX!"}"#,
+        ),
+    ] {
+        let web = infer(
+            Some("http"),
+            None,
+            Some(
+                &json!({"schema_version":2,"evidence":[{"module":"http","result":{"response":{
+                    "status_code":status,"headers":{"content-type":ctype},"body":body
+                }}}]}),
+            ),
+            6333,
+            1000,
+            None,
+        );
+        assert!(web.technologies.is_empty(), "{status} {ctype} {body}");
+    }
+
+    // Bare titles without required product DOM markers must not match.
+    for body in [
+        "<title>Vault</title>",
+        "<title>Consul by HashiCorp</title>",
+        "<title>Alertmanager</title>",
+        "<title>Jaeger UI</title>",
+        "<title>RabbitMQ Management</title>",
+        "<title>Mini-dashboard | Meilisearch</title>",
+        "<title>Login - Adminer</title>",
+        "<a href=\"./varz\">General</a>",
+        "<a href=\"vmui\">vmui</a>",
+    ] {
+        let web = identify(json!({}), body);
+        assert!(web.technologies.is_empty(), "{body}");
+    }
+}
+
+#[test]
+#[ignore = "requires live Docker captures file in NM_LIVE_WEB_CAPTURES"]
+fn live_docker_captures_identify_all_new_technologies() {
+    let path = std::env::var("NM_LIVE_WEB_CAPTURES").expect("NM_LIVE_WEB_CAPTURES must be set");
+    let raw = std::fs::read_to_string(&path).expect("read live captures");
+    let captures: BTreeMap<String, Value> = serde_json::from_str(&raw).expect("parse captures");
+    let expected: [(&str, &[&str]); 11] = [
+        ("alertmanager", &["alertmanager"]),
+        ("consul", &["consul"]),
+        ("vault", &["vault"]),
+        ("meilisearch", &["meilisearch"]),
+        ("qdrant", &["qdrant"]),
+        ("victoriametrics", &["victoriametrics"]),
+        ("adminer", &["adminer"]),
+        ("jaeger", &["jaeger"]),
+        ("rabbitmq-management", &["rabbitmq-management", "cowboy"]),
+        ("nats", &["nats"]),
+        ("clickhouse", &["clickhouse"]),
+    ];
+    for (target, expected_ids) in expected {
+        let entry = captures
+            .get(target)
+            .unwrap_or_else(|| panic!("missing live capture for {target}"));
+        let response = &entry["followed"];
+        let web = infer(
+            Some("http"),
+            None,
+            Some(&json!({
+                "schema_version": 2,
+                "evidence": [{
+                    "module": "http",
+                    "result": {
+                        "response": {
+                            "status_code": response["status_code"],
+                            "headers": response["headers"],
+                            "body": response["body"]
+                        }
+                    }
+                }]
+            })),
+            80,
+            1000,
+            None,
+        );
+        let found: BTreeSet<&str> = web.technologies.iter().map(|t| t.id.as_str()).collect();
+        eprintln!(
+            "LIVE WEB CHECK {target}: status={} found={:?}",
+            web.status,
+            web.technologies
+                .iter()
+                .map(|t| format!("{}@{:?}", t.id, t.version))
+                .collect::<Vec<_>>()
+        );
+        for id in expected_ids {
+            assert!(
+                found.contains(id),
+                "expected {id} in live capture of {target}, got {found:?}"
+            );
+        }
+    }
+}

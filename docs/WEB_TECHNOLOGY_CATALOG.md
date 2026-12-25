@@ -112,6 +112,25 @@
 
 ## 本次新增技术
 
+（规则版本 `2026-12-25.12`，修订 12，本批在实机容器 HTTP 响应验证下新增 **12 种技术 / 13 条规则**）
+
+| 组件 ID | 技术 | 类别 | 证据 |
+| --- | --- | --- | --- |
+| `adminer` | Adminer | `database` | 专用 Cookie（`adminer_sid` + `adminer_key`）及登录页标题、`body.adminer` 与版本样式路径 |
+| `alertmanager` | Prometheus Alertmanager | `application` | 管理页标题、`#root` 挂载节点与 `favicon.ico` 组合标记 |
+| `clickhouse` | ClickHouse | `database` | 专用 HTTP 响应头（`X-ClickHouse-Summary` / `X-ClickHouse-Server-Display-Name` / `X-ClickHouse-Format`） |
+| `consul` | HashiCorp Consul | `application` | `Consul by HashiCorp` 标题与 `consul-ui/config/environment` 元数据标签 |
+| `cowboy` | Cowboy | `web_server` | `Server: Cowboy` 响应头（含可选版本） |
+| `jaeger` | Jaeger UI | `application` | `Jaeger UI` 标题与 `base[data-inject-target="BASE_URL"]` 标记 |
+| `meilisearch` | Meilisearch | `database` | `Mini-dashboard \| Meilisearch` 标题与官方描述元数据 |
+| `nats` | NATS | `application` | 监控页版本链接（含显式版本）与 `./varz`、`./connz` 端点链接组合 |
+| `qdrant` | Qdrant | `database` | HTTP 200 结构化 JSON 根响应（`title`、`version`、十六进制 `commit`） |
+| `rabbitmq-management` | RabbitMQ Management | `application` | `RabbitMQ Management` 标题、`js/management-ejs.js` 脚本与 `#outer` 节点 |
+| `vault` | HashiCorp Vault | `application` | `Vault` 标题与 `vault/config/environment`、`vault/config/asset-manifest` 元数据标签 |
+| `victoriametrics` | VictoriaMetrics | `database` | 根页 `vmui`、`metric-relabel-debug` 与官方文档链接组合 |
+
+### 上一批新增技术
+
 | 组件 ID | 技术 | 类别 | 证据 |
 | --- | --- | --- | --- |
 | `spring-boot-actuator` | Spring Boot Actuator | `application` | 专用媒体类型与管理端点发现链接 |

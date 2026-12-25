@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-pub(crate) const RULESET_REVISION: i64 = 11;
-pub(crate) const RULESET_VERSION: &str = "2026-12-21.11";
+pub(crate) const RULESET_REVISION: i64 = 12;
+pub(crate) const RULESET_VERSION: &str = "2026-12-25.12";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;
@@ -152,6 +152,7 @@ fn compile_condition(condition: Condition, usage: &str) -> Result<CompiledCondit
             | "git_advertisement"
             | "elasticsearch_json"
             | "opensearch_json"
+            | "qdrant_json"
             | "actuator_links"
     ) {
         return Err("unsupported condition source".into());
@@ -277,6 +278,7 @@ fn compile_rules(input: &str) -> Result<Vec<CompiledRule>, String> {
                         | "git_advertisement"
                         | "elasticsearch_json"
                         | "opensearch_json"
+                        | "qdrant_json"
                         | "actuator_links"
                 )
             }) {
@@ -501,6 +503,7 @@ struct ResponseView<'a> {
     git_advertisement: Option<&'static str>,
     elasticsearch_json: Option<String>,
     opensearch_json: Option<String>,
+    qdrant_json: Option<String>,
     actuator_links: Option<&'static str>,
     explicitly_opensearch: bool,
     complete: bool,
@@ -640,6 +643,14 @@ impl<'a> ResponseView<'a> {
             }
             _ => (None, None),
         };
+        let qdrant_json = if complete
+            && response.get("status_code").and_then(Value::as_u64) == Some(200)
+            && media_type.is_some_and(|t| t == "application/json")
+        {
+            body.and_then(protocol::qdrant_root_feature)
+        } else {
+            None
+        };
         let actuator_links = if complete
             && media_type.is_some_and(|t| {
                 matches!(
@@ -659,6 +670,7 @@ impl<'a> ResponseView<'a> {
             git_advertisement,
             elasticsearch_json,
             opensearch_json,
+            qdrant_json,
             actuator_links,
             explicitly_opensearch,
             complete,
@@ -813,11 +825,12 @@ fn find_matches(compiled: &CompiledCondition, view: &ResponseView<'_>, prefix: &
             }
         }
         "s3_xml" | "git_advertisement" | "elasticsearch_json" | "opensearch_json"
-        | "actuator_links" => {
+        | "qdrant_json" | "actuator_links" => {
             let feature = match condition.source.as_str() {
                 "s3_xml" => view.s3_xml.as_deref(),
                 "elasticsearch_json" => view.elasticsearch_json.as_deref(),
                 "opensearch_json" => view.opensearch_json.as_deref(),
+                "qdrant_json" => view.qdrant_json.as_deref(),
                 "actuator_links" => view.actuator_links,
                 _ => view.git_advertisement,
             };

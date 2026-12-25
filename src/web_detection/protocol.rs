@@ -253,6 +253,36 @@ pub(super) fn git_advertisement_feature(
     None
 }
 
+#[derive(serde::Deserialize)]
+struct QdrantRoot {
+    title: String,
+    version: String,
+    #[serde(default)]
+    commit: Option<String>,
+}
+
+pub(super) fn qdrant_root_feature(body: &str) -> Option<String> {
+    let root: QdrantRoot = serde_json::from_str(body).ok()?;
+    if root.title != "qdrant - vector search engine" {
+        return None;
+    }
+    let version = root.version.trim();
+    let parts: Vec<_> = version.split('.').collect();
+    if parts.len() != 3
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if let Some(commit) = root.commit.as_deref()
+        && (!(7..=64).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(format!("Qdrant {version}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

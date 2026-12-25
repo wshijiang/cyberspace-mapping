@@ -2274,5 +2274,290 @@
     "pattern": "(?i)^cdn77-turbo$",
     "confidence": "medium",
     "usage": "response_marker"
+  },
+  {
+    "id": "alertmanager-ui",
+    "technology": "alertmanager",
+    "name": "Prometheus Alertmanager",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Alertmanager$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#root",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[rel=\"icon\" i][href=\"favicon.ico\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "consul-ui",
+    "technology": "consul",
+    "name": "HashiCorp Consul",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Consul by HashiCorp$"
+      },
+      {
+        "source": "selector",
+        "selector": "meta[name=\"consul-ui/config/environment\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "vault-ui",
+    "technology": "vault",
+    "name": "HashiCorp Vault",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Vault$"
+      },
+      {
+        "source": "selector",
+        "selector": "meta[name=\"vault/config/environment\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "meta[name=\"vault/config/asset-manifest\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "meilisearch-dashboard",
+    "technology": "meilisearch",
+    "name": "Meilisearch",
+    "category": "database",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Mini-dashboard \\| Meilisearch$"
+      },
+      {
+        "source": "selector",
+        "selector": "meta[name=\"description\" i]",
+        "attribute": "content",
+        "pattern": "^Dashboard to test Meilisearch's search engine$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "qdrant-root-json",
+    "technology": "qdrant",
+    "name": "Qdrant",
+    "category": "database",
+    "source": "qdrant_json",
+    "pattern": "^Qdrant ([0-9]+\\.[0-9]+\\.[0-9]+)$",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "victoriametrics-root",
+    "technology": "victoriametrics",
+    "name": "VictoriaMetrics",
+    "category": "database",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "a[href=\"vmui\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "a[href=\"https://docs.victoriametrics.com/\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "a[href=\"metric-relabel-debug\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "adminer-cookies",
+    "technology": "adminer",
+    "name": "Adminer",
+    "category": "database",
+    "source": "composite",
+    "all": [
+      {
+        "source": "cookie_name",
+        "pattern": "^adminer_sid$"
+      },
+      {
+        "source": "cookie_name",
+        "pattern": "^adminer_key$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "adminer-html",
+    "technology": "adminer",
+    "name": "Adminer",
+    "category": "database",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "(?i)\\bAdminer\\b"
+      },
+      {
+        "source": "selector",
+        "selector": "body.adminer",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[rel=\"stylesheet\" i][href]",
+        "attribute": "href",
+        "pattern": "(?i)^\\?file=default\\.css&version=([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
+        "version_group": 1
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "jaeger-ui",
+    "technology": "jaeger",
+    "name": "Jaeger UI",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Jaeger UI$"
+      },
+      {
+        "source": "selector",
+        "selector": "base[data-inject-target=\"BASE_URL\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "rabbitmq-management-ui",
+    "technology": "rabbitmq-management",
+    "name": "RabbitMQ Management",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^RabbitMQ Management$"
+      },
+      {
+        "source": "selector",
+        "selector": "script[src=\"js/management-ejs.js\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#outer",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "cowboy-server",
+    "technology": "cowboy",
+    "name": "Cowboy",
+    "category": "web_server",
+    "source": "header",
+    "field": "server",
+    "pattern": "(?i)^cowboy(?:/([0-9]+(?:\\.[0-9]+)*))?$",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "nats-monitoring",
+    "technology": "nats",
+    "name": "NATS",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "a.version[href]",
+        "attribute": "href",
+        "pattern": "^https://github\\.com/nats-io/nats-server/tree/v([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)$",
+        "version_group": 1
+      },
+      {
+        "source": "selector",
+        "selector": "a[href=\"./varz\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "a[href=\"./connz\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "clickhouse-http-headers",
+    "technology": "clickhouse",
+    "name": "ClickHouse",
+    "category": "database",
+    "source": "composite",
+    "any": [
+      {
+        "source": "header_name",
+        "field": "x-clickhouse-summary",
+        "pattern": "^x-clickhouse-summary$"
+      },
+      {
+        "source": "header_name",
+        "field": "x-clickhouse-server-display-name",
+        "pattern": "^x-clickhouse-server-display-name$"
+      },
+      {
+        "source": "header_name",
+        "field": "x-clickhouse-format",
+        "pattern": "^x-clickhouse-format$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
   }
 ]

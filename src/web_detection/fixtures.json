@@ -1056,5 +1056,105 @@
     "expected": {
       "cdn77": null
     }
+  },
+  {
+    "id": "alertmanager",
+    "headers": {},
+    "body": "<!DOCTYPE html><html><head><link rel=\"icon\" type=\"image/x-icon\" href=\"favicon.ico\" /><title>Alertmanager</title></head><body><div id=\"root\"></div></body></html>",
+    "expected": {
+      "alertmanager": null
+    }
+  },
+  {
+    "id": "consul",
+    "headers": {},
+    "body": "<!DOCTYPE html><html><head><title>Consul by HashiCorp</title><meta name=\"consul-ui/config/environment\" content=\"%7B%7D\"></head><body></body></html>",
+    "expected": {
+      "consul": null
+    }
+  },
+  {
+    "id": "vault",
+    "headers": {},
+    "body": "<!DOCTYPE html><html><head><title>Vault</title><meta name=\"vault/config/environment\" content=\"%7B%7D\" /><meta name=\"vault/config/asset-manifest\" content=\"%7B%7D\" /></head><body></body></html>",
+    "expected": {
+      "vault": null
+    }
+  },
+  {
+    "id": "meilisearch",
+    "headers": {},
+    "body": "<!doctype html><html><head><meta name=\"description\" content=\"Dashboard to test Meilisearch's search engine\" /><title>Mini-dashboard | Meilisearch</title></head><body><div id=\"root\"></div></body></html>",
+    "expected": {
+      "meilisearch": null
+    }
+  },
+  {
+    "id": "qdrant",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"title\":\"qdrant - vector search engine\",\"version\":\"1.21.0\",\"commit\":\"59dc45d1027ff33546093a6448b28a53d719544b\"}",
+    "expected": {
+      "qdrant": "1.21.0"
+    }
+  },
+  {
+    "id": "victoriametrics",
+    "headers": {},
+    "body": "<h2>Single-node VictoriaMetrics</h2><a href=\"https://docs.victoriametrics.com/\">docs</a><a href=\"vmui\">vmui</a><a href=\"metric-relabel-debug\">debug</a>",
+    "expected": {
+      "victoriametrics": null
+    }
+  },
+  {
+    "id": "adminer",
+    "headers": {
+      "set-cookie": [
+        "adminer_sid=PRIVATE; path=/; HttpOnly",
+        "adminer_key=PRIVATE; path=/; HttpOnly"
+      ]
+    },
+    "body": "<!DOCTYPE html><html><head><title>Login - Adminer</title><link rel=\"stylesheet\" href=\"?file=default.css&amp;version=6.3.2+5c48c0d4\"></head><body class=\" adminer\"></body></html>",
+    "expected": {
+      "adminer": "6.3.2"
+    }
+  },
+  {
+    "id": "jaeger",
+    "headers": {},
+    "body": "<!doctype html><html><head><base href=\"/\" data-inject-target=\"BASE_URL\" /><title>Jaeger UI</title></head><body></body></html>",
+    "expected": {
+      "jaeger": null
+    }
+  },
+  {
+    "id": "rabbitmq-management",
+    "headers": {
+      "server": "Cowboy"
+    },
+    "body": "<!DOCTYPE html><html><head><title>RabbitMQ Management</title><script src=\"js/management-ejs.js\"></script></head><body><div id=\"outer\"></div></body></html>",
+    "expected": {
+      "rabbitmq-management": null,
+      "cowboy": null
+    }
+  },
+  {
+    "id": "nats",
+    "headers": {},
+    "body": "<html lang=\"en\"><body><a href=\"https://github.com/nats-io/nats-server/tree/v2.15.4\" class=\"version\">v2.15.4</a><a href=\"./varz\">General</a><a href=\"./connz\">Connections</a></body></html>",
+    "expected": {
+      "nats": "2.15.4"
+    }
+  },
+  {
+    "id": "clickhouse",
+    "headers": {
+      "x-clickhouse-summary": "{\"read_rows\":\"0\"}"
+    },
+    "body": "Ok.\n",
+    "expected": {
+      "clickhouse": null
+    }
   }
 ]
