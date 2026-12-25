@@ -392,15 +392,24 @@ impl StatisticsService {
             "hit_rate":if s.hits+s.misses>0 {Some(s.hits as f64/(s.hits+s.misses) as f64*100.0)} else {None}})
     }
     pub async fn publish_status(&self, pool: &deadpool_postgres::Pool) -> Result<(), String> {
-        let client = pool.get().await.map_err(|e| e.to_string())?;
-        client.execute("INSERT INTO statistics_instance(instance_id,status,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(instance_id) DO UPDATE SET status=EXCLUDED.status,updated_at=NOW()", &[&self.instance_id,&self.status()]).await.map_err(|e|e.to_string())?;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
+        client
+            .execute(
+                "INSERT INTO statistics_instance(instance_id,status,updated_at) VALUES($1,$2,NOW()) ON CONFLICT(instance_id) DO UPDATE SET status=EXCLUDED.status,updated_at=NOW()",
+                &[&self.instance_id, &self.status()],
+            )
+            .await
+            .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
         client
             .execute(
                 "DELETE FROM statistics_instance WHERE updated_at < NOW()-INTERVAL '1 day'",
                 &[],
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::logs::write::error_chain_diagnostics(&e))?;
         Ok(())
     }
     pub async fn execute<F, Fut>(

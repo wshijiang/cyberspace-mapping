@@ -119,10 +119,11 @@ pub async fn run_persistence(
         let targets = config.get().await.value.targets;
         let ids: Vec<Uuid> = targets.iter().map(|target| target.id).collect();
         if let Err(error) = persist(&pool, &registry, &ids).await {
+            let detail = crate::logs::write::error_chain_diagnostics(error.as_ref());
             tracing::warn!(
                 event = "SyslogStatusPersistFailed",
                 operation = "persist_syslog_target_status",
-                error_message = %error,
+                error_message = %detail,
                 "syslog 目标状态落库失败"
             );
         }

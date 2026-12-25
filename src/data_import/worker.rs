@@ -74,7 +74,8 @@ pub async fn run_worker(
     let mut token = match ingest::ensure_import_scanner(&pool, &encrypt_key, &pepper).await {
         Ok(token) => token,
         Err(error) => {
-            error!(event = "DataImportScannerProvisionFailed", %error, "预留导入扫描器初始化失败");
+            let detail = crate::logs::write::error_chain_diagnostics(error.as_ref());
+            error!(event = "DataImportScannerProvisionFailed", error = %detail, "预留导入扫描器初始化失败");
             return;
         }
     };

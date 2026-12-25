@@ -9,12 +9,13 @@ DECLARE
     ignored_fields TEXT[] := ARRAY['lease_expires_at','lease_until','claim_token','locked_at','updated_at'];
 BEGIN
     IF TG_ARGV[0] = 'system_history' THEN
-        IF TG_OP = 'UPDATE' AND
-           (OLD.id, OLD.create_time, OLD.cpu, OLD.ram, OLD.disk, OLD.db_postgresql, OLD.db_elasticsearch)
-           IS NOT DISTINCT FROM
-           (NEW.id, NEW.create_time, NEW.cpu, NEW.ram, NEW.disk, NEW.db_postgresql, NEW.db_elasticsearch)
-        THEN
-            RETURN NULL;
+        IF TG_OP = 'UPDATE' THEN
+            IF (OLD.id, OLD.create_time, OLD.cpu, OLD.ram, OLD.disk, OLD.db_postgresql, OLD.db_elasticsearch)
+               IS NOT DISTINCT FROM
+               (NEW.id, NEW.create_time, NEW.cpu, NEW.ram, NEW.disk, NEW.db_postgresql, NEW.db_elasticsearch)
+            THEN
+                RETURN NULL;
+            END IF;
         END IF;
         PERFORM pg_notify('nm_resource_events', json_build_object(
             'resource', TG_ARGV[0],
@@ -35,12 +36,13 @@ BEGIN
             RETURN NULL;
         END IF;
         IF TG_TABLE_NAME = 'scan_task_execution'
-           AND current_setting('nm.scanner_heartbeat', TRUE) = 'on'
-           AND NEW.execution_status IS NOT DISTINCT FROM OLD.execution_status
-           AND NEW.cancel_requested IS NOT DISTINCT FROM OLD.cancel_requested
-           AND NEW.maintenance_hold IS NOT DISTINCT FROM OLD.maintenance_hold THEN
-            -- Lease-only heartbeat renewal does not change visible execution state; avoid to_jsonb diff overhead.
-            RETURN NULL;
+           AND current_setting('nm.scanner_heartbeat', TRUE) = 'on' THEN
+            IF NEW.execution_status IS NOT DISTINCT FROM OLD.execution_status
+               AND NEW.cancel_requested IS NOT DISTINCT FROM OLD.cancel_requested
+               AND NEW.maintenance_hold IS NOT DISTINCT FROM OLD.maintenance_hold THEN
+                -- Lease-only heartbeat renewal does not change visible execution state; avoid to_jsonb diff overhead.
+                RETURN NULL;
+            END IF;
         END IF;
         IF TG_TABLE_NAME = 'scanner_info' THEN
             IF OLD.last_seen_at IS DISTINCT FROM NEW.last_seen_at THEN
