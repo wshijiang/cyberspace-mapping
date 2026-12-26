@@ -79,10 +79,12 @@ struct CachedSearchValues {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SearchValueSuggestions {
-    values: Vec<String>,
+    pub(crate) values: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fallback_values: Vec<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
-    labels: HashMap<String, String>,
-    retry_after_ms: u64,
+    pub(crate) labels: HashMap<String, String>,
+    pub(crate) retry_after_ms: u64,
 }
 
 struct CacheEntry {
@@ -112,6 +114,7 @@ impl CacheEntry {
         let retry_after_ms = self.next_refresh.saturating_duration_since(now).as_millis() as u64;
         SearchValueSuggestions {
             values: cached.values,
+            fallback_values: Vec::new(),
             labels: cached.labels,
             retry_after_ms,
         }
@@ -155,6 +158,7 @@ impl SearchValueCache {
             } else {
                 return SearchValueSuggestions {
                     values: Vec::new(),
+                    fallback_values: Vec::new(),
                     labels: HashMap::new(),
                     retry_after_ms: RETRY_INTERVAL.as_millis() as u64,
                 };

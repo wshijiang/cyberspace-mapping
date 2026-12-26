@@ -73,6 +73,8 @@ pub(crate) struct SearchStatisticsRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchValuesQuery {
     field: SearchValueField,
+    #[serde(default)]
+    q: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -265,6 +267,7 @@ pub async fn elasticsearch_status(
 pub(crate) async fn search_values(
     req: HttpRequest,
     elasticsearch: web::Data<ElasticsearchService>,
+    generation_data: Option<web::Data<crate::task_generation::GenerationData>>,
     query: web::Query<SearchValuesQuery>,
     user: UserBaseI,
 ) -> impl Responder {
@@ -281,12 +284,50 @@ pub(crate) async fn search_values(
         }
         _ => {}
     }
-    let values = elasticsearch
+    let mut suggestions = elasticsearch
         .suggest_search_values(search_scope_role(&req, &user), user.id, query.field)
         .await;
+    if let Some(data) = generation_data
+        && let Some(raw_q) = query.q.as_deref().map(str::trim)
+        && !raw_q.is_empty()
+        && raw_q.len() <= 80
+        && matches!(query.field.field(), Field::Asn | Field::Org)
+    {
+        let snapshot = data.get().await;
+        let search = raw_q.to_owned();
+        if let Ok(Ok(page)) =
+            tokio::task::spawn_blocking(move || snapshot.search_asns(&search, 24, 0)).await
+        {
+            for item in page.items {
+                let asn = item.asn.to_string();
+                let name = item.name.trim();
+                match query.field.field() {
+                    Field::Asn => {
+                        if !name.is_empty() {
+                            suggestions
+                                .labels
+                                .entry(asn.clone())
+                                .or_insert_with(|| name.to_owned());
+                        }
+                        suggestions.fallback_values.push(asn);
+                    }
+                    Field::Org => {
+                        if !name.is_empty() {
+                            suggestions
+                                .labels
+                                .entry(name.to_owned())
+                                .or_insert_with(|| format!("AS{asn}"));
+                            suggestions.fallback_values.push(name.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "private, no-store"))
-        .json(values)
+        .json(suggestions)
 }
 
 fn redact_domain_endpoint_results(

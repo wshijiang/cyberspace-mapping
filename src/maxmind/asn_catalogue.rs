@@ -24,13 +24,13 @@ pub(crate) struct AsnCatalogue {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct AsnOption {
-    asn: u32,
-    name: String,
+    pub(crate) asn: u32,
+    pub(crate) name: String,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct AsnPage {
-    items: Vec<AsnOption>,
-    has_more: bool,
+    pub(crate) items: Vec<AsnOption>,
+    pub(crate) has_more: bool,
 }
 
 fn number_query(search: &str) -> Option<&str> {
