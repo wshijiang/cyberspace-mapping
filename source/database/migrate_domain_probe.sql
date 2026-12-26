@@ -45,3 +45,7 @@ CREATE TABLE IF NOT EXISTS domain_probe_generation (
     created_task_count INT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE scan_result_batch DROP CONSTRAINT IF EXISTS scan_result_batch_protocol_version_check;
+ALTER TABLE scan_result_batch ADD CONSTRAINT scan_result_batch_protocol_version_check
+    CHECK (protocol_version IN (1, 2, 3, 4));

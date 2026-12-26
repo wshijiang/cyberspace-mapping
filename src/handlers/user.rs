@@ -1277,6 +1277,7 @@ async fn get_scanners_h(
                     "supports_ipv4":scanner.supports_ipv4,"supports_ipv6":scanner.supports_ipv6,
                     "ipv4_ready":scanner.ipv4_ready,"ipv6_ready":scanner.ipv6_ready,
                     "scan_capabilities":{
+                        "plan_versions":scanner.scan_capabilities.get("plan_versions"),
                         "profiles":scanner.scan_capabilities.get("profiles"),
                         "explicit_dns_resolvers":scanner.scan_capabilities.get("explicit_dns_resolvers"),
                         "service_protocols":scanner.scan_capabilities.get("service_protocols"),

@@ -18,6 +18,7 @@ const MAX_FILTER_QUERY_CHARS: usize = 200;
 
 const ALLOWED_SEARCH_TYPES: &[&str] = &[
     "advanced",
+    "domain_endpoint",
     "statistics",
     "domains",
     "ip",

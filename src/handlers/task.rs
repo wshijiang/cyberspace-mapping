@@ -512,13 +512,18 @@ impl ScannerScanCapabilities {
                     | "dns_cdn_probe"
                     | "dns_ports"
                     | "dns_full"
+                    | "domain_probe"
                     | "udp_inventory"
                     | "udp_passive" // retired; tolerated in heartbeats only
             )
         }) || self.stages.iter().any(|value| {
             !matches!(
                 value.as_str(),
-                "port_discovery" | "service_detection" | "dns_lookup" | "vulnerability_detection"
+                "port_discovery"
+                    | "service_detection"
+                    | "dns_lookup"
+                    | "vulnerability_detection"
+                    | "domain_probe"
             )
         }) {
             return Err("unsupported scan capability");
@@ -1911,7 +1916,7 @@ async fn get_task(
          e.maintenance_hold, (EXTRACT(EPOCH FROM e.maintenance_hold_until) * 1000)::BIGINT AS maintenance_hold_until_ms, \
          e.failure_reason, e.cancel_requested, e.performance, e.routing_decision, COALESCE(e.result_ip_count, 0)::BIGINT AS ip_count, \
          COALESCE(e.result_port_count, 0)::BIGINT AS port_count, COALESCE(e.result_observation_count, 0)::BIGINT AS result_count, \
-         CASE WHEN t.scan_profile = 'dns_records' THEN 'not_applicable' \
+         CASE WHEN t.scan_profile IN ('dns_records', 'dns_enum', 'dns_cdn_probe', 'domain_probe') THEN 'not_applicable' \
               WHEN e.execution_status <> 'succeeded' THEN 'not_started' \
               WHEN p.processed_at IS NOT NULL THEN 'ready' \
               WHEN p.claim_token IS NOT NULL AND p.lease_expires_at > clock_timestamp() THEN 'running' \
@@ -3021,6 +3026,7 @@ async fn create_dns_task(
                 !policy.allows_dispatch(&dispatch_mode, &input.scanner_ids)
                     || requires_explicit_resolvers
                     || resolved_scan.follow_up_profile.is_some()
+                    || domain_probe_requested
                     || !policy.allows_targets(
                         &[],
                         &domains,
@@ -3956,19 +3962,21 @@ mod tests {
     #[test]
     fn scan_capabilities_are_allowlisted() {
         let valid = ScannerScanCapabilities {
-            plan_versions: vec![1, 2],
+            plan_versions: vec![1, 2, 5],
             profiles: vec![
                 "legacy".into(),
                 "port_only".into(),
                 "vulnerability_scan".into(),
                 "dns_enum".into(),
                 "dns_cdn_probe".into(),
+                "domain_probe".into(),
                 "udp_inventory".into(),
             ],
             stages: vec![
                 "port_discovery".into(),
                 "vulnerability_detection".into(),
                 "dns_lookup".into(),
+                "domain_probe".into(),
             ],
             explicit_dns_resolvers: true,
             service_protocols: [
@@ -4029,6 +4037,7 @@ mod tests {
             "dns_full",
             "dns_enum",
             "dns_cdn_probe",
+            "domain_probe",
         ] {
             assert!(
                 initialization_sql.contains(&format!("'{profile}'")),

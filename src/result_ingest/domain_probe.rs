@@ -29,6 +29,52 @@ use uuid::Uuid;
 const DOMAIN_PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOMAIN_PROBE_LEASE_SECONDS: i64 = 45;
 
+async fn record_domain_probe_batch_write_error(
+    pool: &deadpool_postgres::Pool,
+    execution_id: i32,
+    upload_id: &str,
+    batch_index: i32,
+    write_token: Uuid,
+    message: &str,
+) {
+    let message = message.chars().take(2_000).collect::<String>();
+    let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(1), pool.get()).await else {
+        tracing::warn!(
+            event = "DomainProbeBatchWriteErrorNotRecorded",
+            execution_id,
+            upload_id,
+            batch_index,
+            "无法获取 PostgreSQL 连接记录 domain_probe 批次写入错误"
+        );
+        return;
+    };
+    if let Err(error) = client
+        .execute(
+            "UPDATE scan_result_batch SET last_write_error = $5, \
+             write_token = NULL, write_lease_expires_at = NULL \
+             WHERE execution_id = $1 AND upload_id = $2 AND batch_index = $3 \
+               AND storage_backend = 'pending' AND write_token = $4;",
+            &[
+                &execution_id,
+                &upload_id,
+                &batch_index,
+                &write_token,
+                &message,
+            ],
+        )
+        .await
+    {
+        tracing::warn!(
+            event = "DomainProbeBatchWriteErrorNotRecorded",
+            execution_id,
+            upload_id,
+            batch_index,
+            %error,
+            "记录 domain_probe 批次写入错误失败"
+        );
+    }
+}
+
 fn batch_checksum(
     execution_id: &str,
     upload_id: &str,
@@ -47,8 +93,11 @@ fn batch_checksum(
             "scheme": i.scheme,
             "ip": i.ip,
             "port": i.port,
+            "protocol": i.protocol,
             "http_status_code": i.http_status_code,
             "banner": i.banner,
+            "source": i.source,
+            "data": i.data,
             "observed_at": i.observed_at,
         })).collect::<Vec<_>>(),
     }))
@@ -424,23 +473,40 @@ pub(crate) async fn save_domain_probe_results(
             .map_err(scanner_result_database_error)?;
     }
 
-    // Load optional DNS metadata (cname_chain, svcb_hints, all resolved IPs) from parent DNS execution if linked.
-    let mut binding_ips: HashMap<String, Vec<String>> = HashMap::new();
-    let mut binding_svcb: HashMap<String, Vec<Value>> = HashMap::new();
-    let metadata: Option<Value> = task.get("generation_metadata");
-    if let Some(parent_exec_id) = metadata
+    let parent_exec_id = task
+        .get::<_, Option<Value>>("generation_metadata")
         .as_ref()
         .and_then(|m| m.pointer("/domain_probe/parent_execution_db_id"))
         .and_then(Value::as_i64)
-        .and_then(|id| i32::try_from(id).ok())
-    {
-        if let Ok(rows) = transaction
-            .query(
-                "SELECT domain, host(ip_address) AS ip, svcb_hints \
-                 FROM dns_resolved_binding WHERE execution_id = $1;",
-                &[&parent_exec_id],
-            )
-            .await
+        .and_then(|id| i32::try_from(id).ok());
+
+    // Release PG write lock & connection before reading bindings or running ES I/O.
+    transaction
+        .commit()
+        .await
+        .map_err(scanner_result_database_error)?;
+    drop(client);
+
+    // Load optional DNS metadata (all resolved IPs, deduplicated svcb_hints) for
+    // only this batch's domains using a short read connection outside the write tx.
+    let mut binding_ips: HashMap<String, Vec<String>> = HashMap::new();
+    let mut binding_svcb: HashMap<String, Vec<Value>> = HashMap::new();
+    if let Some(parent_exec_id) = parent_exec_id {
+        let batch_domains: Vec<String> = items
+            .iter()
+            .map(|item| item.domain.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !batch_domains.is_empty()
+            && let Ok(read_conn) = pool.get().await
+            && let Ok(rows) = read_conn
+                .query(
+                    "SELECT domain, host(ip_address) AS ip, svcb_hints \
+                     FROM dns_resolved_binding WHERE execution_id = $1 AND domain = ANY($2);",
+                    &[&parent_exec_id, &batch_domains],
+                )
+                .await
         {
             for row in rows {
                 let d: String = row.get("domain");
@@ -454,21 +520,16 @@ pub(crate) async fn save_domain_probe_results(
                 if let Some(arr) = hints.as_array()
                     && !arr.is_empty()
                 {
-                    binding_svcb
-                        .entry(d)
-                        .or_default()
-                        .extend(arr.iter().cloned());
+                    let entry = binding_svcb.entry(d).or_default();
+                    for hint in arr {
+                        if !entry.contains(hint) {
+                            entry.push(hint.clone());
+                        }
+                    }
                 }
             }
         }
     }
-
-    // Release PG lock & connection before ES I/O.
-    transaction
-        .commit()
-        .await
-        .map_err(scanner_result_database_error)?;
-    drop(client);
 
     let cdn_matcher = crate::cdn::active_matcher();
     let mut ip_intel_cache = HashMap::new();
@@ -667,11 +728,30 @@ pub(crate) async fn save_domain_probe_results(
     .await
     {
         Ok(Ok(refs)) => refs,
-        Ok(Err(message)) => return Err(SaveScannerResultsError::Storage(message)),
+        Ok(Err(message)) => {
+            record_domain_probe_batch_write_error(
+                pool,
+                execution_db_id,
+                &upload_id,
+                batch_index,
+                write_token,
+                &message,
+            )
+            .await;
+            return Err(SaveScannerResultsError::Storage(message));
+        }
         Err(_) => {
-            return Err(SaveScannerResultsError::Storage(
-                "domain_endpoint Elasticsearch 持久化超过 30 秒预算".into(),
-            ));
+            let message = "domain_endpoint Elasticsearch 持久化超过 30 秒预算".to_owned();
+            record_domain_probe_batch_write_error(
+                pool,
+                execution_db_id,
+                &upload_id,
+                batch_index,
+                write_token,
+                &message,
+            )
+            .await;
+            return Err(SaveScannerResultsError::Storage(message));
         }
     };
 
@@ -721,6 +801,8 @@ pub(crate) async fn save_domain_probe_results(
             retry_after_seconds: 1,
         });
     }
+    let ip_count = i64::try_from(unique_ips.len()).unwrap_or(0);
+    let obs_count = i64::from(observation_count);
     if is_final {
         upload_stream::validate_final(
             &transaction,
@@ -731,15 +813,13 @@ pub(crate) async fn save_domain_probe_results(
             true,
         )
         .await?;
-        let ip_count = i64::try_from(unique_ips.len()).unwrap_or(0);
-        let obs_count = i64::from(observation_count);
         transaction
             .execute(
                 "UPDATE scan_task_execution SET execution_status = 'succeeded', task_end_time = $1, \
                  lease_expires_at = NULL, failure_reason = NULL, cancel_requested = false, \
                  maintenance_hold = FALSE, maintenance_hold_until = NULL, \
-                 result_ip_count = GREATEST(COALESCE(result_ip_count, 0), $4), \
-                 result_port_count = GREATEST(COALESCE(result_port_count, 0), $5), \
+                 result_ip_count = COALESCE(result_ip_count, 0) + $4, \
+                 result_port_count = (SELECT confirmed_observations FROM scan_upload_stream WHERE execution_id = $2 AND upload_id = $3), \
                  result_observation_count = (SELECT confirmed_observations FROM scan_upload_stream WHERE execution_id = $2 AND upload_id = $3) \
                  WHERE id = $2;",
                 &[
@@ -747,7 +827,6 @@ pub(crate) async fn save_domain_probe_results(
                     &execution_db_id,
                     &upload_id,
                     &ip_count,
-                    &obs_count,
                 ],
             )
             .await
@@ -758,10 +837,77 @@ pub(crate) async fn save_domain_probe_results(
         crate::scan_control::routing::record_outcome(&transaction, execution_db_id, false)
             .await
             .map_err(scanner_result_database_error)?;
+    } else {
+        transaction
+            .execute(
+                "UPDATE scan_task_execution \
+                 SET result_ip_count = COALESCE(result_ip_count, 0) + $2, \
+                     result_port_count = COALESCE(result_port_count, 0) + $3 \
+                 WHERE id = $1;",
+                &[&execution_db_id, &ip_count, &obs_count],
+            )
+            .await
+            .map_err(scanner_result_database_error)?;
     }
     transaction
         .commit()
         .await
         .map_err(scanner_result_database_error)?;
     Ok(usize::try_from(observation_count).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_input() -> DomainEndpointInput {
+        DomainEndpointInput {
+            domain: "app.example.com".into(),
+            sni: Some("app.example.com".into()),
+            scheme: "https".into(),
+            ip: "192.0.2.1".into(),
+            parsed_ip: "192.0.2.1".parse().unwrap(),
+            port: 443,
+            protocol: "tcp".into(),
+            http_status_code: Some(200),
+            banner: Some("HTTP/1.1 200 OK".into()),
+            source: "domain_probe".into(),
+            data: Some(json!({"b": 2, "a": 1})),
+            observed_at: Some(1_700_000_000_000),
+        }
+    }
+
+    #[test]
+    fn batch_checksum_covers_protocol_source_and_canonical_data() {
+        let base = sample_input();
+        let base_sum = batch_checksum("exec-1", "up-1", 0, true, &[&base]).unwrap();
+
+        let mut reordered = sample_input();
+        reordered.data = Some(json!({"a": 1, "b": 2}));
+        assert_eq!(
+            batch_checksum("exec-1", "up-1", 0, true, &[&reordered]).unwrap(),
+            base_sum
+        );
+
+        let mut diff_proto = sample_input();
+        diff_proto.protocol = "udp".into();
+        assert_ne!(
+            batch_checksum("exec-1", "up-1", 0, true, &[&diff_proto]).unwrap(),
+            base_sum
+        );
+
+        let mut diff_source = sample_input();
+        diff_source.source = "other_probe".into();
+        assert_ne!(
+            batch_checksum("exec-1", "up-1", 0, true, &[&diff_source]).unwrap(),
+            base_sum
+        );
+
+        let mut diff_data = sample_input();
+        diff_data.data = Some(json!({"a": 1, "b": 3}));
+        assert_ne!(
+            batch_checksum("exec-1", "up-1", 0, true, &[&diff_data]).unwrap(),
+            base_sum
+        );
+    }
 }

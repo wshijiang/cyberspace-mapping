@@ -278,16 +278,49 @@ pub(crate) struct DomainFaviconQuery {
     pub(crate) icon_md5: String,
 }
 
+fn safe_domain_favicon_content_type(raw: &str) -> &'static str {
+    let media_type = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match media_type.as_str() {
+        "image/x-icon" => "image/x-icon",
+        "image/vnd.microsoft.icon" => "image/vnd.microsoft.icon",
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/bmp" => "image/bmp",
+        "image/avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
 #[get("/api/assets/domain-favicon")]
 pub(crate) async fn get_domain_favicon(
     req: HttpRequest,
     elasticsearch: web::Data<ElasticsearchService>,
     query: web::Query<DomainFaviconQuery>,
-    _user: UserBaseI,
+    user: UserBaseI,
 ) -> impl Responder {
     let md5 = query.icon_md5.trim().to_ascii_lowercase();
     if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
         return bad_request("icon_md5 必须是 32 位十六进制字符串");
+    }
+    if !can_read_all_assets(&req, &user) {
+        match elasticsearch
+            .user_can_access_domain_favicon("user", user.id, &md5)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return HttpResponse::NotFound().finish(),
+            Err(error) => {
+                error_logs(&req, "DomainFaviconElasticsearchError", &error);
+                return HttpResponse::ServiceUnavailable().finish();
+            }
+        }
     }
     let stored = match elasticsearch.get_domain_favicon(&md5).await {
         Ok(Some(fav)) => fav,
@@ -304,18 +337,32 @@ pub(crate) async fn get_domain_favicon(
     if bytes.is_empty() {
         return HttpResponse::NotFound().finish();
     }
-    let ct = if stored.content_type.trim().is_empty() {
-        "image/x-icon"
-    } else {
-        stored.content_type.as_str()
-    };
+    let etag = format!("\"{md5}\"");
+    if req
+        .headers()
+        .get(actix_web::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|candidate| candidate == etag || candidate.strip_prefix("W/") == Some(&etag))
+        })
+    {
+        return HttpResponse::NotModified()
+            .insert_header((actix_web::http::header::ETAG, etag))
+            .insert_header((actix_web::http::header::CACHE_CONTROL, "private, no-cache"))
+            .insert_header(("X-Content-Type-Options", "nosniff"))
+            .insert_header(("Content-Security-Policy", "default-src 'none'; sandbox"))
+            .finish();
+    }
+    let ct = safe_domain_favicon_content_type(&stored.content_type);
     HttpResponse::Ok()
         .insert_header((actix_web::http::header::CONTENT_TYPE, ct))
-        .insert_header((
-            actix_web::http::header::CACHE_CONTROL,
-            "public, max-age=86400, immutable",
-        ))
-        .insert_header((actix_web::http::header::ETAG, format!("\"{md5}\"")))
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "private, no-cache"))
+        .insert_header((actix_web::http::header::ETAG, etag))
+        .insert_header(("X-Content-Type-Options", "nosniff"))
+        .insert_header(("Content-Security-Policy", "default-src 'none'; sandbox"))
         .body(bytes)
 }
 
@@ -1148,6 +1195,40 @@ mod tests {
         assert_eq!(normalize_ip(" 192.0.2.1 "), Ok("192.0.2.1".to_owned()));
         assert_eq!(normalize_ip("2001:0db8::1"), Ok("2001:db8::1".to_owned()));
         assert!(normalize_ip("192.0.2.0/24").is_err());
+    }
+
+    #[test]
+    fn domain_favicon_content_type_allows_only_safe_raster_images() {
+        for safe in [
+            "image/x-icon",
+            "image/vnd.microsoft.icon",
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/bmp",
+            "image/avif",
+        ] {
+            assert_eq!(super::safe_domain_favicon_content_type(safe), safe);
+        }
+        assert_eq!(
+            super::safe_domain_favicon_content_type("IMAGE/PNG; charset=binary"),
+            "image/png"
+        );
+        for unsafe_ct in [
+            "",
+            "image/svg+xml",
+            "text/html",
+            "text/html; charset=utf-8",
+            "application/javascript",
+            "image/png\r\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                super::safe_domain_favicon_content_type(unsafe_ct),
+                "application/octet-stream",
+                "expected fallback for {unsafe_ct:?}"
+            );
+        }
     }
 
     #[test]

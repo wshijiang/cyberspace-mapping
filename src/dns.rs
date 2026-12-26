@@ -155,20 +155,32 @@ pub fn extract_cname_chain(domain: &str, observations: &[DnsObservation]) -> Vec
         .iter()
         .filter(|obs| obs.response_code.eq_ignore_ascii_case("NOERROR"))
     {
-        let owner = obs.question.name.to_ascii_lowercase();
+        let mut current_owner = canonical_domain(&obs.question.name).unwrap_or_else(|_| {
+            obs.question
+                .name
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        });
         for ans in obs
             .answers
             .iter()
             .filter(|ans| ans.record_type.eq_ignore_ascii_case("CNAME"))
         {
-            if let Ok(target) = canonical_domain(&ans.value) {
-                direct.entry(owner.clone()).or_insert(target);
+            if let Ok(target) = canonical_domain(&ans.value)
+                && target != current_owner
+            {
+                direct
+                    .entry(current_owner.clone())
+                    .or_insert_with(|| target.clone());
+                current_owner = target;
             }
         }
     }
     let mut chain = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut current = domain.to_ascii_lowercase();
+    let mut current = canonical_domain(domain)
+        .unwrap_or_else(|_| domain.trim().trim_end_matches('.').to_ascii_lowercase());
     seen.insert(current.clone());
     while let Some(next) = direct.get(&current) {
         if !seen.insert(next.clone()) || chain.len() >= 16 {
@@ -937,5 +949,63 @@ mod tests {
         assert_eq!(alias.priority, 0);
         assert_eq!(alias.target, "cdn.example.net");
         assert!(alias.port.is_none());
+    }
+
+    #[test]
+    fn extract_cname_chain_follows_single_response_multi_hop_and_stops_cycles() {
+        let obs = DnsObservation {
+            observed_at: 1_700_000_000_000,
+            question: DnsQuestion {
+                name: "App.Example.COM.".into(),
+                record_type: "A".into(),
+                class: "IN".into(),
+            },
+            response_code: "NOERROR".into(),
+            authoritative: false,
+            truncated: false,
+            dnssec_authenticated: false,
+            answers: vec![
+                DnsAnswer {
+                    record_type: "CNAME".into(),
+                    value: "lb.cdn.example.net.".into(),
+                    ttl: 60,
+                    priority: None,
+                    weight: None,
+                    port: None,
+                },
+                DnsAnswer {
+                    record_type: "CNAME".into(),
+                    value: "edge.cdn.example.net.".into(),
+                    ttl: 60,
+                    priority: None,
+                    weight: None,
+                    port: None,
+                },
+                DnsAnswer {
+                    record_type: "CNAME".into(),
+                    value: "app.example.com.".into(),
+                    ttl: 60,
+                    priority: None,
+                    weight: None,
+                    port: None,
+                },
+            ],
+            authority: vec![],
+            additional: vec![],
+            resolver_ip: None,
+            resolver_id: None,
+            resolver_label: None,
+            resolver_port: None,
+            resolver_transport: None,
+            client_subnet: None,
+            latency_ms: None,
+        };
+        assert_eq!(
+            extract_cname_chain("app.example.com.", &[obs]),
+            vec![
+                "lb.cdn.example.net".to_owned(),
+                "edge.cdn.example.net".to_owned(),
+            ]
+        );
     }
 }

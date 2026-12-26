@@ -312,7 +312,7 @@ CREATE TABLE IF NOT EXISTS scan_result_batch (
 	batch_index INT NOT NULL CHECK (batch_index >= 0),
 	is_final BOOLEAN NOT NULL,
 	observation_count INT NOT NULL CHECK (observation_count >= 0),
-	protocol_version SMALLINT NOT NULL DEFAULT 2 CHECK (protocol_version IN (1, 2, 3)),
+	protocol_version SMALLINT NOT NULL DEFAULT 2 CHECK (protocol_version IN (1, 2, 3, 4)),
 	payload_checksum VARCHAR(64),
 	-- `pending` reserves an upload while its idempotent Elasticsearch write runs outside
 	-- the PostgreSQL transaction. A retry resumes the same receipt after a crash/timeout.
@@ -364,7 +364,7 @@ ALTER TABLE scan_result_batch ADD COLUMN IF NOT EXISTS write_started_at TIMESTAM
 ALTER TABLE scan_result_batch ADD COLUMN IF NOT EXISTS last_write_error TEXT;
 ALTER TABLE scan_result_batch DROP CONSTRAINT IF EXISTS scan_result_batch_protocol_version_check;
 ALTER TABLE scan_result_batch ADD CONSTRAINT scan_result_batch_protocol_version_check
-	CHECK (protocol_version IN (1, 2, 3));
+	CHECK (protocol_version IN (1, 2, 3, 4));
 
 -- Analysis snapshots are deliberately independent from scan facts. Existing installations can
 -- upgrade safely: the worker reconciles already succeeded executions into this outbox.

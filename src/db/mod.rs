@@ -424,6 +424,11 @@ pub async fn init_database_table(
             "../../source/database/migrate_user_search_history.sql"
         ))
         .await?;
+    transaction
+        .batch_execute(include_str!(
+            "../../source/database/migrate_domain_probe.sql"
+        ))
+        .await?;
     transaction.commit().await?;
 
     Ok(())

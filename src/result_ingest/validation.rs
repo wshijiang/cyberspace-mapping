@@ -157,7 +157,7 @@ pub(super) fn validate_endpoint_scope(
 pub(crate) fn normalize_upload_observations(
     upload: &ScannerResultUpload,
 ) -> Result<Vec<NormalizedObservation>, SaveScannerResultsError> {
-    let is_typed = matches!(upload.protocol_version, 2 | 3);
+    let is_typed = matches!(upload.protocol_version, 2..=4);
     let observations: Vec<NormalizedObservation> = if is_typed {
         upload
             .observations
@@ -565,5 +565,45 @@ mod sanitize_nul_tests {
         assert!(validate(&["192.0.2.2/32".parse().unwrap()], "443", &plan).is_err());
         assert!(validate(&targets, "80", &plan).is_err());
         assert!(validate(&targets, "443", &serde_json::json!({"stages": []})).is_err());
+    }
+
+    #[test]
+    fn normalizes_protocol_v4_typed_port_and_service_observations() {
+        let upload: ScannerResultUpload = serde_json::from_value(serde_json::json!({
+            "protocol_version": 4,
+            "scanner_id": "00000000-0000-0000-0000-000000000001",
+            "task_id": "00000000-0000-0000-0000-000000000002",
+            "upload_id": "00000000-0000-0000-0000-000000000003",
+            "batch_index": 0,
+            "is_final": true,
+            "observations": [
+                {
+                    "kind": "port",
+                    "ip": "192.0.2.1",
+                    "port": 443,
+                    "protocol": "tcp",
+                    "state": "open",
+                    "source": "masscan"
+                },
+                {
+                    "kind": "service",
+                    "ip": "192.0.2.1",
+                    "port": 443,
+                    "protocol": "tcp",
+                    "service": "https",
+                    "banner": "HTTP/1.1 200 OK",
+                    "source": "probe"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let observations = normalize_upload_observations(&upload).unwrap();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].kind, "port");
+        assert_eq!(observations[0].protocol.as_deref(), Some("tcp"));
+        assert_eq!(observations[1].kind, "service");
+        assert_eq!(observations[1].service.as_deref(), Some("https"));
+        assert_eq!(observations[1].banner.as_deref(), Some("HTTP/1.1 200 OK"));
     }
 }

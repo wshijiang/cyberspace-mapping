@@ -105,7 +105,10 @@ impl DomainProbeConfig {
         if !safe_automatic_address(ip) {
             return false;
         }
-        if !self.allow_private_ips && is_private_unicast(ip) && !dns_follow_up.allows(ip) {
+        if !self.allow_private_ips
+            && is_private_unicast(ip)
+            && !(dns_follow_up.enabled && dns_follow_up.allows(ip))
+        {
             return false;
         }
         if self.excluded_cidrs.iter().any(|cidr| {
@@ -129,9 +132,9 @@ impl DomainProbeConfig {
     ///   ports + DNS HTTPS/SVCB/SRV ports + previously discovered open
     ///   Web/TLS ports on that IP), capped by `max_ports_per_target`.
     /// - Dedicated Cloudflare CDN edges intersect/clamp to `CLOUDFLARE_WEB_PORTS`
-    ///   plus DNS `HTTPS`/`SVCB` hint ports.
-    /// - Other dedicated CDN edges clamp to `CDN_WEB_PORTS` plus DNS hint ports.
-    /// - Unauthorized public IPs clamp to `allowed_public_ports` plus DNS hint ports.
+    ///   (untrusted DNS hint ports remain in `candidates` only and never widen `allowed`).
+    /// - Other dedicated CDN edges clamp to `CDN_WEB_PORTS`.
+    /// - Unauthorized public IPs clamp to `allowed_public_ports`.
     pub(crate) fn resolve_ports_for_ip(
         &self,
         ip: IpAddr,
@@ -171,19 +174,15 @@ impl DomainProbeConfig {
             } else {
                 CDN_WEB_PORTS
             };
-            let mut allowed = expand_port_set(policy_expr).unwrap_or_default();
-            allowed.extend(dns_hint_ports.iter().copied().filter(|&p| p > 0));
+            let allowed = expand_port_set(policy_expr).unwrap_or_default();
             let intersection: BTreeSet<u16> = candidates.intersection(&allowed).copied().collect();
             if intersection.is_empty() {
-                let mut fallback = BTreeSet::from([80, 443]);
-                fallback.extend(dns_hint_ports.iter().copied().filter(|&p| p > 0));
-                fallback
+                BTreeSet::from([80, 443])
             } else {
                 intersection
             }
         } else {
-            let mut allowed = expand_port_set(&self.allowed_public_ports).unwrap_or_default();
-            allowed.extend(dns_hint_ports.iter().copied().filter(|&p| p > 0));
+            let allowed = expand_port_set(&self.allowed_public_ports).unwrap_or_default();
             let intersection: BTreeSet<u16> = candidates.intersection(&allowed).copied().collect();
             if intersection.is_empty() {
                 BTreeSet::from([80, 443])
@@ -323,16 +322,56 @@ mod tests {
         );
         assert_eq!(origin_ports, vec![80, 443, 853, 8883, 9443]);
 
-        // Cloudflare edge clamps to CLOUDFLARE_WEB_PORTS + DNS hint ports.
+        // Cloudflare edge clamps to CLOUDFLARE_WEB_PORTS; allowlisted DNS hints
+        // like 8443 pass, while untrusted hints like 22/3306/9200 are blocked.
         let cf_ports = cfg.resolve_ports_for_ip(
             "104.16.132.229".parse().unwrap(),
             Some("80,443,2053,3306,9999"),
-            &[8443],
+            &[8443, 22, 3306, 9200],
             &[22],
             &follow_up,
             &matcher,
         );
         assert_eq!(cf_ports, vec![80, 443, 2053, 8443]);
+
+        // Empty intersection on CDN falls back strictly to [80, 443] without untrusted DNS hints.
+        let cf_fallback = cfg.resolve_ports_for_ip(
+            "104.16.132.229".parse().unwrap(),
+            Some("9999"),
+            &[22, 3306, 9200],
+            &[],
+            &follow_up,
+            &matcher,
+        );
+        assert_eq!(cf_fallback, vec![80, 443]);
+
+        // Unauthorized public IP clamps to allowed_public_ports and blocks untrusted DNS hints.
+        let public_ports = cfg.resolve_ports_for_ip(
+            "198.51.100.10".parse().unwrap(),
+            Some("80,443,9999"),
+            &[8080, 22, 3306, 9200],
+            &[3306],
+            &follow_up,
+            &matcher,
+        );
+        assert_eq!(public_ports, vec![80, 443, 8080]);
+    }
+
+    #[test]
+    fn disabled_dns_follow_up_does_not_bypass_private_ip_block() {
+        let cfg = DomainProbeConfig {
+            allow_private_ips: false,
+            ..Default::default()
+        };
+        let mut follow_up = DnsFollowUpConfig {
+            enabled: false,
+            authorized_cidrs: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        assert!(!cfg.allows_ip("10.0.0.5".parse().unwrap(), &follow_up));
+
+        follow_up.enabled = true;
+        assert!(cfg.allows_ip("10.0.0.5".parse().unwrap(), &follow_up));
     }
 
     #[test]

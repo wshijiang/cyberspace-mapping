@@ -202,7 +202,9 @@ pub fn validate_custom_scan_profiles(
             ));
         }
 
-        let tcp_services = if protocol_type == "udp" || base_profile == "port_only" {
+        let tcp_services = if protocol_type == "udp"
+            || !matches!(base_profile.as_str(), "service_inventory" | "full_scan")
+        {
             Vec::new()
         } else {
             let deduped = dedup_preserve_order(&raw.tcp_services);
@@ -393,5 +395,25 @@ mod tests {
             Some("web-fast")
         );
         assert_eq!(parse_custom_profile_ref("port_only"), None);
+    }
+
+    #[test]
+    fn vulnerability_scan_custom_profile_clears_tcp_services() {
+        let profile = CustomScanProfile {
+            id: "vuln-tcp".into(),
+            name: "漏洞扫描模板".into(),
+            description: String::new(),
+            base_profile: "vulnerability_scan".into(),
+            protocol_type: "tcp".into(),
+            tcp_services: vec!["http".into(), "https".into()],
+            udp_services: vec![],
+            ports: "80,443".into(),
+            udp_ports: String::new(),
+            skip_open_tcp: true,
+            web_content_enabled: true,
+        };
+        let normalized = validate_custom_scan_profiles(&[profile]).expect("valid vuln profile");
+        assert!(normalized[0].tcp_services.is_empty());
+        assert_eq!(normalized[0].effective_profile(), "vulnerability_scan");
     }
 }

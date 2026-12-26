@@ -244,6 +244,46 @@ const UPSERT_DOMAIN_ENDPOINT_SCRIPT: &str = r#"
     }
 "#;
 
+fn build_domain_endpoint_raw_observation_doc(
+    context: &ScanBatchContext,
+    item: &DomainEndpointWrite,
+) -> Value {
+    json!({
+        "kind": "domain_endpoint",
+        "task_id": context.task_id,
+        "execution_id": context.execution_id,
+        "user_id": context.user_id,
+        "task_source": context.task_source,
+        "scanner_id": context.scanner_id,
+        "scanner_name": context.scanner_name,
+        "ip_address": item.ip,
+        "port": i32::from(item.port),
+        "protocol": item.protocol,
+        "service": item.scheme,
+        "banner": item.banner,
+        "title": item.title,
+        "http_status_code": item.http_status_code,
+        "http_host": item.http_host,
+        "tls_sni": item.sni,
+        "source": item.source,
+        "observed_at": item.observed_at_ms,
+        "data": item.raw_data,
+    })
+}
+
+fn filter_dns_clue_hits(hits: Vec<Value>, owned_tasks: Option<&BTreeSet<String>>) -> Vec<Value> {
+    let Some(owned) = owned_tasks else {
+        return hits;
+    };
+    hits.into_iter()
+        .filter(|hit| {
+            hit.pointer("/_source/last_task_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| owned.contains(id))
+        })
+        .collect()
+}
+
 fn truncate_domain_body(body: Option<&str>, already_truncated: bool) -> (Option<String>, bool) {
     let Some(body) = body else {
         return (None, false);
@@ -366,28 +406,7 @@ impl ElasticsearchService {
                 "task_source": context.task_source,
             }));
 
-            let raw_doc = json!({
-                "@timestamp": observed_at_iso,
-                "kind": "domain_endpoint",
-                "task_id": context.task_id,
-                "execution_id": context.execution_id,
-                "user_id": context.user_id,
-                "task_source": context.task_source,
-                "scanner_id": context.scanner_id,
-                "scanner_name": context.scanner_name,
-                "ip_address": item.ip,
-                "port": i32::from(item.port),
-                "protocol": item.protocol,
-                "service": item.scheme,
-                "banner": item.banner,
-                "title": item.title,
-                "http_status_code": item.http_status_code,
-                "http_host": item.http_host,
-                "tls_sni": item.sni,
-                "source": item.source,
-                "observed_at": item.observed_at_ms,
-                "data": item.raw_data,
-            });
+            let raw_doc = build_domain_endpoint_raw_observation_doc(context, item);
             obs_body.push_str(
                 &serde_json::to_string(&json!({"create": {"_index": obs_index, "_id": obs_id}}))
                     .map_err(|e| e.to_string())?,
@@ -582,6 +601,52 @@ impl ElasticsearchService {
         Ok(storage_refs.into_iter().collect())
     }
 
+    pub(crate) async fn user_can_access_domain_favicon(
+        &self,
+        scope_type: &str,
+        scope_id: i32,
+        icon_md5: &str,
+    ) -> Result<bool, String> {
+        if !self.enabled() {
+            return Ok(false);
+        }
+        let md5 = icon_md5.trim().to_ascii_lowercase();
+        if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        self.ensure_domain_endpoint_indices().await?;
+        let query = json!({
+            "size": 0,
+            "track_total_hits": 1,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"scope_type": scope_type}},
+                        {"term": {"scope_id": scope_id}},
+                        {"term": {"icon_md5": md5}}
+                    ]
+                }
+            }
+        });
+        let response = self
+            .send_json_request(
+                ElasticsearchOperation::ScanQuery,
+                Method::POST,
+                &format!(
+                    "/{}/_search?{SCAN_INDEX_OPTIONS}",
+                    self.domain_endpoint_index()
+                ),
+                |r| r.json(&query),
+            )
+            .await?;
+        validate_scan_search_response(&response)?;
+        let total = response
+            .pointer("/hits/total/value")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Ok(total > 0)
+    }
+
     pub(crate) async fn get_domain_favicon(
         &self,
         icon_md5: &str,
@@ -687,6 +752,8 @@ impl ElasticsearchService {
     /// Web/TLS ports into `domain_probe` without blind port guessing.
     pub(crate) async fn known_open_web_tls_ports(
         &self,
+        scope_type: &str,
+        scope_id: i32,
         ips: &[IpAddr],
     ) -> Result<HashMap<IpAddr, Vec<u16>>, String> {
         if !self.enabled() || ips.is_empty() {
@@ -700,8 +767,8 @@ impl ElasticsearchService {
             "query": {
                 "bool": {
                     "filter": [
-                        {"term": {"scope_type": "global"}},
-                        {"term": {"scope_id": 0}},
+                        {"term": {"scope_type": scope_type}},
+                        {"term": {"scope_id": scope_id}},
                         {"terms": {"ip": ip_strings}},
                         {"terms": {"service": crate::domain_probe::DOMAIN_SENSITIVE_SCHEMES}}
                     ]
@@ -760,6 +827,7 @@ impl ElasticsearchService {
     /// caller if DNS answers + known IP ports already exist (先 IP 后 DNS).
     pub(crate) async fn domain_dns_clue(
         &self,
+        pool: &Pool,
         domain: &str,
         scope_type: &str,
         scope_id: i32,
@@ -773,7 +841,7 @@ impl ElasticsearchService {
         let dns_query = json!({
             "size": 64,
             "track_total_hits": false,
-            "_source": ["record_type", "value", "ip", "target_domain"],
+            "_source": ["record_type", "value", "ip", "target_domain", "last_task_id"],
             "query": {
                 "bool": {
                     "filter": [
@@ -801,6 +869,38 @@ impl ElasticsearchService {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        if hits.is_empty() {
+            return Ok(None);
+        }
+        let owned_tasks = if matches!(scope_type, "user" | "api_client") {
+            let task_ids: Vec<&str> = hits
+                .iter()
+                .filter_map(|hit| hit.pointer("/_source/last_task_id").and_then(Value::as_str))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut owned = BTreeSet::new();
+            if !task_ids.is_empty() {
+                let client = pool.get().await.map_err(|error| error.to_string())?;
+                let sql = if scope_type == "api_client" {
+                    "SELECT task_id FROM scan_task WHERE api_client_id = $1 AND task_id = ANY($2)"
+                } else {
+                    "SELECT task_id FROM scan_task WHERE user_id = $1 AND task_id = ANY($2)"
+                };
+                owned.extend(
+                    client
+                        .query(sql, &[&scope_id, &task_ids])
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .iter()
+                        .map(|row| row.get::<_, String>(0)),
+                );
+            }
+            Some(owned)
+        } else {
+            None
+        };
+        let hits = filter_dns_clue_hits(hits, owned_tasks.as_ref());
         if hits.is_empty() {
             return Ok(None);
         }
@@ -940,5 +1040,105 @@ mod tests {
         }
         assert!(!props.contains_key("data"));
         assert!(!props.contains_key("favicon"));
+    }
+
+    #[test]
+    fn raw_observation_doc_keys_match_strict_scan_observation_template() {
+        let context = ScanBatchContext {
+            task_id: "00000000-0000-0000-0000-000000000001".into(),
+            execution_id: "00000000-0000-0000-0000-000000000002".into(),
+            user_id: 1,
+            task_source: "dns_follow_up".into(),
+            scanner_id: "00000000-0000-0000-0000-000000000003".into(),
+            scanner_name: Some("scanner-1".into()),
+            upload_id: "00000000-0000-0000-0000-000000000004".into(),
+            batch_index: 0,
+            is_final: true,
+        };
+        let item = DomainEndpointWrite {
+            domain: "app.example.com".into(),
+            sni: Some("app.example.com".into()),
+            http_host: Some("app.example.com".into()),
+            scheme: "https".into(),
+            port: 443,
+            protocol: "tcp".into(),
+            ip: "192.0.2.1".into(),
+            resolved_ips: vec!["192.0.2.1".into()],
+            cname_chain: vec![],
+            svcb_hints: vec![],
+            http_status_code: Some(200),
+            title: Some("App".into()),
+            http_header: vec![],
+            http_headers: vec![],
+            http_body: None,
+            http_body_truncated: false,
+            final_url: None,
+            banner: Some("HTTP/1.1 200 OK".into()),
+            tls_mode: None,
+            tls_version: None,
+            tls_cipher_suite: None,
+            tls_subject: None,
+            tls_issuer: None,
+            tls_names: vec![],
+            tls_serial_number: None,
+            tls_not_before: None,
+            tls_not_after: None,
+            tls_fingerprint_sha256: None,
+            tls_self_signed: None,
+            tls_hostname_match: None,
+            icon_md5: None,
+            favicon_url: None,
+            favicon: None,
+            js_names: vec![],
+            js_md5s: vec![],
+            web: json!({}),
+            products: json!([]),
+            jarm: None,
+            cdn: json!({}),
+            cdn_flag: false,
+            cdn_fronting: "none".into(),
+            asn: None,
+            asn_number: None,
+            isp: None,
+            as_org: None,
+            country_code: None,
+            country_name: None,
+            region_name: None,
+            city_name: None,
+            latitude: None,
+            longitude: None,
+            source: "domain_probe".into(),
+            observed_at_ms: 1_700_000_000_000,
+            raw_data: Some(json!({"evidence": []})),
+        };
+        let raw_doc = build_domain_endpoint_raw_observation_doc(&context, &item);
+        let template = super::scan_observation_template("scan-observations", 0);
+        let allowed_props = template["template"]["mappings"]["properties"]
+            .as_object()
+            .expect("template properties");
+        let raw_obj = raw_doc.as_object().expect("raw_doc object");
+        assert!(!raw_obj.contains_key("@timestamp"));
+        for key in raw_obj.keys() {
+            assert!(
+                allowed_props.contains_key(key),
+                "raw_doc key `{key}` is missing from strict scan_observation_template"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_dns_clue_hits_enforces_task_ownership_for_scoped_viewers() {
+        let hits = vec![
+            json!({"_source": {"record_type": "A", "ip": "192.0.2.1", "last_task_id": "mine"}}),
+            json!({"_source": {"record_type": "A", "ip": "192.0.2.2", "last_task_id": "other"}}),
+            json!({"_source": {"record_type": "A", "ip": "192.0.2.3"}}),
+        ];
+        let owned = BTreeSet::from(["mine".to_owned()]);
+        let scoped = filter_dns_clue_hits(hits.clone(), Some(&owned));
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0]["_source"]["ip"], "192.0.2.1");
+
+        let global = filter_dns_clue_hits(hits, None);
+        assert_eq!(global.len(), 3);
     }
 }

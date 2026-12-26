@@ -524,6 +524,7 @@ impl Access {
                     "/api/task/all"
                         | "/api/assets/summary"
                         | "/api/assets/favicon"
+                        | "/api/assets/domain-favicon"
                         | "/api/assets/ports"
                         | "/api/assets/port-history"
                         | "/api/assets/tags"
@@ -1115,6 +1116,10 @@ mod tests {
         assert!(!scoped(READ_ONLY, vec![]).allows_route(&Method::GET, "/api/search/values"));
         assert!(reader.allows_route(&Method::GET, "/api/assets/favicon"));
         assert!(!scoped(READ_ONLY, vec![]).allows_route(&Method::GET, "/api/assets/favicon"));
+        assert!(reader.allows_route(&Method::GET, "/api/assets/domain-favicon"));
+        assert!(
+            !scoped(READ_ONLY, vec![]).allows_route(&Method::GET, "/api/assets/domain-favicon")
+        );
         assert!(!reader.allows_route(&Method::POST, "/api/task/create"));
         assert!(!reader.allows_route(&Method::GET, "/api/scanner/anything"));
 
@@ -1123,6 +1128,7 @@ mod tests {
         assert!(!auditor.allows_route(&Method::POST, "/api/audit/export"));
         assert!(!auditor.allows_route(&Method::GET, "/api/task/all"));
         assert!(!auditor.allows_route(&Method::GET, "/api/assets/favicon"));
+        assert!(!auditor.allows_route(&Method::GET, "/api/assets/domain-favicon"));
         assert!(!auditor.allows_route(&Method::GET, "/api/search/values"));
         auditor.policy.as_mut().unwrap().expires_at =
             Some(Utc::now() - chrono::TimeDelta::seconds(1));

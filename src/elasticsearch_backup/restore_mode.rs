@@ -649,6 +649,7 @@ pub fn is_elasticsearch_blocked_route(method: &Method, path: &str) -> bool {
                 | "/api/assets/ports"
                 | "/api/assets/port-history"
                 | "/api/assets/favicon"
+                | "/api/assets/domain-favicon"
                 | "/api/assets/tags"
         )
         || path.starts_with("/api/assets/tags/")

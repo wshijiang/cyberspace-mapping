@@ -180,7 +180,7 @@ pub(crate) fn expr_uses_service_identification(expr: &Expr) -> bool {
     expr_has_field(expr, |field| {
         matches!(
             field,
-            Field::Service | Field::Banner | Field::Product | Field::Jarm
+            Field::Service | Field::Scheme | Field::Banner | Field::Product | Field::Jarm
         )
     })
 }
@@ -337,6 +337,9 @@ impl ElasticsearchCompiler {
             }
             Expr::Not(inner) => self.compile_negated_expr(inner, endpoint_scope),
             Expr::HasEndpoint(inner) => {
+                if self.domain_endpoint_mode {
+                    return Ok(None);
+                }
                 if endpoint_scope {
                     return Err(SearchSyntaxError::new("has_endpoint 不能嵌套", 0, 0));
                 }
@@ -388,7 +391,7 @@ impl ElasticsearchCompiler {
                                 }
                             })
                         }
-                        _ => json!({"exists": {"field": es_field(predicate.field)}}),
+                        _ => json!({"exists": {"field": self.target_field(predicate.field)}}),
                     };
                     Ok(Some(json!({"bool": {
                         "filter": [exists_filter],
@@ -418,6 +421,9 @@ impl ElasticsearchCompiler {
             }
             Expr::Not(inner) => self.compile_expr(inner, endpoint_scope),
             Expr::HasEndpoint(inner) => {
+                if self.domain_endpoint_mode {
+                    return Ok(None);
+                }
                 if endpoint_scope {
                     return Err(SearchSyntaxError::new("has_endpoint 不能嵌套", 0, 0));
                 }
@@ -888,10 +894,20 @@ impl ElasticsearchCompiler {
             })
             .collect::<Vec<_>>();
         let name = self.target_field(field);
-        let positive = if contains || !exact_keyword {
-            let wildcard_name = if self.domain_endpoint_mode && field == Field::HttpBody {
-                "http_body"
-            } else if self.domain_endpoint_mode && matches!(field, Field::Sni | Field::Scheme) {
+        let positive = if self.domain_endpoint_mode && field == Field::HttpBody {
+            let clauses = normalized_values
+                .iter()
+                .map(|value| json!({"match_phrase": {"http_body": value}}))
+                .collect::<Vec<_>>();
+            if clauses.len() == 1 {
+                clauses.into_iter().next().expect("one match_phrase clause")
+            } else {
+                json!({"bool": {"should": clauses, "minimum_should_match": 1}})
+            }
+        } else if contains || !exact_keyword {
+            let wildcard_name = if self.domain_endpoint_mode
+                && matches!(field, Field::Sni | Field::Scheme | Field::Service)
+            {
                 name
             } else {
                 es_contains_field(field)
@@ -2612,5 +2628,76 @@ mod web_tests {
         assert!(rendered.contains(r#""http_status_code":200"#));
         assert!(rendered.contains(r#""cdn_flag":true"#));
         assert!(rendered.contains("tls_fingerprint_sha256"));
+    }
+
+    #[test]
+    fn domain_endpoint_compiler_handles_negation_service_contains_has_endpoint_and_http_body() {
+        // 1. Negation uses target_field (sni, scheme, cdn_flag) in exists filter.
+        let negated = match parse_and_compile_domain_endpoint_elasticsearch(
+            r#"NOT sni = "a.example.com" AND NOT service = "https" AND NOT cdn = true"#,
+        )
+        .unwrap()
+        {
+            ElasticsearchCompilation::Supported(v)
+            | ElasticsearchCompilation::RequiresElasticsearch(v) => v,
+            ElasticsearchCompilation::Unsupported => panic!("must be supported"),
+        };
+        let neg_str = negated.to_string();
+        assert!(neg_str.contains(r#""exists":{"field":"sni"}"#));
+        assert!(neg_str.contains(r#""exists":{"field":"scheme"}"#));
+        assert!(neg_str.contains(r#""exists":{"field":"cdn_flag"}"#));
+        assert!(!neg_str.contains(r#""exists":{"field":"tls_sni"}"#));
+        assert!(!neg_str.contains(r#""exists":{"field":"service"}"#));
+
+        // 2. `service ~` queries `scheme` in domain_endpoint mode.
+        let svc_contains =
+            match parse_and_compile_domain_endpoint_elasticsearch(r#"service ~ "http""#).unwrap() {
+                ElasticsearchCompilation::Supported(v)
+                | ElasticsearchCompilation::RequiresElasticsearch(v) => v,
+                ElasticsearchCompilation::Unsupported => panic!("must be supported"),
+            };
+        assert_eq!(
+            svc_contains.pointer("/wildcard/scheme/value"),
+            Some(&json!("*http*"))
+        );
+
+        // 3. `has_endpoint` and `NOT has_endpoint` return Unsupported cleanly.
+        assert!(matches!(
+            parse_and_compile_domain_endpoint_elasticsearch("has_endpoint(port = 443)").unwrap(),
+            ElasticsearchCompilation::Unsupported
+        ));
+        assert!(matches!(
+            parse_and_compile_domain_endpoint_elasticsearch("NOT has_endpoint(port = 443)")
+                .unwrap(),
+            ElasticsearchCompilation::Unsupported
+        ));
+
+        // 4. `http_body ~` uses `match_phrase` on `match_only_text` instead of `wildcard`.
+        let body_query =
+            match parse_and_compile_domain_endpoint_elasticsearch(r#"http_body ~ "Welcome Home""#)
+                .unwrap()
+            {
+                ElasticsearchCompilation::Supported(v)
+                | ElasticsearchCompilation::RequiresElasticsearch(v) => v,
+                ElasticsearchCompilation::Unsupported => panic!("must be supported"),
+            };
+        assert_eq!(
+            body_query.pointer("/match_phrase/http_body"),
+            Some(&json!("Welcome Home"))
+        );
+        assert!(!body_query.to_string().contains("wildcard"));
+
+        let body_neg =
+            match parse_and_compile_domain_endpoint_elasticsearch(r#"http_body !~ "Forbidden""#)
+                .unwrap()
+            {
+                ElasticsearchCompilation::Supported(v)
+                | ElasticsearchCompilation::RequiresElasticsearch(v) => v,
+                ElasticsearchCompilation::Unsupported => panic!("must be supported"),
+            };
+        assert_eq!(
+            body_neg.pointer("/bool/must_not/0/match_phrase/http_body"),
+            Some(&json!("Forbidden"))
+        );
     }
 }
