@@ -136,7 +136,7 @@ impl RuntimeSettings {
         pool: &Pool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = pool.get().await?;
-        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery', 'domain_probe', 'do_not_scan');", &[]).await?;
+        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery', 'domain_probe', 'dns_follow_up', 'do_not_scan');", &[]).await?;
         for row in rows {
             let namespace: String = row.get("namespace");
             let document: Value = row.get("document");
@@ -194,6 +194,14 @@ impl RuntimeSettings {
                     self.domain_probe
                         .replace(
                             parse_domain_probe(document).map_err(std::io::Error::other)?,
+                            revision,
+                        )
+                        .await
+                }
+                DNS_FOLLOW_UP_NAMESPACE => {
+                    self.dns_follow_up
+                        .replace(
+                            parse_dns_follow_up(document).map_err(std::io::Error::other)?,
                             revision,
                         )
                         .await

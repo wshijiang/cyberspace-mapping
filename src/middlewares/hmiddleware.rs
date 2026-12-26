@@ -145,8 +145,24 @@ where
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
         if !crate::tls::docker_http_request_allowed(req.request()) {
-            let resp =
+            let csp = content_security_policy(req.request());
+            let csp_header = match csp {
+                Cow::Borrowed(static_policy) => header::HeaderValue::from_static(static_policy),
+                Cow::Owned(dynamic_policy) => header::HeaderValue::from_str(&dynamic_policy)
+                    .unwrap_or_else(|_| header::HeaderValue::from_static(CONTENT_SECURITY_POLICY)),
+            };
+            let mut resp =
                 HttpResponse::Forbidden().body("请通过本机地址或配置的可信 HTTPS 反向代理访问");
+            resp.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, csp_header);
+            resp.headers_mut().insert(
+                header::X_FRAME_OPTIONS,
+                header::HeaderValue::from_static("DENY"),
+            );
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                header::HeaderValue::from_static("nosniff"),
+            );
             return Box::pin(async move { Ok(req.into_response(resp).map_into_right_body()) });
         }
         let immutable_asset = req.path().starts_with("/assets/");

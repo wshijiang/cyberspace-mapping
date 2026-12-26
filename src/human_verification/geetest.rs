@@ -151,7 +151,7 @@ impl VerificationProvider for Geetest {
         PublicConfig {
             schema_version: 1,
             provider: self.kind(),
-            actions: vec!["login"],
+            actions: vec!["login", "do_not_scan"],
             widget: Some(WidgetConfig {
                 site_key: self.config.geetest.captcha_id.clone(),
                 theme: "auto",

@@ -195,8 +195,10 @@ impl MaxMindState {
         };
         for &asn in asns {
             if let Ok(index) = catalogue.entries.binary_search_by_key(&asn, |e| e.asn)
-                && let Some(first) = catalogue.entries[index].names.first()
-                && !first.original.trim().is_empty()
+                && let Some(first) = catalogue.entries[index]
+                    .names
+                    .iter()
+                    .find(|n| !n.original.trim().is_empty())
             {
                 names.insert(asn, first.original.clone());
             }

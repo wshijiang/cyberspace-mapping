@@ -158,7 +158,7 @@ pub fn detect_locale(req: &HttpRequest) -> ErrorLocale {
                     q = parsed;
                 }
             }
-            if q <= 0.0 {
+            if !q.is_finite() || q <= 0.0 || q > 1.0 {
                 continue;
             }
             if best.is_none_or(|(best_q, _)| q > best_q) {
@@ -493,6 +493,13 @@ where
             }
 
             let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
+            let allow = response.headers().get(header::ALLOW).cloned();
+            let www_authenticate = response.headers().get(header::WWW_AUTHENTICATE).cloned();
+            let set_cookies: Vec<header::HeaderValue> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .cloned()
+                .collect();
             let (request, _) = response.into_parts();
             let mut rendered = render_response(&request, status, None, None, None);
             rendered.headers_mut().remove(RENDERED_MARKER_HEADER);
@@ -500,6 +507,17 @@ where
                 rendered
                     .headers_mut()
                     .insert(header::RETRY_AFTER, retry_after);
+            }
+            if let Some(allow) = allow {
+                rendered.headers_mut().insert(header::ALLOW, allow);
+            }
+            if let Some(www_authenticate) = www_authenticate {
+                rendered
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, www_authenticate);
+            }
+            for cookie in set_cookies {
+                rendered.headers_mut().append(header::SET_COOKIE, cookie);
             }
             ensure_security_headers(&request, rendered.headers_mut());
             Ok(ServiceResponse::new(request, rendered))

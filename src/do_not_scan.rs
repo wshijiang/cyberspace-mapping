@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 
 use actix_web::{HttpRequest, HttpResponse, http::Method, web};
 use chrono::{DateTime, Utc};
@@ -18,6 +19,7 @@ use lettre::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tokio_postgres::Row;
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -57,6 +59,9 @@ const MAX_DOMAIN_TARGETS_PER_REQUEST: usize = 100;
 const MAX_EXCLUDED_DOMAINS: usize = 256;
 const MAX_CAPTURED_HEADERS: usize = 40;
 const MAX_CAPTURED_HEADER_VALUE_CHARS: usize = 512;
+const MIN_SUBMISSION_IPV4_PREFIX: u8 = 16;
+const MIN_SUBMISSION_IPV6_PREFIX: u8 = 32;
+const MAX_CONCURRENT_EMAIL_SENDS: usize = 8;
 
 const VALID_USER_TYPES: &[&str] = &[
     "personal",
@@ -234,7 +239,6 @@ struct ValidatedSubmission {
 
 #[derive(Clone, Copy, Debug)]
 enum EmailNotificationKind {
-    Submitted,
     Approved,
     Rejected,
 }
@@ -252,6 +256,20 @@ struct EmailNotificationPayload {
 
 fn has_disallowed_control_chars(value: &str) -> bool {
     value.chars().any(|ch| ch.is_control())
+}
+
+fn escape_ilike_pattern(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn normalize_ip_or_cidr(raw: &str) -> Result<IpNet, String> {
@@ -273,6 +291,21 @@ fn normalize_ip_or_cidr(raw: &str) -> Result<IpNet, String> {
         return Err(format!("不允许排除全网地址段：{trimmed}"));
     }
     Ok(net.trunc())
+}
+
+fn normalize_submission_ip_or_cidr(raw: &str) -> Result<IpNet, String> {
+    let net = normalize_ip_or_cidr(raw)?;
+    match net {
+        IpNet::V4(v4) if v4.prefix_len() < MIN_SUBMISSION_IPV4_PREFIX => Err(format!(
+            "IPv4 网段范围过大（最小允许 /{MIN_SUBMISSION_IPV4_PREFIX}）：{}",
+            raw.trim()
+        )),
+        IpNet::V6(v6) if v6.prefix_len() < MIN_SUBMISSION_IPV6_PREFIX => Err(format!(
+            "IPv6 网段范围过大（最小允许 /{MIN_SUBMISSION_IPV6_PREFIX}）：{}",
+            raw.trim()
+        )),
+        _ => Ok(net),
+    }
 }
 
 fn validate_contact_email(raw: &str) -> Result<String, String> {
@@ -344,7 +377,7 @@ fn validate_submission(payload: &SubmitDoNotScanRequest) -> Result<ValidatedSubm
 
     let mut normalized_ips = Vec::with_capacity(raw_ips.len());
     for raw in raw_ips {
-        normalized_ips.push(normalize_ip_or_cidr(raw)?);
+        normalized_ips.push(normalize_submission_ip_or_cidr(raw)?);
     }
     let ip_targets = coalesce_ip_nets(normalized_ips)
         .into_iter()
@@ -466,12 +499,6 @@ fn escape_html(value: &str) -> String {
 
 fn build_email_content(payload: &EmailNotificationPayload) -> (String, String, String) {
     let (subject, heading, status_text, summary) = match payload.kind {
-        EmailNotificationKind::Submitted => (
-            format!("[Cyberspace Mapping] 不要扫描申请已受理（{}）", payload.id),
-            "不要扫描申请已受理",
-            "待审核",
-            "我们已收到您提交的不要扫描申请。目标将在管理员后台审核通过后正式纳入排除名单。您可随时凭申请编号和提交邮箱前往查询页面查看最新进度。",
-        ),
         EmailNotificationKind::Approved => (
             format!("[Cyberspace Mapping] 不要扫描申请已通过（{}）", payload.id),
             "不要扫描申请已通过",
@@ -611,6 +638,11 @@ async fn send_status_email_now(
     Ok(())
 }
 
+fn email_send_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_EMAIL_SENDS)))
+}
+
 fn spawn_status_email_if_enabled(
     auto_send_email: bool,
     pool: Pool,
@@ -621,7 +653,18 @@ fn spawn_status_email_if_enabled(
     if !auto_send_email {
         return;
     }
+    let Ok(permit) = Arc::clone(email_send_semaphore()).try_acquire_owned() else {
+        warn!(
+            event = "DoNotScanEmailConcurrencyLimitReached",
+            request_id = %payload.id,
+            notification_kind = ?payload.kind,
+            max_concurrent = MAX_CONCURRENT_EMAIL_SENDS,
+            "skipping Do Not Scan notification email because background send concurrency limit is reached"
+        );
+        return;
+    };
     actix_web::rt::spawn(async move {
+        let _permit = permit;
         let request_id_value = payload.id;
         let kind = payload.kind;
         match send_status_email_now(&pool, &encryption_key, &network_proxy, &payload).await {
@@ -647,6 +690,8 @@ fn spawn_status_email_if_enabled(
 }
 
 fn is_sensitive_header(name: &str) -> bool {
+    const SENSITIVE_KEYWORDS: &[&str] =
+        &["token", "secret", "auth", "jwt", "session", "key", "cookie"];
     matches!(
         name,
         "cookie"
@@ -655,7 +700,9 @@ fn is_sensitive_header(name: &str) -> bool {
             | "proxy-authorization"
             | "x-csrf-token"
             | "x-api-key"
-    )
+    ) || SENSITIVE_KEYWORDS
+        .iter()
+        .any(|keyword| name.contains(keyword))
 }
 
 fn capture_request_headers(req: &HttpRequest) -> serde_json::Value {
@@ -896,8 +943,6 @@ async fn submit_request(
     req: HttpRequest,
     pool: web::Data<Pool>,
     runtime_settings: web::Data<RuntimeSettings>,
-    server_config: web::Data<ServerConfig>,
-    network_proxy: web::Data<GlobalProxyState>,
     payload: web::Json<SubmitDoNotScanRequest>,
 ) -> HttpResponse {
     let settings = runtime_settings.do_not_scan.get().await.value;
@@ -911,39 +956,31 @@ async fn submit_request(
 
     let client_ip = request_ip(&req);
 
-    if req
-        .app_data::<web::Data<crate::human_verification::settings::ManagedVerification>>()
-        .is_some()
-        || req
-            .app_data::<web::Data<crate::human_verification::HumanVerificationService>>()
-            .is_some()
-    {
-        let verification = match human_verification::for_request(&req).await {
-            Ok(service) => service,
-            Err(error_value) => {
-                warn!(
-                    event = "DoNotScanHumanVerificationUnavailable",
-                    reason = error_value.reason(),
-                    "human verification config unavailable for do_not_scan request"
-                );
-                return error_value.response(&req);
-            }
-        };
-        if let Err(error_value) = verification
-            .verify_action(
-                payload.human_verification.as_ref(),
-                HUMAN_VERIFICATION_ACTION,
-                client_ip,
-            )
-            .await
-        {
+    let verification = match human_verification::for_request(&req).await {
+        Ok(service) => service,
+        Err(error_value) => {
             warn!(
-                event = "DoNotScanHumanVerificationRejected",
+                event = "DoNotScanHumanVerificationUnavailable",
                 reason = error_value.reason(),
-                "human verification failed for do_not_scan request"
+                "human verification config unavailable for do_not_scan request"
             );
             return error_value.response(&req);
         }
+    };
+    if let Err(error_value) = verification
+        .verify_action(
+            payload.human_verification.as_ref(),
+            HUMAN_VERIFICATION_ACTION,
+            client_ip,
+        )
+        .await
+    {
+        warn!(
+            event = "DoNotScanHumanVerificationRejected",
+            reason = error_value.reason(),
+            "human verification failed for do_not_scan request"
+        );
+        return error_value.response(&req);
     }
 
     let validated = match validate_submission(&payload) {
@@ -1034,22 +1071,6 @@ async fn submit_request(
         &audit_event,
     )
     .await;
-
-    spawn_status_email_if_enabled(
-        settings.auto_send_email,
-        pool.get_ref().clone(),
-        server_config.encrypt_key.clone(),
-        network_proxy.get_ref().clone(),
-        EmailNotificationPayload {
-            kind: EmailNotificationKind::Submitted,
-            id,
-            title: validated.title.clone(),
-            contact_email: validated.contact_email.clone(),
-            ip_targets: validated.ip_targets.clone(),
-            domain_targets: validated.domain_targets.clone(),
-            review_note: None,
-        },
-    );
 
     let created_at: DateTime<Utc> = row.get("created_at");
     HttpResponse::Created().json(json!({
@@ -1183,13 +1204,18 @@ async fn list_requests(
 
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * page_size;
+    let offset = page.saturating_sub(1).saturating_mul(page_size);
     let search = query
         .q
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| format!("%{}%", value.chars().take(120).collect::<String>()));
+        .map(|value| {
+            format!(
+                "%{}%",
+                escape_ilike_pattern(&value.chars().take(120).collect::<String>())
+            )
+        });
 
     let client = match pool.get().await {
         Ok(client) => client,
@@ -1250,10 +1276,10 @@ async fn list_requests(
             "SELECT COUNT(*)::BIGINT AS total FROM do_not_scan_request \
              WHERE ($1::TEXT IS NULL OR status = $1) \
                AND ($2::TEXT IS NULL \
-                    OR title ILIKE $2 \
-                    OR contact_email ILIKE $2 \
-                    OR array_to_string(ip_targets, ',') ILIKE $2 \
-                    OR array_to_string(domain_targets, ',') ILIKE $2);",
+                    OR title ILIKE $2 ESCAPE '\\' \
+                    OR contact_email ILIKE $2 ESCAPE '\\' \
+                    OR array_to_string(ip_targets, ',') ILIKE $2 ESCAPE '\\' \
+                    OR array_to_string(domain_targets, ',') ILIKE $2 ESCAPE '\\');",
             &[&status_filter, &search],
         )
         .await
@@ -1281,10 +1307,10 @@ async fn list_requests(
              FROM do_not_scan_request \
              WHERE ($1::TEXT IS NULL OR status = $1) \
                AND ($2::TEXT IS NULL \
-                    OR title ILIKE $2 \
-                    OR contact_email ILIKE $2 \
-                    OR array_to_string(ip_targets, ',') ILIKE $2 \
-                    OR array_to_string(domain_targets, ',') ILIKE $2) \
+                    OR title ILIKE $2 ESCAPE '\\' \
+                    OR contact_email ILIKE $2 ESCAPE '\\' \
+                    OR array_to_string(ip_targets, ',') ILIKE $2 ESCAPE '\\' \
+                    OR array_to_string(domain_targets, ',') ILIKE $2 ESCAPE '\\') \
              ORDER BY created_at DESC, id DESC \
              LIMIT $3 OFFSET $4;",
             &[&status_filter, &search, &page_size, &offset],
@@ -2071,6 +2097,46 @@ mod tests {
         };
         assert!(validate_submission(&zero_v6).is_err());
 
+        let too_broad_v4 = SubmitDoNotScanRequest {
+            title: "排除测试".to_owned(),
+            ip_targets: vec!["198.51.0.0/15".to_owned()],
+            domain_targets: vec![],
+            contact_email: "ops@example.com".to_owned(),
+            user_type: "personal".to_owned(),
+            human_verification: None,
+        };
+        assert!(validate_submission(&too_broad_v4).is_err());
+
+        let min_ok_v4 = SubmitDoNotScanRequest {
+            title: "排除测试".to_owned(),
+            ip_targets: vec!["198.51.0.0/16".to_owned()],
+            domain_targets: vec![],
+            contact_email: "ops@example.com".to_owned(),
+            user_type: "personal".to_owned(),
+            human_verification: None,
+        };
+        assert!(validate_submission(&min_ok_v4).is_ok());
+
+        let too_broad_v6 = SubmitDoNotScanRequest {
+            title: "排除测试".to_owned(),
+            ip_targets: vec!["2001:db8::/31".to_owned()],
+            domain_targets: vec![],
+            contact_email: "ops@example.com".to_owned(),
+            user_type: "personal".to_owned(),
+            human_verification: None,
+        };
+        assert!(validate_submission(&too_broad_v6).is_err());
+
+        let min_ok_v6 = SubmitDoNotScanRequest {
+            title: "排除测试".to_owned(),
+            ip_targets: vec!["2001:db8::/32".to_owned()],
+            domain_targets: vec![],
+            contact_email: "ops@example.com".to_owned(),
+            user_type: "personal".to_owned(),
+            human_verification: None,
+        };
+        assert!(validate_submission(&min_ok_v6).is_ok());
+
         let bad_email = SubmitDoNotScanRequest {
             title: "排除测试".to_owned(),
             ip_targets: vec!["192.0.2.1".to_owned()],
@@ -2178,6 +2244,11 @@ mod tests {
             .insert_header(("Cookie", "session=secret-session"))
             .insert_header(("Authorization", "Bearer top-secret"))
             .insert_header(("X-CSRF-Token", "csrf-secret"))
+            .insert_header(("CF-Access-Jwt-Assertion", "jwt-value"))
+            .insert_header(("X-Auth-Request-Email", "user@example.com"))
+            .insert_header(("X-Session-Id", "sess-123"))
+            .insert_header(("X-Custom-Secret", "s3cr3t"))
+            .insert_header(("X-Client-Key", "k3y"))
             .to_http_request();
         let captured = capture_request_headers(&req);
         let obj = captured.as_object().expect("headers json object");
@@ -2192,5 +2263,15 @@ mod tests {
         assert!(!obj.contains_key("cookie"));
         assert!(!obj.contains_key("authorization"));
         assert!(!obj.contains_key("x-csrf-token"));
+        assert!(!obj.contains_key("cf-access-jwt-assertion"));
+        assert!(!obj.contains_key("x-auth-request-email"));
+        assert!(!obj.contains_key("x-session-id"));
+        assert!(!obj.contains_key("x-custom-secret"));
+        assert!(!obj.contains_key("x-client-key"));
+    }
+
+    #[test]
+    fn escape_ilike_pattern_escapes_wildcards_and_backslash() {
+        assert_eq!(escape_ilike_pattern(r"ops_100%\test"), r"ops\_100\%\\test");
     }
 }

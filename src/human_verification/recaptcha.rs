@@ -125,7 +125,7 @@ impl VerificationProvider for Recaptcha {
         PublicConfig {
             schema_version: 1,
             provider: self.kind(),
-            actions: vec!["login"],
+            actions: vec!["login", "do_not_scan"],
             widget: Some(WidgetConfig {
                 site_key: self.config.recaptcha.site_key.clone(),
                 theme: "auto",

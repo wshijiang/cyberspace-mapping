@@ -349,10 +349,23 @@ pub(crate) fn accepts_html(req: &HttpRequest) -> bool {
     };
 
     value.split(',').any(|item| {
-        matches!(
-            item.trim().split(';').next().unwrap_or_default(),
-            "text/html" | "text/*" | "*/*"
-        )
+        let mut parts = item.trim().split(';');
+        let media = parts.next().unwrap_or_default().trim();
+        let is_html = media.eq_ignore_ascii_case("text/html")
+            || media.eq_ignore_ascii_case("text/*")
+            || media == "*/*";
+        if !is_html {
+            return false;
+        }
+        for param in parts {
+            if let Some(weight) = param.trim().strip_prefix("q=")
+                && let Ok(q) = weight.trim().parse::<f32>()
+                && (!q.is_finite() || q <= 0.0)
+            {
+                return false;
+            }
+        }
+        true
     })
 }
 

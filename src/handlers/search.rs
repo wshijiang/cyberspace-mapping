@@ -101,6 +101,8 @@ struct SearchResponse {
     dns_took_ms: i64,
     /// 威胁情报标注累计耗时（毫秒，含联测新增端点的补充标注）。
     intel_took_ms: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    count_only: bool,
 }
 
 #[derive(Serialize)]
@@ -311,54 +313,88 @@ pub(crate) async fn search_values(
                 digits.parse::<u32>().ok().map(|n| (raw.clone(), n))
             })
             .collect();
-        if !observed_asns_raw.is_empty() {
-            let nums: Vec<u32> = observed_asns_raw.iter().map(|(_, n)| *n).collect();
+        let mut observed_asn_set: std::collections::HashSet<u32> =
+            observed_asns_raw.iter().map(|(_, n)| *n).collect();
+        let raw_q = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty() && q.len() <= 80)
+            .map(str::to_owned);
+
+        let nums: Vec<u32> = observed_asns_raw.iter().map(|(_, n)| *n).collect();
+        let lookup_result = if !nums.is_empty() || raw_q.is_some() {
             let snap_lookup = snapshot.clone();
-            if let Ok(name_map) =
-                tokio::task::spawn_blocking(move || snap_lookup.lookup_asn_names(&nums)).await
-            {
-                if query.field.field() == Field::Org {
-                    let mut org_values = Vec::new();
-                    for (_, num) in &observed_asns_raw {
-                        if let Some(org_name) = name_map.get(num) {
-                            suggestions
-                                .labels
-                                .entry(org_name.clone())
-                                .or_insert_with(|| format!("AS{num}"));
-                            if !org_values.contains(org_name) {
-                                org_values.push(org_name.clone());
-                            }
-                        }
-                    }
-                    suggestions.values = org_values;
+            let search_q = raw_q.clone();
+            tokio::task::spawn_blocking(move || {
+                let name_map = if nums.is_empty() {
+                    std::collections::HashMap::new()
                 } else {
-                    for (raw, num) in &observed_asns_raw {
-                        if let Some(org_name) = name_map.get(num) {
-                            suggestions
-                                .labels
-                                .entry(raw.clone())
-                                .or_insert_with(|| org_name.clone());
+                    snap_lookup.lookup_asn_names(&nums)
+                };
+                let search_page = search_q
+                    .as_deref()
+                    .and_then(|search| snap_lookup.search_asns(search, 24, 0).ok());
+                (name_map, search_page)
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        let mut seen_org_values: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut seen_org_fallbacks: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut seen_asn_fallbacks: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
+
+        if let Some((name_map, search_page)) = lookup_result {
+            if query.field.field() == Field::Org {
+                let mut org_values = Vec::new();
+                for (_, num) in &observed_asns_raw {
+                    if let Some(org_name) = name_map.get(num) {
+                        suggestions
+                            .labels
+                            .entry(org_name.clone())
+                            .or_insert_with(|| format!("AS{num}"));
+                        if seen_org_values.insert(org_name.clone()) {
+                            org_values.push(org_name.clone());
                         }
                     }
                 }
+                suggestions.values = org_values;
+            } else {
+                for (raw, num) in &observed_asns_raw {
+                    if let Some(org_name) = name_map.get(num) {
+                        suggestions
+                            .labels
+                            .entry(raw.clone())
+                            .or_insert_with(|| org_name.clone());
+                    }
+                }
             }
-        } else if query.field.field() == Field::Org {
-            suggestions.values.clear();
-        }
-        if let Some(raw_q) = query.q.as_deref().map(str::trim)
-            && !raw_q.is_empty()
-            && raw_q.len() <= 80
-        {
-            let search = raw_q.to_owned();
-            if let Ok(Ok(page)) =
-                tokio::task::spawn_blocking(move || snapshot.search_asns(&search, 24, 0)).await
-            {
-                let candidate_asns: Vec<u32> = page.items.iter().map(|item| item.asn).collect();
-                let observed_asns = elasticsearch
-                    .filter_observed_asns(role, user.id, &candidate_asns)
-                    .await;
+
+            if let Some(page) = search_page {
+                let unchecked_candidates: Vec<u32> = page
+                    .items
+                    .iter()
+                    .map(|item| item.asn)
+                    .filter(|asn| !observed_asn_set.contains(asn))
+                    .collect();
+                if !unchecked_candidates.is_empty() {
+                    let newly_observed = elasticsearch
+                        .filter_observed_asns(role, user.id, &unchecked_candidates)
+                        .await;
+                    observed_asn_set.extend(newly_observed);
+                }
+
+                let mut seen_asn_values: std::collections::HashSet<u32> =
+                    observed_asns_raw.iter().map(|(_, n)| *n).collect();
+
                 for item in page.items {
-                    let is_observed = observed_asns.contains(&item.asn);
+                    let is_observed = observed_asn_set.contains(&item.asn);
                     let asn = item.asn.to_string();
                     let name = item.name.trim();
                     match query.field.field() {
@@ -370,33 +406,37 @@ pub(crate) async fn search_values(
                                     .or_insert_with(|| name.to_owned());
                             }
                             if is_observed {
-                                if !suggestions.values.contains(&asn) {
+                                if seen_asn_values.insert(item.asn) {
                                     suggestions.values.push(asn);
                                 }
-                            } else {
+                            } else if !seen_asn_values.contains(&item.asn)
+                                && seen_asn_fallbacks.insert(item.asn)
+                            {
                                 suggestions.fallback_values.push(asn);
                             }
                         }
-                        Field::Org => {
-                            if !name.is_empty() {
-                                let org = name.to_owned();
-                                suggestions
-                                    .labels
-                                    .entry(org.clone())
-                                    .or_insert_with(|| format!("AS{asn}"));
-                                if is_observed {
-                                    if !suggestions.values.contains(&org) {
-                                        suggestions.values.push(org);
-                                    }
-                                } else {
-                                    suggestions.fallback_values.push(org);
+                        Field::Org if !name.is_empty() => {
+                            let org = name.to_owned();
+                            suggestions
+                                .labels
+                                .entry(org.clone())
+                                .or_insert_with(|| format!("AS{asn}"));
+                            if is_observed {
+                                if seen_org_values.insert(org.clone()) {
+                                    suggestions.values.push(org);
                                 }
+                            } else if !seen_org_values.contains(&org)
+                                && seen_org_fallbacks.insert(org.clone())
+                            {
+                                suggestions.fallback_values.push(org);
                             }
                         }
                         _ => {}
                     }
                 }
             }
+        } else if query.field.field() == Field::Org {
+            suggestions.values.clear();
         }
     } else if query.field.field() == Field::Org {
         suggestions.values.clear();
@@ -452,9 +492,13 @@ pub async fn search_v2(
     user: UserBaseI,
 ) -> impl Responder {
     let query = payload.query.trim();
-    let (limit, offset) = match pagination(payload.limit, payload.offset) {
-        Ok(value) => value,
-        Err(message) => return bad_request(message),
+    let (limit, offset) = if payload.count_only {
+        (0, 0)
+    } else {
+        match pagination(payload.limit, payload.offset) {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        }
     };
     let sort = match SearchSort::parse(payload.sort_field.as_deref(), payload.sort_order.as_deref())
     {
@@ -472,7 +516,7 @@ pub async fn search_v2(
         return bad_request("asset_type 仅支持 ip 或 domain_endpoint");
     }
     if asset_type == "domain_endpoint" {
-        if offset.saturating_add(limit) > 10_000 {
+        if !payload.count_only && offset.saturating_add(limit) > 10_000 {
             return bad_request("分页范围超出上限（offset + limit 不能超过 10000）");
         }
         if let Err(response) = ensure_query_permissions(&req, &user, query) {
@@ -633,6 +677,7 @@ pub async fn search_v2(
                     es_wall_ms,
                     dns_took_ms,
                     intel_took_ms: 0,
+                    count_only: true,
                 })
             }
             Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
@@ -1088,6 +1133,7 @@ async fn respond_search_elasticsearch(
                 es_wall_ms,
                 dns_took_ms,
                 intel_took_ms,
+                count_only: false,
             })
         }
         Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {

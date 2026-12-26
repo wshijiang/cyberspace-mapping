@@ -78,7 +78,6 @@ type PendingRefresh = watch::Receiver<Option<SearchValueSuggestions>>;
 #[derive(Clone, Debug, Default)]
 struct CachedSearchValues {
     values: Vec<String>,
-    labels: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -119,7 +118,7 @@ impl CacheEntry {
         SearchValueSuggestions {
             values: cached.values,
             fallback_values: Vec::new(),
-            labels: cached.labels,
+            labels: HashMap::new(),
             retry_after_ms,
         }
     }
@@ -251,6 +250,9 @@ impl ElasticsearchService {
         if !self.can_read() || candidates.is_empty() {
             return HashSet::new();
         }
+        let Ok(_permit) = self.inner.search_value_cache.refresh_slots.try_acquire() else {
+            return HashSet::new();
+        };
         let (scope_type, scope_id) = asset_search_scope(role, user_id);
         let body = observed_asns_body(scope_type, scope_id, candidates);
         let index = &self.inner.config.current_endpoint_index;
@@ -374,10 +376,7 @@ fn parse_search_values(
             break;
         }
     }
-    Ok(CachedSearchValues {
-        values,
-        labels: HashMap::new(),
-    })
+    Ok(CachedSearchValues { values })
 }
 
 #[cfg(test)]
@@ -445,7 +444,6 @@ mod tests {
     fn cached(values: &[&str]) -> CachedSearchValues {
         CachedSearchValues {
             values: values.iter().map(|v| (*v).to_owned()).collect(),
-            labels: HashMap::new(),
         }
     }
 

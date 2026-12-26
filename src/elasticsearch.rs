@@ -2954,6 +2954,10 @@ impl ElasticsearchService {
                 return Err(message);
             }
         };
+        if let Err(message) = validate_scan_search_response(&result) {
+            self.mark_error(&message);
+            return Err(message);
+        }
         let total = result
             .pointer("/hits/total/value")
             .and_then(Value::as_i64)
