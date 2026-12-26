@@ -285,64 +285,121 @@ pub(crate) async fn search_values(
         _ => {}
     }
     let role = search_scope_role(&req, &user);
+    // Avoid aggregating the `wildcard` `as_org` field directly in Elasticsearch;
+    // reuse the cached `asn` buckets and resolve organization names from MaxMind in RAM.
+    let es_query_field = if query.field.field() == Field::Org {
+        SearchValueField::asn()
+    } else {
+        query.field
+    };
     let mut suggestions = elasticsearch
-        .suggest_search_values(role, user.id, query.field)
+        .suggest_search_values(role, user.id, es_query_field)
         .await;
     if let Some(data) = generation_data
-        && let Some(raw_q) = query.q.as_deref().map(str::trim)
-        && !raw_q.is_empty()
-        && raw_q.len() <= 80
         && matches!(query.field.field(), Field::Asn | Field::Org)
     {
         let snapshot = data.get().await;
-        let search = raw_q.to_owned();
-        if let Ok(Ok(page)) =
-            tokio::task::spawn_blocking(move || snapshot.search_asns(&search, 24, 0)).await
-        {
-            let candidate_asns: Vec<u32> = page.items.iter().map(|item| item.asn).collect();
-            let observed_asns = elasticsearch
-                .filter_observed_asns(role, user.id, &candidate_asns)
-                .await;
-            for item in page.items {
-                let is_observed = observed_asns.contains(&item.asn);
-                let asn = item.asn.to_string();
-                let name = item.name.trim();
-                match query.field.field() {
-                    Field::Asn => {
-                        if !name.is_empty() {
+        let observed_asns_raw: Vec<(String, u32)> = suggestions
+            .values
+            .iter()
+            .filter_map(|raw| {
+                let digits = raw
+                    .trim()
+                    .strip_prefix("AS")
+                    .or_else(|| raw.trim().strip_prefix("as"))
+                    .unwrap_or(raw.trim());
+                digits.parse::<u32>().ok().map(|n| (raw.clone(), n))
+            })
+            .collect();
+        if !observed_asns_raw.is_empty() {
+            let nums: Vec<u32> = observed_asns_raw.iter().map(|(_, n)| *n).collect();
+            let snap_lookup = snapshot.clone();
+            if let Ok(name_map) =
+                tokio::task::spawn_blocking(move || snap_lookup.lookup_asn_names(&nums)).await
+            {
+                if query.field.field() == Field::Org {
+                    let mut org_values = Vec::new();
+                    for (_, num) in &observed_asns_raw {
+                        if let Some(org_name) = name_map.get(num) {
                             suggestions
                                 .labels
-                                .entry(asn.clone())
-                                .or_insert_with(|| name.to_owned());
-                        }
-                        if is_observed {
-                            if !suggestions.values.contains(&asn) {
-                                suggestions.values.push(asn);
+                                .entry(org_name.clone())
+                                .or_insert_with(|| format!("AS{num}"));
+                            if !org_values.contains(org_name) {
+                                org_values.push(org_name.clone());
                             }
-                        } else {
-                            suggestions.fallback_values.push(asn);
                         }
                     }
-                    Field::Org => {
-                        if !name.is_empty() {
-                            let org = name.to_owned();
+                    suggestions.values = org_values;
+                } else {
+                    for (raw, num) in &observed_asns_raw {
+                        if let Some(org_name) = name_map.get(num) {
                             suggestions
                                 .labels
-                                .entry(org.clone())
-                                .or_insert_with(|| format!("AS{asn}"));
+                                .entry(raw.clone())
+                                .or_insert_with(|| org_name.clone());
+                        }
+                    }
+                }
+            }
+        } else if query.field.field() == Field::Org {
+            suggestions.values.clear();
+        }
+        if let Some(raw_q) = query.q.as_deref().map(str::trim)
+            && !raw_q.is_empty()
+            && raw_q.len() <= 80
+        {
+            let search = raw_q.to_owned();
+            if let Ok(Ok(page)) =
+                tokio::task::spawn_blocking(move || snapshot.search_asns(&search, 24, 0)).await
+            {
+                let candidate_asns: Vec<u32> = page.items.iter().map(|item| item.asn).collect();
+                let observed_asns = elasticsearch
+                    .filter_observed_asns(role, user.id, &candidate_asns)
+                    .await;
+                for item in page.items {
+                    let is_observed = observed_asns.contains(&item.asn);
+                    let asn = item.asn.to_string();
+                    let name = item.name.trim();
+                    match query.field.field() {
+                        Field::Asn => {
+                            if !name.is_empty() {
+                                suggestions
+                                    .labels
+                                    .entry(asn.clone())
+                                    .or_insert_with(|| name.to_owned());
+                            }
                             if is_observed {
-                                if !suggestions.values.contains(&org) {
-                                    suggestions.values.push(org);
+                                if !suggestions.values.contains(&asn) {
+                                    suggestions.values.push(asn);
                                 }
                             } else {
-                                suggestions.fallback_values.push(org);
+                                suggestions.fallback_values.push(asn);
                             }
                         }
+                        Field::Org => {
+                            if !name.is_empty() {
+                                let org = name.to_owned();
+                                suggestions
+                                    .labels
+                                    .entry(org.clone())
+                                    .or_insert_with(|| format!("AS{asn}"));
+                                if is_observed {
+                                    if !suggestions.values.contains(&org) {
+                                        suggestions.values.push(org);
+                                    }
+                                } else {
+                                    suggestions.fallback_values.push(org);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
+    } else if query.field.field() == Field::Org {
+        suggestions.values.clear();
     }
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "private, no-store"))

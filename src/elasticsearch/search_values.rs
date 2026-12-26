@@ -30,6 +30,10 @@ impl SearchValueField {
     pub(crate) fn field(self) -> Field {
         self.0
     }
+
+    pub(crate) const fn asn() -> Self {
+        Self(Field::Asn)
+    }
 }
 
 impl TryFrom<String> for SearchValueField {
@@ -308,23 +312,12 @@ fn parse_observed_asns(response: &Value) -> HashSet<u32> {
         .collect()
 }
 
-fn search_values_meta_field(field: Field) -> Option<&'static str> {
-    match field {
-        Field::Asn => Some("as_org"),
-        Field::Org => Some("asn"),
-        _ => None,
-    }
-}
-
 fn search_values_body((scope_type, scope_id, SearchValueField(field)): CacheKey) -> Value {
     let mut terms = json!({"field": es_field(field), "size": VALUE_LIMIT});
     if field == Field::Product {
         terms["exclude"] = json!(crate::service_products::RETIRED_PRODUCT_IDS);
     }
-    let mut values = json!({"terms": terms});
-    if let Some(meta_field) = search_values_meta_field(field) {
-        values["aggs"] = json!({"meta": {"terms": {"field": meta_field, "size": 1}}});
-    }
+    let values = json!({"terms": terms});
     let aggregation = match field.nested_search_path() {
         Some(path) => json!({"nested": {"path": path}, "aggs": {"terms": values}}),
         None => values,
@@ -345,20 +338,6 @@ fn valid_search_value(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
-fn format_meta_label(field: Field, raw: &str) -> String {
-    if field == Field::Org {
-        let trimmed = raw.trim();
-        let stripped = trimmed
-            .strip_prefix("AS")
-            .or_else(|| trimmed.strip_prefix("as"))
-            .unwrap_or(trimmed);
-        if !stripped.is_empty() && stripped.bytes().all(|byte| byte.is_ascii_digit()) {
-            return format!("AS{stripped}");
-        }
-    }
-    raw.trim().to_owned()
-}
-
 fn parse_search_values(
     SearchValueField(field): SearchValueField,
     response: &Value,
@@ -373,7 +352,6 @@ fn parse_search_values(
         .and_then(Value::as_array)
         .ok_or_else(|| "Elasticsearch 字段值响应缺少聚合桶".to_owned())?;
     let mut values = Vec::new();
-    let mut labels = HashMap::new();
     for bucket in buckets {
         let Some(value) = (match field {
             Field::OsScore => bucket["key"]
@@ -391,19 +369,15 @@ fn parse_search_values(
         if !valid_search_value(&value) {
             continue;
         }
-        if let Some(meta) = bucket
-            .pointer("/meta/buckets/0/key")
-            .and_then(Value::as_str)
-            .filter(|meta| valid_search_value(meta))
-        {
-            labels.insert(value.clone(), format_meta_label(field, meta));
-        }
         values.push(value);
         if values.len() == VALUE_LIMIT {
             break;
         }
     }
-    Ok(CachedSearchValues { values, labels })
+    Ok(CachedSearchValues {
+        values,
+        labels: HashMap::new(),
+    })
 }
 
 #[cfg(test)]
@@ -507,42 +481,7 @@ mod tests {
         assert!(parse_search_values(SearchValueField(Field::Technology), &json!({})).is_err());
 
         let asn_body = search_values_body(("global", 0, SearchValueField(Field::Asn)));
-        assert_eq!(
-            asn_body["aggs"]["values"]["aggs"]["meta"]["terms"]["field"],
-            "as_org"
-        );
-        let asn_resp = json!({"aggregations":{"values":{"buckets":[
-            {"key":"13335","meta":{"buckets":[{"key":"Cloudflare, Inc."}]}}
-        ]}}});
-        let parsed_asn = parse_search_values(SearchValueField(Field::Asn), &asn_resp).unwrap();
-        assert_eq!(parsed_asn.values, ["13335"]);
-        assert_eq!(
-            parsed_asn.labels.get("13335").map(String::as_str),
-            Some("Cloudflare, Inc.")
-        );
-
-        let org_body = search_values_body((
-            "global",
-            0,
-            serde_json::from_value::<SearchValueField>(json!("org")).unwrap(),
-        ));
-        assert_eq!(org_body["aggs"]["values"]["terms"]["field"], "as_org");
-        assert_eq!(
-            org_body["aggs"]["values"]["aggs"]["meta"]["terms"]["field"],
-            "asn"
-        );
-        let org_resp = json!({"aggregations":{"values":{"buckets":[
-            {"key":"Cloudflare, Inc.","meta":{"buckets":[{"key":"13335"}]}}
-        ]}}});
-        let parsed_org = parse_search_values(SearchValueField(Field::Org), &org_resp).unwrap();
-        assert_eq!(parsed_org.values, ["Cloudflare, Inc."]);
-        assert_eq!(
-            parsed_org
-                .labels
-                .get("Cloudflare, Inc.")
-                .map(String::as_str),
-            Some("AS13335")
-        );
+        assert!(asn_body["aggs"]["values"].get("aggs").is_none());
 
         let obs_body = observed_asns_body("global", 0, &[12380, 12389]);
         assert_eq!(
