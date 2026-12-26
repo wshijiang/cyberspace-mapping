@@ -92,6 +92,7 @@ const REQUIRED_FRONTEND_FILES: &[&str] = &[
     "search.html",
     "asset.html",
     "do-not-scan.html",
+    "do-not-scan-query.html",
 ];
 const FRONTEND_STATIC_DIRECTORIES: &[(&str, &str)] = &[("/assets", "assets"), ("/maps", "maps")];
 
@@ -219,6 +220,16 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route(web::head().to(do_not_scan_page)),
     )
     .service(
+        web::resource("/do-not-scan/query")
+            .route(web::get().to(do_not_scan_query_page))
+            .route(web::head().to(do_not_scan_query_page)),
+    )
+    .service(
+        web::resource("/do-not-scan/query.html")
+            .route(web::get().to(do_not_scan_query_page))
+            .route(web::head().to(do_not_scan_query_page)),
+    )
+    .service(
         web::resource("/search.html")
             .route(web::get().to(search_page))
             .route(web::head().to(search_page)),
@@ -301,6 +312,8 @@ pub fn is_frontend_resource_path(path: &str) -> bool {
                 | "/login.html"
                 | "/do-not-scan"
                 | "/do-not-scan.html"
+                | "/do-not-scan/query"
+                | "/do-not-scan/query.html"
                 | "/favicon.ico"
                 | "/runtime-config.json"
         )
@@ -367,6 +380,13 @@ async fn do_not_scan_page(
         return Ok(error.response(&req));
     }
     html_response(&req, &assets, "do-not-scan.html").await
+}
+
+async fn do_not_scan_query_page(
+    req: HttpRequest,
+    assets: web::Data<FrontendAssets>,
+) -> actix_web::Result<HttpResponse> {
+    html_response(&req, &assets, "do-not-scan-query.html").await
 }
 
 async fn search_page(
@@ -466,6 +486,11 @@ mod tests {
             "<main>do not scan entry</main>",
         )
         .expect("write do-not-scan fixture");
+        fs::write(
+            directory.join("do-not-scan-query.html"),
+            "<main>do not scan query entry</main>",
+        )
+        .expect("write do-not-scan-query fixture");
         fs::write(directory.join("assets/app.js"), "export default true")
             .expect("write asset fixture");
         fs::write(

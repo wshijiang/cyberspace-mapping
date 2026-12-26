@@ -1,37 +1,51 @@
-//! Public Do Not Scan (opt-out) request submission and administrator review workflow.
+//! Public Do Not Scan (opt-out) request submission, status lookup, administrator review workflow,
+//! and optional automatic email notifications.
 //!
 //! Submitted targets stay pending until an administrator explicitly approves the request,
 //! at which point IP/CIDR and domain targets are atomically merged into the runtime
 //! exclusion policies (`automatic_target` and `dns_follow_up`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use actix_web::{HttpRequest, HttpResponse, http::Method, web};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use ipnet::IpNet;
+use lettre::{
+    Message,
+    message::{Mailbox, MultiPart},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_postgres::Row;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::access::ADMIN;
-use crate::admin::UserBaseI;
+use crate::admin::{
+    MailRetryPolicy, UserBaseI, get_mail_sender_key_from_database, get_mail_settings_from_database,
+    try_send_email,
+};
 use crate::audit::{AuditContext, AuditEvent, write as write_audit, write_standalone};
+use crate::client_device::{ClientDevice, parse_from_request, parse_from_user_agent};
 use crate::client_ip::request_ip;
-use crate::config::AutomaticTargetConfig;
+use crate::config::{AutomaticTargetConfig, EmailConfig, ServerConfig};
 use crate::dns_follow_up::{DnsFollowUpConfig, canonical_exclusion};
 use crate::human_verification::{self, Proof};
 use crate::logs::write::request_id;
+use crate::network_proxy::GlobalProxyState;
 use crate::runtime_config::{
-    AUTOMATIC_TARGET_NAMESPACE, DNS_FOLLOW_UP_NAMESPACE, PersistError, RuntimeSettings,
+    AUTOMATIC_TARGET_NAMESPACE, DNS_FOLLOW_UP_NAMESPACE, PersistError, RuntimeSettings, persist,
     persist_in_transaction,
 };
 
+pub const NAMESPACE: &str = "do_not_scan";
+pub const PUBLIC_STATUS_PATH: &str = "/api/do-not-scan/status";
 pub const PUBLIC_SUBMIT_PATH: &str = "/api/do-not-scan/requests";
+pub const PUBLIC_QUERY_PATH: &str = "/api/do-not-scan/requests/query";
 pub const PUBLIC_BODY_LIMIT: usize = 32 * 1024;
+pub const PUBLIC_QUERY_BODY_LIMIT: usize = 8 * 1024;
 pub const HUMAN_VERIFICATION_ACTION: &str = "do_not_scan";
 
 const MAX_TITLE_CHARS: usize = 120;
@@ -41,6 +55,8 @@ const MAX_REVIEW_NOTE_CHARS: usize = 500;
 const MAX_IP_TARGETS_PER_REQUEST: usize = 100;
 const MAX_DOMAIN_TARGETS_PER_REQUEST: usize = 100;
 const MAX_EXCLUDED_DOMAINS: usize = 256;
+const MAX_CAPTURED_HEADERS: usize = 40;
+const MAX_CAPTURED_HEADER_VALUE_CHARS: usize = 512;
 
 const VALID_USER_TYPES: &[&str] = &[
     "personal",
@@ -51,15 +67,55 @@ const VALID_USER_TYPES: &[&str] = &[
     "other",
 ];
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DoNotScanSettings {
+    /// Controls whether public Do Not Scan request submission and status queries are enabled.
+    pub enabled: bool,
+    /// Controls whether status notification emails are automatically sent to the submitter email.
+    pub auto_send_email: bool,
+}
+
+impl Default for DoNotScanSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_send_email: false,
+        }
+    }
+}
+
+impl DoNotScanSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub fn is_public_request(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path == PUBLIC_SUBMIT_PATH
+    (matches!(*method, Method::GET | Method::HEAD) && path == PUBLIC_STATUS_PATH)
+        || (*method == Method::POST && matches!(path, PUBLIC_SUBMIT_PATH | PUBLIC_QUERY_PATH))
 }
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
+        web::resource(PUBLIC_STATUS_PATH)
+            .route(web::get().to(public_status))
+            .route(web::head().to(public_status)),
+    )
+    .service(
         web::resource(PUBLIC_SUBMIT_PATH)
             .app_data(web::JsonConfig::default().limit(PUBLIC_BODY_LIMIT))
             .route(web::post().to(submit_request)),
+    )
+    .service(
+        web::resource(PUBLIC_QUERY_PATH)
+            .app_data(web::JsonConfig::default().limit(PUBLIC_QUERY_BODY_LIMIT))
+            .route(web::post().to(query_request)),
+    )
+    .service(
+        web::resource("/api/admin/do-not-scan/settings")
+            .route(web::get().to(get_settings))
+            .route(web::put().to(update_settings)),
     )
     .service(web::resource("/api/admin/do-not-scan/requests").route(web::get().to(list_requests)))
     .service(
@@ -83,6 +139,19 @@ pub struct SubmitDoNotScanRequest {
     pub user_type: String,
     #[serde(default)]
     pub human_verification: Option<Proof>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QueryDoNotScanRequest {
+    pub id: String,
+    pub contact_email: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateDoNotScanSettingsRequest {
+    pub enabled: bool,
+    pub auto_send_email: bool,
+    pub expected_revision: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,9 +182,31 @@ pub struct DoNotScanRequestRecord {
     pub user_type: String,
     pub status: String,
     pub source_ip: Option<String>,
+    pub user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_device: Option<ClientDevice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_headers: Option<serde_json::Value>,
     pub request_id: Option<String>,
     pub reviewed_by_user_id: Option<i32>,
     pub reviewed_by_username: Option<String>,
+    pub review_note: Option<String>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+    pub applied_cidrs: Vec<String>,
+    pub applied_domains: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicDoNotScanRequestRecord {
+    pub id: Uuid,
+    pub title: String,
+    pub ip_targets: Vec<String>,
+    pub domain_targets: Vec<String>,
+    pub contact_email: String,
+    pub user_type: String,
+    pub status: String,
     pub review_note: Option<String>,
     pub reviewed_at: Option<DateTime<Utc>>,
     pub applied_cidrs: Vec<String>,
@@ -139,6 +230,24 @@ struct ValidatedSubmission {
     domain_targets: Vec<String>,
     contact_email: String,
     user_type: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EmailNotificationKind {
+    Submitted,
+    Approved,
+    Rejected,
+}
+
+#[derive(Clone, Debug)]
+struct EmailNotificationPayload {
+    kind: EmailNotificationKind,
+    id: Uuid,
+    title: String,
+    contact_email: String,
+    ip_targets: Vec<String>,
+    domain_targets: Vec<String>,
+    review_note: Option<String>,
 }
 
 fn has_disallowed_control_chars(value: &str) -> bool {
@@ -340,7 +449,266 @@ fn merge_domain_lists(existing: &[String], additions: &[String]) -> Result<Vec<S
     Ok(compacted)
 }
 
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_email_content(payload: &EmailNotificationPayload) -> (String, String, String) {
+    let (subject, heading, status_text, summary) = match payload.kind {
+        EmailNotificationKind::Submitted => (
+            format!("[Cyberspace Mapping] 不要扫描申请已受理（{}）", payload.id),
+            "不要扫描申请已受理",
+            "待审核",
+            "我们已收到您提交的不要扫描申请。目标将在管理员后台审核通过后正式纳入排除名单。您可随时凭申请编号和提交邮箱前往查询页面查看最新进度。",
+        ),
+        EmailNotificationKind::Approved => (
+            format!("[Cyberspace Mapping] 不要扫描申请已通过（{}）", payload.id),
+            "不要扫描申请已通过",
+            "已通过并纳入排除名单",
+            "您的不要扫描申请已通过管理员审核，对应目标已合并写入系统排除名单并立即生效。",
+        ),
+        EmailNotificationKind::Rejected => (
+            format!("[Cyberspace Mapping] 不要扫描申请未通过（{}）", payload.id),
+            "不要扫描申请未通过审核",
+            "已拒绝",
+            "您的不要扫描申请未通过管理员审核，相关目标未被加入排除名单。",
+        ),
+    };
+
+    let ip_list = if payload.ip_targets.is_empty() {
+        "无".to_owned()
+    } else {
+        payload.ip_targets.join(", ")
+    };
+    let domain_list = if payload.domain_targets.is_empty() {
+        "无".to_owned()
+    } else {
+        payload.domain_targets.join(", ")
+    };
+
+    let mut plain = format!(
+        "{heading}\n\n{summary}\n\n申请编号：{}\n申请标题：{}\n当前状态：{status_text}\nIP / CIDR：{ip_list}\n域名：{domain_list}\n",
+        payload.id, payload.title
+    );
+    if let Some(note) = payload.review_note.as_deref() {
+        plain.push_str(&format!("审核备注：{note}\n"));
+    }
+    plain.push_str("\n此邮件由 Cyberspace Mapping 系统自动发送，请勿直接回复。\n");
+
+    let note_html = match payload.review_note.as_deref() {
+        Some(note) => format!(
+            "<tr><td style=\"padding:6px 12px 6px 0;color:#666;white-space:nowrap;\">审核备注</td><td style=\"padding:6px 0;\">{}</td></tr>",
+            escape_html(note)
+        ),
+        None => String::new(),
+    };
+
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><body style=\"font-family:system-ui,-apple-system,sans-serif;background:#f8f9fa;padding:24px;color:#18181b;\">\
+         <div style=\"max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e4e4e7;border-radius:10px;padding:24px;\">\
+         <h2 style=\"margin:0 0 12px;font-size:18px;\">{heading}</h2>\
+         <p style=\"margin:0 0 16px;font-size:14px;line-height:1.6;color:#3f3f46;\">{summary}</p>\
+         <table style=\"width:100%;border-collapse:collapse;font-size:14px;\">\
+         <tr><td style=\"padding:6px 12px 6px 0;color:#666;white-space:nowrap;\">申请编号</td><td style=\"padding:6px 0;font-family:monospace;\">{}</td></tr>\
+         <tr><td style=\"padding:6px 12px 6px 0;color:#666;white-space:nowrap;\">申请标题</td><td style=\"padding:6px 0;\">{}</td></tr>\
+         <tr><td style=\"padding:6px 12px 6px 0;color:#666;white-space:nowrap;\">当前状态</td><td style=\"padding:6px 0;font-weight:600;\">{status_text}</td></tr>\
+         <tr><td style=\"padding:6px 12px 6px 0;color:#666;white-space:nowrap;\">IP / CIDR</td><td style=\"padding:6px 0;font-family:monospace;\">{}</td></tr>\
+         <tr><td style=\"padding:6px 12px 6px 0;color:#666;white-space:nowrap;\">域名</td><td style=\"padding:6px 0;font-family:monospace;\">{}</td></tr>\
+         {note_html}\
+         </table>\
+         <p style=\"margin:20px 0 0;font-size:12px;color:#71717a;\">此邮件由 Cyberspace Mapping 系统自动发送，请勿直接回复。</p>\
+         </div></body></html>",
+        payload.id,
+        escape_html(&payload.title),
+        escape_html(&ip_list),
+        escape_html(&domain_list),
+    );
+
+    (subject, plain, html)
+}
+
+async fn resolve_email_transport(
+    pool: &Pool,
+    encryption_key: &str,
+) -> Result<(EmailConfig, u16), String> {
+    if let Some(transport) = crate::notification::email_transport(pool, encryption_key)
+        .await
+        .map_err(|_| "邮件渠道传输配置无法读取".to_owned())?
+    {
+        return Ok(transport);
+    }
+
+    let settings = get_mail_settings_from_database(pool)
+        .await
+        .map_err(|error_value| error_value.to_string())?;
+    if settings.smtp_host.trim().is_empty() || settings.sender.trim().is_empty() {
+        return Err("尚未配置 SMTP 邮件服务器".to_owned());
+    }
+    let sender_key = get_mail_sender_key_from_database(pool, encryption_key)
+        .await
+        .map_err(|error_value| error_value.to_string())?
+        .ok_or_else(|| "尚未配置发件邮箱密钥".to_owned())?;
+    Ok((
+        EmailConfig {
+            proxy: Default::default(),
+            host: settings.smtp_host,
+            account_username: settings.sender,
+            account_password: sender_key,
+        },
+        settings.smtp_port,
+    ))
+}
+
+async fn send_status_email_now(
+    pool: &Pool,
+    encryption_key: &str,
+    network_proxy: &GlobalProxyState,
+    payload: &EmailNotificationPayload,
+) -> Result<(), String> {
+    let (email_config, port) = resolve_email_transport(pool, encryption_key).await?;
+    let proxy = network_proxy
+        .resolve(&email_config.proxy)
+        .await
+        .map_err(|_| "邮件代理配置无法读取".to_owned())?;
+    let email_config = EmailConfig {
+        proxy,
+        ..email_config
+    };
+
+    let (subject, plain, html) = build_email_content(payload);
+    let from_address = email_config
+        .account_username
+        .parse()
+        .map_err(|_| "发件邮箱地址格式无效".to_owned())?;
+    let to_address = payload
+        .contact_email
+        .parse()
+        .map_err(|_| "收件邮箱地址格式无效".to_owned())?;
+    let message = Message::builder()
+        .from(Mailbox::new(
+            Some("Cyberspace Mapping".to_owned()),
+            from_address,
+        ))
+        .to(Mailbox::new(None, to_address))
+        .subject(subject)
+        .multipart(MultiPart::alternative_plain_html(plain, html))
+        .map_err(|error_value| error_value.to_string())?;
+
+    try_send_email(&email_config, port, message, MailRetryPolicy::Background)
+        .await
+        .map_err(|error_value| error_value.to_string())?;
+    Ok(())
+}
+
+fn spawn_status_email_if_enabled(
+    auto_send_email: bool,
+    pool: Pool,
+    encryption_key: String,
+    network_proxy: GlobalProxyState,
+    payload: EmailNotificationPayload,
+) {
+    if !auto_send_email {
+        return;
+    }
+    actix_web::rt::spawn(async move {
+        let request_id_value = payload.id;
+        let kind = payload.kind;
+        match send_status_email_now(&pool, &encryption_key, &network_proxy, &payload).await {
+            Ok(()) => {
+                info!(
+                    event = "DoNotScanEmailSent",
+                    request_id = %request_id_value,
+                    notification_kind = ?kind,
+                    "sent Do Not Scan notification email"
+                );
+            }
+            Err(error_value) => {
+                warn!(
+                    event = "DoNotScanEmailSendFailed",
+                    request_id = %request_id_value,
+                    notification_kind = ?kind,
+                    error = %error_value,
+                    "failed to send Do Not Scan notification email"
+                );
+            }
+        }
+    });
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name,
+        "cookie"
+            | "set-cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "x-csrf-token"
+            | "x-api-key"
+    )
+}
+
+fn capture_request_headers(req: &HttpRequest) -> serde_json::Value {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in req.headers() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_sensitive_header(&lower) {
+            continue;
+        }
+        if !map.contains_key(&lower) && map.len() >= MAX_CAPTURED_HEADERS {
+            continue;
+        }
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        let sanitized: String = raw
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(MAX_CAPTURED_HEADER_VALUE_CHARS)
+            .collect();
+        let trimmed = sanitized.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        map.entry(lower)
+            .and_modify(|existing| {
+                let remaining = MAX_CAPTURED_HEADER_VALUE_CHARS
+                    .saturating_sub(existing.chars().count().saturating_add(2));
+                if remaining > 0 {
+                    existing.push_str(", ");
+                    existing.extend(trimmed.chars().take(remaining));
+                }
+            })
+            .or_insert_with(|| trimmed.to_owned());
+    }
+    serde_json::Value::Object(
+        map.into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect(),
+    )
+}
+
 fn row_to_record(row: &Row) -> DoNotScanRequestRecord {
+    let user_agent: Option<String> = row.get("user_agent");
+    let client_device = row
+        .get::<_, Option<serde_json::Value>>("client_device")
+        .and_then(|value| serde_json::from_value::<ClientDevice>(value).ok())
+        .or_else(|| {
+            user_agent
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| parse_from_user_agent(Some(value)))
+        });
     DoNotScanRequestRecord {
         id: row.get("id"),
         title: row.get("title"),
@@ -352,6 +720,9 @@ fn row_to_record(row: &Row) -> DoNotScanRequestRecord {
         source_ip: row
             .get::<_, Option<IpAddr>>("source_ip")
             .map(|ip| ip.to_string()),
+        user_agent,
+        client_device,
+        request_headers: row.get("request_headers"),
         request_id: row.get("request_id"),
         reviewed_by_user_id: row.get("reviewed_by_user_id"),
         reviewed_by_username: row.get("reviewed_by_username"),
@@ -364,11 +735,180 @@ fn row_to_record(row: &Row) -> DoNotScanRequestRecord {
     }
 }
 
+fn row_to_public_record(row: &Row) -> PublicDoNotScanRequestRecord {
+    PublicDoNotScanRequestRecord {
+        id: row.get("id"),
+        title: row.get("title"),
+        ip_targets: row.get("ip_targets"),
+        domain_targets: row.get("domain_targets"),
+        contact_email: row.get("contact_email"),
+        user_type: row.get("user_type"),
+        status: row.get("status"),
+        review_note: row.get("review_note"),
+        reviewed_at: row.get("reviewed_at"),
+        applied_cidrs: row.get("applied_cidrs"),
+        applied_domains: row.get("applied_domains"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+async fn public_status(
+    req: HttpRequest,
+    runtime_settings: web::Data<RuntimeSettings>,
+) -> HttpResponse {
+    let settings = runtime_settings.do_not_scan.get().await.value;
+    let mut response = HttpResponse::Ok();
+    response.insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"));
+    if req.method() == Method::HEAD {
+        response.finish()
+    } else {
+        response.json(json!({
+            "success": true,
+            "data": {
+                "enabled": settings.enabled,
+            }
+        }))
+    }
+}
+
+async fn get_settings(
+    user: UserBaseI,
+    pool: web::Data<Pool>,
+    server_config: web::Data<ServerConfig>,
+    runtime_settings: web::Data<RuntimeSettings>,
+) -> HttpResponse {
+    if user.role != ADMIN {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "message": "仅管理员可以查看不要扫描配置",
+        }));
+    }
+
+    let snapshot = runtime_settings.do_not_scan.get().await;
+    let mail_configured = resolve_email_transport(pool.get_ref(), &server_config.encrypt_key)
+        .await
+        .is_ok();
+
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": {
+            "enabled": snapshot.value.enabled,
+            "auto_send_email": snapshot.value.auto_send_email,
+            "revision": snapshot.revision,
+            "mail_configured": mail_configured,
+        }
+    }))
+}
+
+async fn update_settings(
+    req: HttpRequest,
+    user: UserBaseI,
+    pool: web::Data<Pool>,
+    server_config: web::Data<ServerConfig>,
+    runtime_settings: web::Data<RuntimeSettings>,
+    payload: web::Json<UpdateDoNotScanSettingsRequest>,
+) -> HttpResponse {
+    if user.role != ADMIN {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "message": "仅管理员可以修改不要扫描配置",
+        }));
+    }
+
+    let previous = runtime_settings.do_not_scan.get().await;
+    let next = DoNotScanSettings {
+        enabled: payload.enabled,
+        auto_send_email: payload.auto_send_email,
+    };
+
+    let revision = match persist(
+        pool.get_ref(),
+        NAMESPACE,
+        payload.expected_revision,
+        &next,
+        "管理员更新不要扫描功能配置",
+        user.id,
+    )
+    .await
+    {
+        Ok(revision) => revision,
+        Err(PersistError::Conflict) => {
+            return HttpResponse::Conflict().json(json!({
+                "success": false,
+                "message": "不要扫描配置已被其他管理员修改，请刷新后重试",
+            }));
+        }
+        Err(PersistError::Other(message)) => {
+            error!(
+                event = "DoNotScanSettingsPersistError",
+                error = %message,
+                "failed to persist do_not_scan settings"
+            );
+            return HttpResponse::InternalServerError().json(json!({
+                "success": false,
+                "message": "保存不要扫描配置失败",
+            }));
+        }
+    };
+
+    runtime_settings
+        .do_not_scan
+        .replace(next.clone(), revision)
+        .await;
+
+    let mut audit_event = AuditEvent::user(
+        "do_not_scan",
+        "do_not_scan.settings_update",
+        "success",
+        &user,
+    );
+    audit_event.resource_type = Some("runtime_configuration".to_owned());
+    audit_event.resource_id = Some(NAMESPACE.to_owned());
+    audit_event.response_status = Some(200);
+    audit_event.changes = Some(json!({
+        "before": previous.value,
+        "after": next,
+    }));
+    write_standalone(
+        pool.get_ref(),
+        &AuditContext::from_request(&req),
+        &audit_event,
+    )
+    .await;
+
+    let mail_configured = resolve_email_transport(pool.get_ref(), &server_config.encrypt_key)
+        .await
+        .is_ok();
+
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": {
+            "enabled": next.enabled,
+            "auto_send_email": next.auto_send_email,
+            "revision": revision,
+            "mail_configured": mail_configured,
+        }
+    }))
+}
+
 async fn submit_request(
     req: HttpRequest,
     pool: web::Data<Pool>,
+    runtime_settings: web::Data<RuntimeSettings>,
+    server_config: web::Data<ServerConfig>,
+    network_proxy: web::Data<GlobalProxyState>,
     payload: web::Json<SubmitDoNotScanRequest>,
 ) -> HttpResponse {
+    let settings = runtime_settings.do_not_scan.get().await.value;
+    if !settings.enabled {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "code": "do_not_scan_disabled",
+            "message": "管理员已关闭不要扫描申请功能",
+        }));
+    }
+
     let client_ip = request_ip(&req);
 
     if req
@@ -424,6 +964,8 @@ async fn submit_request(
         .get(actix_web::http::header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.chars().take(512).collect::<String>());
+    let client_device = serde_json::to_value(parse_from_request(&req)).ok();
+    let request_headers = capture_request_headers(&req);
 
     let client = match pool.get().await {
         Ok(client) => client,
@@ -443,8 +985,8 @@ async fn submit_request(
     let row = match client
         .query_one(
             "INSERT INTO do_not_scan_request \
-             (id, title, ip_targets, domain_targets, contact_email, user_type, status, source_ip, user_agent, request_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9) \
+             (id, title, ip_targets, domain_targets, contact_email, user_type, status, source_ip, user_agent, client_device, request_headers, request_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11) \
              RETURNING id, status, created_at;",
             &[
                 &id,
@@ -455,6 +997,8 @@ async fn submit_request(
                 &validated.user_type,
                 &client_ip,
                 &user_agent,
+                &client_device,
+                &request_headers,
                 &req_id,
             ],
         )
@@ -491,6 +1035,22 @@ async fn submit_request(
     )
     .await;
 
+    spawn_status_email_if_enabled(
+        settings.auto_send_email,
+        pool.get_ref().clone(),
+        server_config.encrypt_key.clone(),
+        network_proxy.get_ref().clone(),
+        EmailNotificationPayload {
+            kind: EmailNotificationKind::Submitted,
+            id,
+            title: validated.title.clone(),
+            contact_email: validated.contact_email.clone(),
+            ip_targets: validated.ip_targets.clone(),
+            domain_targets: validated.domain_targets.clone(),
+            review_note: None,
+        },
+    );
+
     let created_at: DateTime<Utc> = row.get("created_at");
     HttpResponse::Created().json(json!({
         "success": true,
@@ -501,6 +1061,93 @@ async fn submit_request(
             "domain_targets": validated.domain_targets,
             "created_at": created_at,
         }
+    }))
+}
+
+async fn query_request(
+    pool: web::Data<Pool>,
+    runtime_settings: web::Data<RuntimeSettings>,
+    payload: web::Json<QueryDoNotScanRequest>,
+) -> HttpResponse {
+    let settings = runtime_settings.do_not_scan.get().await.value;
+    if !settings.enabled {
+        return HttpResponse::Forbidden().json(json!({
+            "success": false,
+            "code": "do_not_scan_disabled",
+            "message": "管理员已关闭不要扫描功能",
+        }));
+    }
+
+    let id = match Uuid::parse_str(payload.id.trim()) {
+        Ok(id) => id,
+        Err(_) => {
+            return HttpResponse::BadRequest().json(json!({
+                "success": false,
+                "code": "invalid_request_id",
+                "message": "申请编号格式无效",
+            }));
+        }
+    };
+    let contact_email = match validate_contact_email(&payload.contact_email) {
+        Ok(email) => email,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({
+                "success": false,
+                "code": "invalid_contact_email",
+                "message": message,
+            }));
+        }
+    };
+
+    let client = match pool.get().await {
+        Ok(client) => client,
+        Err(error_value) => {
+            error!(
+                event = "DoNotScanQueryPoolError",
+                error = %error_value,
+                "failed to acquire database connection for do_not_scan query"
+            );
+            return HttpResponse::ServiceUnavailable().json(json!({
+                "success": false,
+                "message": "服务暂时不可用，请稍后重试",
+            }));
+        }
+    };
+
+    let row = match client
+        .query_opt(
+            "SELECT id, title, ip_targets, domain_targets, contact_email, user_type, status, \
+                    review_note, reviewed_at, applied_cidrs, applied_domains, created_at, updated_at \
+             FROM do_not_scan_request \
+             WHERE id = $1 AND LOWER(contact_email) = LOWER($2);",
+            &[&id, &contact_email],
+        )
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return HttpResponse::NotFound().json(json!({
+                "success": false,
+                "code": "do_not_scan_request_not_found",
+                "message": "未找到匹配的不要扫描申请，请核对申请编号与联系邮箱",
+            }));
+        }
+        Err(error_value) => {
+            error!(
+                event = "DoNotScanQueryError",
+                error = %error_value,
+                "failed to query do_not_scan_request"
+            );
+            return HttpResponse::InternalServerError().json(json!({
+                "success": false,
+                "message": "查询申请失败，请稍后重试",
+            }));
+        }
+    };
+
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": row_to_public_record(&row),
     }))
 }
 
@@ -628,7 +1275,8 @@ async fn list_requests(
     let rows = match client
         .query(
             "SELECT id, title, ip_targets, domain_targets, contact_email, user_type, status, \
-                    source_ip, request_id, reviewed_by_user_id, reviewed_by_username, review_note, \
+                    source_ip, user_agent, client_device, request_headers, request_id, \
+                    reviewed_by_user_id, reviewed_by_username, review_note, \
                     reviewed_at, applied_cidrs, applied_domains, created_at, updated_at \
              FROM do_not_scan_request \
              WHERE ($1::TEXT IS NULL OR status = $1) \
@@ -671,11 +1319,14 @@ async fn list_requests(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn approve_request(
     req: HttpRequest,
     user: UserBaseI,
     pool: web::Data<Pool>,
     runtime_settings: web::Data<RuntimeSettings>,
+    server_config: web::Data<ServerConfig>,
+    network_proxy: web::Data<GlobalProxyState>,
     path: web::Path<Uuid>,
     payload: Option<web::Json<ReviewDecisionRequest>>,
 ) -> HttpResponse {
@@ -735,7 +1386,8 @@ async fn approve_request(
     let row = match tx
         .query_opt(
             "SELECT id, title, ip_targets, domain_targets, contact_email, user_type, status, \
-                    source_ip, request_id, reviewed_by_user_id, reviewed_by_username, review_note, \
+                    source_ip, user_agent, client_device, request_headers, request_id, \
+                    reviewed_by_user_id, reviewed_by_username, review_note, \
                     reviewed_at, applied_cidrs, applied_domains, created_at, updated_at \
              FROM do_not_scan_request WHERE id = $1 FOR UPDATE;",
             &[&target_id],
@@ -772,6 +1424,7 @@ async fn approve_request(
     }
 
     let title: String = row.get("title");
+    let contact_email: String = row.get("contact_email");
     let ip_targets: Vec<String> = row.get("ip_targets");
     let domain_targets: Vec<String> = row.get("domain_targets");
 
@@ -1052,7 +1705,8 @@ async fn approve_request(
                  updated_at = NOW() \
              WHERE id = $1 \
              RETURNING id, title, ip_targets, domain_targets, contact_email, user_type, status, \
-                       source_ip, request_id, reviewed_by_user_id, reviewed_by_username, review_note, \
+                       source_ip, user_agent, client_device, request_headers, request_id, \
+                       reviewed_by_user_id, reviewed_by_username, review_note, \
                        reviewed_at, applied_cidrs, applied_domains, created_at, updated_at;",
             &[
                 &target_id,
@@ -1128,16 +1782,42 @@ async fn approve_request(
             .await;
     }
 
+    let auto_send_email = runtime_settings
+        .do_not_scan
+        .get()
+        .await
+        .value
+        .auto_send_email;
+    spawn_status_email_if_enabled(
+        auto_send_email,
+        pool.get_ref().clone(),
+        server_config.encrypt_key.clone(),
+        network_proxy.get_ref().clone(),
+        EmailNotificationPayload {
+            kind: EmailNotificationKind::Approved,
+            id: target_id,
+            title,
+            contact_email,
+            ip_targets,
+            domain_targets,
+            review_note,
+        },
+    );
+
     HttpResponse::Ok().json(json!({
         "success": true,
         "data": row_to_record(&updated_row),
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reject_request(
     req: HttpRequest,
     user: UserBaseI,
     pool: web::Data<Pool>,
+    runtime_settings: web::Data<RuntimeSettings>,
+    server_config: web::Data<ServerConfig>,
+    network_proxy: web::Data<GlobalProxyState>,
     path: web::Path<Uuid>,
     payload: Option<web::Json<ReviewDecisionRequest>>,
 ) -> HttpResponse {
@@ -1196,7 +1876,8 @@ async fn reject_request(
 
     let row = match tx
         .query_opt(
-            "SELECT status, title FROM do_not_scan_request WHERE id = $1 FOR UPDATE;",
+            "SELECT status, title, contact_email, ip_targets, domain_targets \
+             FROM do_not_scan_request WHERE id = $1 FOR UPDATE;",
             &[&target_id],
         )
         .await
@@ -1223,6 +1904,9 @@ async fn reject_request(
 
     let current_status: String = row.get("status");
     let title: String = row.get("title");
+    let contact_email: String = row.get("contact_email");
+    let ip_targets: Vec<String> = row.get("ip_targets");
+    let domain_targets: Vec<String> = row.get("domain_targets");
     if current_status != "pending" {
         return HttpResponse::Conflict().json(json!({
             "success": false,
@@ -1242,7 +1926,8 @@ async fn reject_request(
                  updated_at = NOW() \
              WHERE id = $1 \
              RETURNING id, title, ip_targets, domain_targets, contact_email, user_type, status, \
-                       source_ip, request_id, reviewed_by_user_id, reviewed_by_username, review_note, \
+                       source_ip, user_agent, client_device, request_headers, request_id, \
+                       reviewed_by_user_id, reviewed_by_username, review_note, \
                        reviewed_at, applied_cidrs, applied_domains, created_at, updated_at;",
             &[&target_id, &user.id, &user.username, &review_note],
         )
@@ -1295,6 +1980,28 @@ async fn reject_request(
             "message": "提交审核结果失败",
         }));
     }
+
+    let auto_send_email = runtime_settings
+        .do_not_scan
+        .get()
+        .await
+        .value
+        .auto_send_email;
+    spawn_status_email_if_enabled(
+        auto_send_email,
+        pool.get_ref().clone(),
+        server_config.encrypt_key.clone(),
+        network_proxy.get_ref().clone(),
+        EmailNotificationPayload {
+            kind: EmailNotificationKind::Rejected,
+            id: target_id,
+            title,
+            contact_email,
+            ip_targets,
+            domain_targets,
+            review_note,
+        },
+    );
 
     HttpResponse::Ok().json(json!({
         "success": true,
@@ -1420,5 +2127,70 @@ mod tests {
         )
         .expect("merge domains succeeds");
         assert_eq!(merged, vec!["*.example.com", "example.com"]);
+    }
+
+    #[test]
+    fn public_request_allowlist_covers_status_submit_and_query_only() {
+        assert!(is_public_request(&Method::GET, PUBLIC_STATUS_PATH));
+        assert!(is_public_request(&Method::HEAD, PUBLIC_STATUS_PATH));
+        assert!(is_public_request(&Method::POST, PUBLIC_SUBMIT_PATH));
+        assert!(is_public_request(&Method::POST, PUBLIC_QUERY_PATH));
+
+        assert!(!is_public_request(&Method::GET, PUBLIC_SUBMIT_PATH));
+        assert!(!is_public_request(&Method::GET, PUBLIC_QUERY_PATH));
+        assert!(!is_public_request(&Method::POST, PUBLIC_STATUS_PATH));
+        assert!(!is_public_request(
+            &Method::GET,
+            "/api/admin/do-not-scan/requests"
+        ));
+        assert!(!is_public_request(
+            &Method::PUT,
+            "/api/admin/do-not-scan/settings"
+        ));
+    }
+
+    #[test]
+    fn email_content_escapes_html_and_includes_request_details() {
+        let id = Uuid::nil();
+        let (subject, plain, html) = build_email_content(&EmailNotificationPayload {
+            kind: EmailNotificationKind::Approved,
+            id,
+            title: "<script>alert(1)</script> 排除".to_owned(),
+            contact_email: "ops@example.com".to_owned(),
+            ip_targets: vec!["192.0.2.0/24".to_owned()],
+            domain_targets: vec!["example.com".to_owned()],
+            review_note: Some("已通过 <ok>".to_owned()),
+        });
+        assert!(subject.contains(&id.to_string()));
+        assert!(plain.contains("192.0.2.0/24"));
+        assert!(plain.contains("example.com"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&lt;ok&gt;"));
+    }
+
+    #[test]
+    fn capture_request_headers_strips_sensitive_headers_and_keeps_safe_metadata() {
+        let req = actix_web::test::TestRequest::post()
+            .uri(PUBLIC_SUBMIT_PATH)
+            .insert_header(("User-Agent", "Mozilla/5.0 TestBrowser/1.0"))
+            .insert_header(("Accept-Language", "zh-CN,zh;q=0.9"))
+            .insert_header(("Cookie", "session=secret-session"))
+            .insert_header(("Authorization", "Bearer top-secret"))
+            .insert_header(("X-CSRF-Token", "csrf-secret"))
+            .to_http_request();
+        let captured = capture_request_headers(&req);
+        let obj = captured.as_object().expect("headers json object");
+        assert_eq!(
+            obj.get("user-agent").and_then(|v| v.as_str()),
+            Some("Mozilla/5.0 TestBrowser/1.0")
+        );
+        assert_eq!(
+            obj.get("accept-language").and_then(|v| v.as_str()),
+            Some("zh-CN,zh;q=0.9")
+        );
+        assert!(!obj.contains_key("cookie"));
+        assert!(!obj.contains_key("authorization"));
+        assert!(!obj.contains_key("x-csrf-token"));
     }
 }
