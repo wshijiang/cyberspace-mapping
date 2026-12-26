@@ -284,8 +284,9 @@ pub(crate) async fn search_values(
         }
         _ => {}
     }
+    let role = search_scope_role(&req, &user);
     let mut suggestions = elasticsearch
-        .suggest_search_values(search_scope_role(&req, &user), user.id, query.field)
+        .suggest_search_values(role, user.id, query.field)
         .await;
     if let Some(data) = generation_data
         && let Some(raw_q) = query.q.as_deref().map(str::trim)
@@ -298,7 +299,12 @@ pub(crate) async fn search_values(
         if let Ok(Ok(page)) =
             tokio::task::spawn_blocking(move || snapshot.search_asns(&search, 24, 0)).await
         {
+            let candidate_asns: Vec<u32> = page.items.iter().map(|item| item.asn).collect();
+            let observed_asns = elasticsearch
+                .filter_observed_asns(role, user.id, &candidate_asns)
+                .await;
             for item in page.items {
+                let is_observed = observed_asns.contains(&item.asn);
                 let asn = item.asn.to_string();
                 let name = item.name.trim();
                 match query.field.field() {
@@ -309,15 +315,28 @@ pub(crate) async fn search_values(
                                 .entry(asn.clone())
                                 .or_insert_with(|| name.to_owned());
                         }
-                        suggestions.fallback_values.push(asn);
+                        if is_observed {
+                            if !suggestions.values.contains(&asn) {
+                                suggestions.values.push(asn);
+                            }
+                        } else {
+                            suggestions.fallback_values.push(asn);
+                        }
                     }
                     Field::Org => {
                         if !name.is_empty() {
+                            let org = name.to_owned();
                             suggestions
                                 .labels
-                                .entry(name.to_owned())
+                                .entry(org.clone())
                                 .or_insert_with(|| format!("AS{asn}"));
-                            suggestions.fallback_values.push(name.to_owned());
+                            if is_observed {
+                                if !suggestions.values.contains(&org) {
+                                    suggestions.values.push(org);
+                                }
+                            } else {
+                                suggestions.fallback_values.push(org);
+                            }
                         }
                     }
                     _ => {}

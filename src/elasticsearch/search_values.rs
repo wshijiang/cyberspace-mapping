@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -238,6 +238,32 @@ impl ElasticsearchService {
             .await
     }
 
+    pub(crate) async fn filter_observed_asns(
+        &self,
+        role: i32,
+        user_id: i32,
+        candidates: &[u32],
+    ) -> HashSet<u32> {
+        if !self.can_read() || candidates.is_empty() {
+            return HashSet::new();
+        }
+        let (scope_type, scope_id) = asset_search_scope(role, user_id);
+        let body = observed_asns_body(scope_type, scope_id, candidates);
+        let index = &self.inner.config.current_endpoint_index;
+        let Ok(response) = self
+            .send_json_request(
+                ElasticsearchOperation::SearchValues,
+                Method::POST,
+                &format!("{index}/_search?allow_partial_search_results=false"),
+                |request| request.timeout(REQUEST_TIMEOUT).json(&body),
+            )
+            .await
+        else {
+            return HashSet::new();
+        };
+        parse_observed_asns(&response)
+    }
+
     async fn fetch_search_values(&self, key: CacheKey) -> Result<CachedSearchValues, String> {
         if !self.can_read() {
             return Err("Elasticsearch 搜索读路径尚未就绪".to_owned());
@@ -255,6 +281,31 @@ impl ElasticsearchService {
         validate_scan_search_response(&response)?;
         parse_search_values(key.2, &response)
     }
+}
+
+fn observed_asns_body(scope_type: &str, scope_id: i32, candidates: &[u32]) -> Value {
+    let numbers: Vec<u32> = candidates.iter().copied().take(VALUE_LIMIT).collect();
+    json!({
+        "size": 0,
+        "track_total_hits": false,
+        "timeout": "250ms",
+        "query": {"bool": {"filter": [
+            {"term": {"scope_type": scope_type}},
+            {"term": {"scope_id": scope_id}},
+            {"terms": {"asn_number": numbers}}
+        ]}},
+        "aggs": {"observed": {"terms": {"field": "asn_number", "size": VALUE_LIMIT}}}
+    })
+}
+
+fn parse_observed_asns(response: &Value) -> HashSet<u32> {
+    response
+        .pointer("/aggregations/observed/buckets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| bucket["key"].as_u64().and_then(|n| u32::try_from(n).ok()))
+        .collect()
 }
 
 fn search_values_meta_field(field: Field) -> Option<&'static str> {
@@ -492,6 +543,18 @@ mod tests {
                 .map(String::as_str),
             Some("AS13335")
         );
+
+        let obs_body = observed_asns_body("global", 0, &[12380, 12389]);
+        assert_eq!(
+            obs_body["query"]["bool"]["filter"][2],
+            json!({"terms": {"asn_number": [12380, 12389]}})
+        );
+        let obs_resp = json!({"aggregations":{"observed":{"buckets":[
+            {"key": 12389, "doc_count": 42}
+        ]}}});
+        let obs_set = parse_observed_asns(&obs_resp);
+        assert!(obs_set.contains(&12389));
+        assert!(!obs_set.contains(&12380));
     }
 
     #[tokio::test]
