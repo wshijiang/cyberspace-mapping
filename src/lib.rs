@@ -23,6 +23,7 @@ pub mod db;
 pub mod dns;
 pub mod dns_follow_up;
 pub mod dns_resolvers;
+pub mod do_not_scan;
 pub mod domain_discovery;
 pub mod domain_probe;
 pub mod domain_scope;

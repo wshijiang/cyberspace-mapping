@@ -116,6 +116,7 @@ where
         let public = path == "/api/login"
             || frontend_config_request
             || scanner_api_request
+            || crate::do_not_scan::is_public_request(req.method(), &path)
             || crate::sso::browser::public_request(req.method(), &path)
             || crate::sso::scim::is_request(&path)
             || crate::human_verification::is_public_request(req.method(), &path)

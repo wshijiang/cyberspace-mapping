@@ -4,6 +4,7 @@ use actix_web::web;
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     crate::error_page::configure(cfg);
+    crate::do_not_scan::configure(cfg);
     crate::config_groups::configure(cfg);
     crate::realtime::configure(cfg);
     crate::readiness::configure(cfg);

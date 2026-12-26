@@ -148,13 +148,20 @@ fn policy_for_path(path: &str) -> Option<RateLimitPolicy> {
         });
     }
     match path {
-        crate::human_verification::CONFIG_PATH | "/login" | "/login.html" => {
-            Some(RateLimitPolicy {
-                max_requests: 60,
-                window: Duration::from_secs(60),
-                message: "验证配置请求过于频繁，请稍后再试",
-            })
-        }
+        crate::human_verification::CONFIG_PATH
+        | "/login"
+        | "/login.html"
+        | "/do-not-scan"
+        | "/do-not-scan.html" => Some(RateLimitPolicy {
+            max_requests: 60,
+            window: Duration::from_secs(60),
+            message: "验证配置请求过于频繁，请稍后再试",
+        }),
+        crate::do_not_scan::PUBLIC_SUBMIT_PATH => Some(RateLimitPolicy {
+            max_requests: 10,
+            window: Duration::from_secs(60),
+            message: "排除扫描申请过于频繁，请稍后再试",
+        }),
         crate::web_analytics::PUBLIC_CONFIG_PATH => Some(RateLimitPolicy {
             max_requests: 120,
             window: Duration::from_secs(60),

@@ -45,6 +45,7 @@ const SPA_ROUTES: &[&str] = &[
     "/setting",
     "/setting/maintenance",
     "/setting/scan",
+    "/setting/do-not-scan",
     "/setting/product-rules",
     "/setting/cdn",
     "/setting/runtime",
@@ -85,7 +86,13 @@ const SPA_PARAMETER_ROUTES: &[&str] = &[
     "/admin/users/{user_id}",
 ];
 
-const REQUIRED_FRONTEND_FILES: &[&str] = &["index.html", "login.html", "search.html", "asset.html"];
+const REQUIRED_FRONTEND_FILES: &[&str] = &[
+    "index.html",
+    "login.html",
+    "search.html",
+    "asset.html",
+    "do-not-scan.html",
+];
 const FRONTEND_STATIC_DIRECTORIES: &[(&str, &str)] = &[("/assets", "assets"), ("/maps", "maps")];
 
 #[derive(Clone, Debug)]
@@ -202,6 +209,16 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route(web::head().to(login_page)),
     )
     .service(
+        web::resource("/do-not-scan")
+            .route(web::get().to(do_not_scan_page))
+            .route(web::head().to(do_not_scan_page)),
+    )
+    .service(
+        web::resource("/do-not-scan.html")
+            .route(web::get().to(do_not_scan_page))
+            .route(web::head().to(do_not_scan_page)),
+    )
+    .service(
         web::resource("/search.html")
             .route(web::get().to(search_page))
             .route(web::head().to(search_page)),
@@ -280,7 +297,12 @@ pub fn is_frontend_resource_path(path: &str) -> bool {
     is_protected_frontend_path(path)
         || matches!(
             path,
-            "/login" | "/login.html" | "/favicon.ico" | "/runtime-config.json"
+            "/login"
+                | "/login.html"
+                | "/do-not-scan"
+                | "/do-not-scan.html"
+                | "/favicon.ico"
+                | "/runtime-config.json"
         )
         || FRONTEND_STATIC_DIRECTORIES.iter().any(|(route, _)| {
             path.strip_prefix(route)
@@ -331,6 +353,20 @@ async fn login_page(
         return Ok(error.response(&req));
     }
     html_response(&req, &assets, "login.html").await
+}
+
+async fn do_not_scan_page(
+    req: HttpRequest,
+    assets: web::Data<FrontendAssets>,
+) -> actix_web::Result<HttpResponse> {
+    if req
+        .app_data::<web::Data<crate::human_verification::settings::ManagedVerification>>()
+        .is_some()
+        && let Err(error) = crate::human_verification::for_request(&req).await
+    {
+        return Ok(error.response(&req));
+    }
+    html_response(&req, &assets, "do-not-scan.html").await
 }
 
 async fn search_page(
@@ -425,6 +461,11 @@ mod tests {
             .expect("write search fixture");
         fs::write(directory.join("asset.html"), "<main>asset entry</main>")
             .expect("write asset fixture");
+        fs::write(
+            directory.join("do-not-scan.html"),
+            "<main>do not scan entry</main>",
+        )
+        .expect("write do-not-scan fixture");
         fs::write(directory.join("assets/app.js"), "export default true")
             .expect("write asset fixture");
         fs::write(
