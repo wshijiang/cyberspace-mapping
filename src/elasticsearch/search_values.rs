@@ -39,6 +39,7 @@ impl TryFrom<String> for SearchValueField {
         match Field::parse_canonical(&value) {
             Some(
                 field @ (Field::Asn
+                | Field::Org
                 | Field::Country
                 | Field::Protocol
                 | Field::Service
@@ -70,14 +71,22 @@ impl TryFrom<String> for SearchValueField {
 type CacheKey = (&'static str, i32, SearchValueField);
 type PendingRefresh = watch::Receiver<Option<SearchValueSuggestions>>;
 
+#[derive(Clone, Debug, Default)]
+struct CachedSearchValues {
+    values: Vec<String>,
+    labels: HashMap<String, String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SearchValueSuggestions {
     values: Vec<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    labels: HashMap<String, String>,
     retry_after_ms: u64,
 }
 
 struct CacheEntry {
-    values: Option<(Instant, Vec<String>)>,
+    values: Option<(Instant, CachedSearchValues)>,
     refresh: Option<PendingRefresh>,
     next_refresh: Instant,
     last_used: Instant,
@@ -94,15 +103,16 @@ impl CacheEntry {
     }
 
     fn reply(&self, now: Instant) -> SearchValueSuggestions {
-        let values = self
+        let cached = self
             .values
             .as_ref()
             .filter(|(refreshed, _)| now.duration_since(*refreshed) < MAX_STALE_AGE)
-            .map(|(_, values)| values.clone())
+            .map(|(_, cached)| cached.clone())
             .unwrap_or_default();
         let retry_after_ms = self.next_refresh.saturating_duration_since(now).as_millis() as u64;
         SearchValueSuggestions {
-            values,
+            values: cached.values,
+            labels: cached.labels,
             retry_after_ms,
         }
     }
@@ -130,7 +140,7 @@ impl SearchValueCache {
     async fn get<F, Fut>(self: &Arc<Self>, key: CacheKey, load: F) -> SearchValueSuggestions
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Vec<String>, String>> + Send + 'static,
+        Fut: Future<Output = Result<CachedSearchValues, String>> + Send + 'static,
     {
         let mut entries = self.entries.lock().await;
         let now = Instant::now();
@@ -145,6 +155,7 @@ impl SearchValueCache {
             } else {
                 return SearchValueSuggestions {
                     values: Vec::new(),
+                    labels: HashMap::new(),
                     retry_after_ms: RETRY_INTERVAL.as_millis() as u64,
                 };
             }
@@ -223,7 +234,7 @@ impl ElasticsearchService {
             .await
     }
 
-    async fn fetch_search_values(&self, key: CacheKey) -> Result<Vec<String>, String> {
+    async fn fetch_search_values(&self, key: CacheKey) -> Result<CachedSearchValues, String> {
         if !self.can_read() {
             return Err("Elasticsearch 搜索读路径尚未就绪".to_owned());
         }
@@ -242,12 +253,23 @@ impl ElasticsearchService {
     }
 }
 
+fn search_values_meta_field(field: Field) -> Option<&'static str> {
+    match field {
+        Field::Asn => Some("as_org"),
+        Field::Org => Some("asn"),
+        _ => None,
+    }
+}
+
 fn search_values_body((scope_type, scope_id, SearchValueField(field)): CacheKey) -> Value {
     let mut terms = json!({"field": es_field(field), "size": VALUE_LIMIT});
     if field == Field::Product {
         terms["exclude"] = json!(crate::service_products::RETIRED_PRODUCT_IDS);
     }
-    let values = json!({"terms": terms});
+    let mut values = json!({"terms": terms});
+    if let Some(meta_field) = search_values_meta_field(field) {
+        values["aggs"] = json!({"meta": {"terms": {"field": meta_field, "size": 1}}});
+    }
     let aggregation = match field.nested_search_path() {
         Some(path) => json!({"nested": {"path": path}, "aggs": {"terms": values}}),
         None => values,
@@ -264,10 +286,28 @@ fn search_values_body((scope_type, scope_id, SearchValueField(field)): CacheKey)
     })
 }
 
+fn valid_search_value(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+fn format_meta_label(field: Field, raw: &str) -> String {
+    if field == Field::Org {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("AS")
+            .or_else(|| trimmed.strip_prefix("as"))
+            .unwrap_or(trimmed);
+        if !stripped.is_empty() && stripped.bytes().all(|byte| byte.is_ascii_digit()) {
+            return format!("AS{stripped}");
+        }
+    }
+    raw.trim().to_owned()
+}
+
 fn parse_search_values(
     SearchValueField(field): SearchValueField,
     response: &Value,
-) -> Result<Vec<String>, String> {
+) -> Result<CachedSearchValues, String> {
     let buckets_path = if field.nested_search_path().is_some() {
         "/aggregations/values/terms/buckets"
     } else {
@@ -277,9 +317,10 @@ fn parse_search_values(
         .pointer(buckets_path)
         .and_then(Value::as_array)
         .ok_or_else(|| "Elasticsearch 字段值响应缺少聚合桶".to_owned())?;
-    Ok(buckets
-        .iter()
-        .filter_map(|bucket| match field {
+    let mut values = Vec::new();
+    let mut labels = HashMap::new();
+    for bucket in buckets {
+        let Some(value) = (match field {
             Field::OsScore => bucket["key"]
                 .as_u64()
                 .filter(|score| *score <= 100)
@@ -289,12 +330,25 @@ fn parse_search_values(
                 .filter(|value| matches!(*value, "true" | "false"))
                 .map(str::to_owned),
             _ => bucket["key"].as_str().map(str::to_owned),
-        })
-        .filter(|value| {
-            !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
-        })
-        .take(VALUE_LIMIT)
-        .collect())
+        }) else {
+            continue;
+        };
+        if !valid_search_value(&value) {
+            continue;
+        }
+        if let Some(meta) = bucket
+            .pointer("/meta/buckets/0/key")
+            .and_then(Value::as_str)
+            .filter(|meta| valid_search_value(meta))
+        {
+            labels.insert(value.clone(), format_meta_label(field, meta));
+        }
+        values.push(value);
+        if values.len() == VALUE_LIMIT {
+            break;
+        }
+    }
+    Ok(CachedSearchValues { values, labels })
 }
 
 #[cfg(test)]
@@ -359,30 +413,81 @@ mod tests {
         }
     }
 
+    fn cached(values: &[&str]) -> CachedSearchValues {
+        CachedSearchValues {
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+            labels: HashMap::new(),
+        }
+    }
+
     #[test]
     fn extracts_typed_and_nested_values_without_counts_or_malformed_values() {
         let response = json!({"aggregations":{"values":{"buckets":[
             {"key":79,"doc_count":42},{"key":0},{"key":101},{"key":"80"}
         ]}}});
         assert_eq!(
-            parse_search_values(SearchValueField(Field::OsScore), &response).unwrap(),
+            parse_search_values(SearchValueField(Field::OsScore), &response)
+                .unwrap()
+                .values,
             ["79", "0"]
         );
         let response = json!({"aggregations":{"values":{"buckets":[
             {"key":1,"key_as_string":"true"},{"key":0,"key_as_string":"false"}
         ]}}});
         assert_eq!(
-            parse_search_values(SearchValueField(Field::TlsSelfSigned), &response).unwrap(),
+            parse_search_values(SearchValueField(Field::TlsSelfSigned), &response)
+                .unwrap()
+                .values,
             ["true", "false"]
         );
         let response = json!({"aggregations":{"values":{"terms":{"buckets":[
             {"key":"nginx","doc_count":12},{"key":""},{"key":"bad\nvalue"},{"key":"a".repeat(129)}
         ]}}}});
         assert_eq!(
-            parse_search_values(SearchValueField(Field::Technology), &response).unwrap(),
+            parse_search_values(SearchValueField(Field::Technology), &response)
+                .unwrap()
+                .values,
             ["nginx"]
         );
         assert!(parse_search_values(SearchValueField(Field::Technology), &json!({})).is_err());
+
+        let asn_body = search_values_body(("global", 0, SearchValueField(Field::Asn)));
+        assert_eq!(
+            asn_body["aggs"]["values"]["aggs"]["meta"]["terms"]["field"],
+            "as_org"
+        );
+        let asn_resp = json!({"aggregations":{"values":{"buckets":[
+            {"key":"13335","meta":{"buckets":[{"key":"Cloudflare, Inc."}]}}
+        ]}}});
+        let parsed_asn = parse_search_values(SearchValueField(Field::Asn), &asn_resp).unwrap();
+        assert_eq!(parsed_asn.values, ["13335"]);
+        assert_eq!(
+            parsed_asn.labels.get("13335").map(String::as_str),
+            Some("Cloudflare, Inc.")
+        );
+
+        let org_body = search_values_body((
+            "global",
+            0,
+            serde_json::from_value::<SearchValueField>(json!("org")).unwrap(),
+        ));
+        assert_eq!(org_body["aggs"]["values"]["terms"]["field"], "as_org");
+        assert_eq!(
+            org_body["aggs"]["values"]["aggs"]["meta"]["terms"]["field"],
+            "asn"
+        );
+        let org_resp = json!({"aggregations":{"values":{"buckets":[
+            {"key":"Cloudflare, Inc.","meta":{"buckets":[{"key":"13335"}]}}
+        ]}}});
+        let parsed_org = parse_search_values(SearchValueField(Field::Org), &org_resp).unwrap();
+        assert_eq!(parsed_org.values, ["Cloudflare, Inc."]);
+        assert_eq!(
+            parsed_org
+                .labels
+                .get("Cloudflare, Inc.")
+                .map(String::as_str),
+            Some("AS13335")
+        );
     }
 
     #[tokio::test]
@@ -394,7 +499,7 @@ mod tests {
             move || async move {
                 loads.fetch_add(1, Ordering::Relaxed);
                 tokio::task::yield_now().await;
-                Ok(vec!["https".to_owned()])
+                Ok(cached(&["https"]))
             }
         };
         let (a, b) = tokio::join!(cache.get(key(7), load.clone()), cache.get(key(7), load));
@@ -404,7 +509,7 @@ mod tests {
         assert_eq!(loads.load(Ordering::Relaxed), 1);
         assert_eq!(
             cache
-                .get(key(8), || async { Ok(vec!["smtp".to_owned()]) })
+                .get(key(8), || async { Ok(cached(&["smtp"])) })
                 .await
                 .values,
             ["smtp"]
@@ -412,7 +517,7 @@ mod tests {
         assert_eq!(
             cache
                 .get(("user", 7, SearchValueField(Field::Protocol)), || async {
-                    Ok(vec!["tcp".to_owned()])
+                    Ok(cached(&["tcp"]))
                 })
                 .await
                 .values,
@@ -421,7 +526,7 @@ mod tests {
         assert_eq!(
             cache
                 .get(("global", 0, SearchValueField(Field::Service)), || async {
-                    Ok(vec!["ssh".to_owned()])
+                    Ok(cached(&["ssh"]))
                 })
                 .await
                 .values,
@@ -439,9 +544,7 @@ mod tests {
     #[tokio::test]
     async fn serves_stale_values_during_refresh_and_backs_off_on_errors() {
         let cache = Arc::new(SearchValueCache::default());
-        cache
-            .get(key(7), || async { Ok(vec!["https".to_owned()]) })
-            .await;
+        cache.get(key(7), || async { Ok(cached(&["https"])) }).await;
         cache
             .entries
             .lock()
@@ -492,7 +595,7 @@ mod tests {
             .unwrap();
         let now = Instant::now();
         let mut entry = CacheEntry::new(now);
-        entry.values = Some((now - MAX_STALE_AGE, vec!["expired".to_owned()]));
+        entry.values = Some((now - MAX_STALE_AGE, cached(&["expired"])));
         cache.entries.lock().await.insert(key(7), entry);
 
         let saturated = cache
