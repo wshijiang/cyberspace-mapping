@@ -155,6 +155,8 @@ fn policy_for_path(path: &str) -> Option<RateLimitPolicy> {
         | "/do-not-scan.html"
         | "/do-not-scan/query"
         | "/do-not-scan/query.html"
+        | "/do-not-scan-query"
+        | "/do-not-scan-query.html"
         | crate::do_not_scan::PUBLIC_STATUS_PATH => Some(RateLimitPolicy {
             max_requests: 60,
             window: Duration::from_secs(60),
