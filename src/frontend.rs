@@ -293,7 +293,7 @@ fn single_path_parameter<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     (!value.is_empty() && !value.contains('/')).then_some(value)
 }
 
-fn accepts_html(req: &HttpRequest) -> bool {
+pub(crate) fn accepts_html(req: &HttpRequest) -> bool {
     let Some(value) = req.headers().get(header::ACCEPT) else {
         return true;
     };

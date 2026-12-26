@@ -37,9 +37,7 @@ use crate::trusted_proxy::{
     MAX_CLIENT_IP_HEADER_LENGTH, MAX_TRUSTED_PROXY_CIDRS, TrustedProxySettings, TrustedProxyState,
     validate_settings, write_settings_to_database,
 };
-use crate::web_support::TEXT_HTML_UTF_8;
 use crate::{
-    FrontEndErrorInfo, front_end_error_page,
     logs::write::{info_logs, request_id},
     web_support::TemplatesInit,
 };
@@ -75,7 +73,7 @@ pub async fn not_found(
     req: HttpRequest,
     page_template: web::Data<TemplatesInit>,
 ) -> impl Responder {
-    if req.path() == "/api" || req.path().starts_with("/api/") {
+    if crate::api_response::is_api_path(req.path()) {
         return HttpResponse::NotFound().json(serde_json::json!({
             "success": false,
             "message": "not found",
@@ -83,22 +81,17 @@ pub async fn not_found(
         }));
     }
 
-    if req
-        .app_data::<web::Data<crate::frontend_deployment::Deployment>>()
-        .is_some_and(|deployment| !deployment.active.bundled())
-    {
+    if !crate::error_page::should_render_html_error(&req, actix_web::http::StatusCode::NOT_FOUND) {
         return HttpResponse::NotFound().finish();
     }
 
-    let error_info = FrontEndErrorInfo {
-        status_code: 404,
-        error_title: "NotFound",
-        error_message: "没有找到对应的资源",
-        request_id: request_id(&req).to_string(),
-    };
-    HttpResponse::NotFound()
-        .content_type(TEXT_HTML_UTF_8)
-        .body(front_end_error_page(&error_info, &page_template))
+    crate::error_page::render_response(
+        &req,
+        actix_web::http::StatusCode::NOT_FOUND,
+        None,
+        None,
+        Some(page_template.get_ref()),
+    )
 }
 
 /// 获取服务端版本号

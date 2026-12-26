@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::future::{Ready, ready};
 
 use actix_web::{
-    Error,
+    Error, HttpResponse,
+    body::EitherBody,
     dev::{Service, ServiceRequest, ServiceResponse, Transform, forward_ready},
     http::header,
 };
@@ -115,7 +116,7 @@ where
     S::Future: 'static,
     B: 'static,
 {
-    type Response = ServiceResponse<B>;
+    type Response = ServiceResponse<EitherBody<B>>;
     type Error = Error;
     type InitError = ();
     type Transform = SHeaderMiddleware<S>;
@@ -136,7 +137,7 @@ where
     S::Future: 'static,
     B: 'static,
 {
-    type Response = ServiceResponse<B>;
+    type Response = ServiceResponse<EitherBody<B>>;
     type Error = Error;
     type Future = LocalBoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -144,11 +145,9 @@ where
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
         if !crate::tls::docker_http_request_allowed(req.request()) {
-            return Box::pin(async {
-                Err(actix_web::error::ErrorForbidden(
-                    "请通过本机地址或配置的可信 HTTPS 反向代理访问",
-                ))
-            });
+            let resp =
+                HttpResponse::Forbidden().body("请通过本机地址或配置的可信 HTTPS 反向代理访问");
+            return Box::pin(async move { Ok(req.into_response(resp).map_into_right_body()) });
         }
         let immutable_asset = req.path().starts_with("/assets/");
         let https = crate::tls::request_uses_https(req.request());
@@ -196,7 +195,7 @@ where
             //     header::ACCESS_CONTROL_EXPOSE_HEADERS,
             //     header::HeaderValue::from_static("X-CSRF-Token")
             // );
-            Ok(res)
+            Ok(res.map_into_left_body())
         })
     }
 }

@@ -1155,6 +1155,7 @@ pub async fn run(args: Clis) -> io::Result<()> {
             .wrap(SHeaderM)
             .wrap(AuthMiddleware)
             .wrap(rate_limiter.clone())
+            .wrap(crate::error_page::PageErrorMiddleware)
             .wrap(ApiErrorMiddleware)
             .wrap(actix_web::middleware::from_fn(
                 crate::frontend_deployment::cors,

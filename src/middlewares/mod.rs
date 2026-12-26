@@ -7,8 +7,8 @@ use std::future::{Ready, ready};
 use tracing::error;
 
 use crate::admin::{UserBaseI, UserSession};
-use crate::web_support::TEXT_HTML_UTF_8;
-use crate::{FrontEndErrorInfo, front_end_error_page, logs, web_support::TemplatesInit};
+use crate::error_page;
+use crate::{logs, web_support::TemplatesInit};
 
 // 该中间件用于检查用户是否拥有访问权
 pub mod smiddleware;
@@ -94,40 +94,51 @@ pub fn get_pool_from_app_data(
 /// 该函数用于生成 403 错误页面
 pub fn render_403(req: &HttpRequest, page_template: &TemplatesInit, message: &str) -> HttpResponse {
     logs::write::warn_logs(req, "SessionAuthFailed", message);
-    let error_info = FrontEndErrorInfo {
-        status_code: 403,
-        error_title: "Forbidden",
-        error_message: "您已被屏蔽",
-        request_id: logs::write::request_id(req).to_string(),
-    };
-    HttpResponse::Forbidden()
-        .content_type(TEXT_HTML_UTF_8)
-        .body(front_end_error_page(&error_info, page_template))
+    error_page::render_response(
+        req,
+        actix_web::http::StatusCode::FORBIDDEN,
+        None,
+        None,
+        Some(page_template),
+    )
 }
 
 /// 该函数用于生成 500 错误页面
 ///
 pub fn render_500(req: &HttpRequest, page_template: &TemplatesInit, message: &str) -> HttpResponse {
     logs::write::error_logs(req, "SystemError", message);
-    let error_info = FrontEndErrorInfo {
-        status_code: 500,
-        error_title: "Internal Server Error",
-        error_message: "服务器内部系统错误，别担心，这不是你的错误",
-        request_id: logs::write::request_id(req).to_string(),
-    };
-    HttpResponse::InternalServerError()
-        .content_type(TEXT_HTML_UTF_8)
-        .body(front_end_error_page(&error_info, page_template))
+    error_page::render_response(
+        req,
+        actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+        None,
+        None,
+        Some(page_template),
+    )
+}
+
+/// 该函数用于生成 503 错误页面
+pub fn render_503(req: &HttpRequest, page_template: &TemplatesInit, message: &str) -> HttpResponse {
+    logs::write::warn_logs(req, "ServiceUnavailable", message);
+    error_page::render_response(
+        req,
+        actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        None,
+        Some(page_template),
+    )
 }
 
 /// 该函数用于生成一个简单的 500 错误页面，
 /// 常用于模板系统无法正常从 app_data 中加载时
 pub fn render_500_simple(req: &HttpRequest, message: &str) -> HttpResponse {
     logs::write::error_logs(req, "未能正确获取到模板系统", message);
-    let request_id = logs::write::request_id(req);
-    HttpResponse::InternalServerError().body(format!(
-        "500 Internal Server Error\nRequest ID: {request_id}"
-    ))
+    error_page::render_response(
+        req,
+        actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+        None,
+        None,
+        None,
+    )
 }
 
 impl FromRequest for UserBaseI {
