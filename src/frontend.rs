@@ -45,6 +45,7 @@ const SPA_ROUTES: &[&str] = &[
     "/setting",
     "/setting/maintenance",
     "/setting/scan",
+    "/setting/do-not-scan",
     "/setting/product-rules",
     "/setting/cdn",
     "/setting/runtime",
@@ -85,7 +86,14 @@ const SPA_PARAMETER_ROUTES: &[&str] = &[
     "/admin/users/{user_id}",
 ];
 
-const REQUIRED_FRONTEND_FILES: &[&str] = &["index.html", "login.html", "search.html", "asset.html"];
+const REQUIRED_FRONTEND_FILES: &[&str] = &[
+    "index.html",
+    "login.html",
+    "search.html",
+    "asset.html",
+    "do-not-scan.html",
+    "do-not-scan-query.html",
+];
 const FRONTEND_STATIC_DIRECTORIES: &[(&str, &str)] = &[("/assets", "assets"), ("/maps", "maps")];
 
 #[derive(Clone, Debug)]
@@ -202,6 +210,36 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route(web::head().to(login_page)),
     )
     .service(
+        web::resource("/do-not-scan")
+            .route(web::get().to(do_not_scan_page))
+            .route(web::head().to(do_not_scan_page)),
+    )
+    .service(
+        web::resource("/do-not-scan.html")
+            .route(web::get().to(do_not_scan_page))
+            .route(web::head().to(do_not_scan_page)),
+    )
+    .service(
+        web::resource("/do-not-scan/query")
+            .route(web::get().to(do_not_scan_query_page))
+            .route(web::head().to(do_not_scan_query_page)),
+    )
+    .service(
+        web::resource("/do-not-scan/query.html")
+            .route(web::get().to(do_not_scan_query_page))
+            .route(web::head().to(do_not_scan_query_page)),
+    )
+    .service(
+        web::resource("/do-not-scan-query")
+            .route(web::get().to(do_not_scan_query_page))
+            .route(web::head().to(do_not_scan_query_page)),
+    )
+    .service(
+        web::resource("/do-not-scan-query.html")
+            .route(web::get().to(do_not_scan_query_page))
+            .route(web::head().to(do_not_scan_query_page)),
+    )
+    .service(
         web::resource("/search.html")
             .route(web::get().to(search_page))
             .route(web::head().to(search_page)),
@@ -280,7 +318,16 @@ pub fn is_frontend_resource_path(path: &str) -> bool {
     is_protected_frontend_path(path)
         || matches!(
             path,
-            "/login" | "/login.html" | "/favicon.ico" | "/runtime-config.json"
+            "/login"
+                | "/login.html"
+                | "/do-not-scan"
+                | "/do-not-scan.html"
+                | "/do-not-scan/query"
+                | "/do-not-scan/query.html"
+                | "/do-not-scan-query"
+                | "/do-not-scan-query.html"
+                | "/favicon.ico"
+                | "/runtime-config.json"
         )
         || FRONTEND_STATIC_DIRECTORIES.iter().any(|(route, _)| {
             path.strip_prefix(route)
@@ -293,7 +340,7 @@ fn single_path_parameter<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     (!value.is_empty() && !value.contains('/')).then_some(value)
 }
 
-fn accepts_html(req: &HttpRequest) -> bool {
+pub(crate) fn accepts_html(req: &HttpRequest) -> bool {
     let Some(value) = req.headers().get(header::ACCEPT) else {
         return true;
     };
@@ -331,6 +378,27 @@ async fn login_page(
         return Ok(error.response(&req));
     }
     html_response(&req, &assets, "login.html").await
+}
+
+async fn do_not_scan_page(
+    req: HttpRequest,
+    assets: web::Data<FrontendAssets>,
+) -> actix_web::Result<HttpResponse> {
+    if req
+        .app_data::<web::Data<crate::human_verification::settings::ManagedVerification>>()
+        .is_some()
+        && let Err(error) = crate::human_verification::for_request(&req).await
+    {
+        return Ok(error.response(&req));
+    }
+    html_response(&req, &assets, "do-not-scan.html").await
+}
+
+async fn do_not_scan_query_page(
+    req: HttpRequest,
+    assets: web::Data<FrontendAssets>,
+) -> actix_web::Result<HttpResponse> {
+    html_response(&req, &assets, "do-not-scan-query.html").await
 }
 
 async fn search_page(
@@ -405,7 +473,7 @@ async fn open_frontend_file(path: PathBuf) -> actix_web::Result<Option<NamedFile
 mod tests {
     use super::{
         FrontendAssets, accepts_html, configure, configure_assets, is_frontend_resource_path,
-        is_spa_path,
+        is_protected_frontend_path, is_spa_path,
     };
     use actix_web::{App, HttpResponse, http::StatusCode, test as actix_test, web};
     use std::fs;
@@ -425,6 +493,16 @@ mod tests {
             .expect("write search fixture");
         fs::write(directory.join("asset.html"), "<main>asset entry</main>")
             .expect("write asset fixture");
+        fs::write(
+            directory.join("do-not-scan.html"),
+            "<main>do not scan entry</main>",
+        )
+        .expect("write do-not-scan fixture");
+        fs::write(
+            directory.join("do-not-scan-query.html"),
+            "<main>do not scan query entry</main>",
+        )
+        .expect("write do-not-scan-query fixture");
         fs::write(directory.join("assets/app.js"), "export default true")
             .expect("write asset fixture");
         fs::write(
@@ -494,6 +572,12 @@ mod tests {
     #[test]
     fn frontend_resources_are_narrowly_scoped() {
         assert!(is_frontend_resource_path("/login"));
+        assert!(is_frontend_resource_path("/do-not-scan"));
+        assert!(is_frontend_resource_path("/do-not-scan/query"));
+        assert!(is_frontend_resource_path("/do-not-scan-query"));
+        assert!(!is_protected_frontend_path("/do-not-scan"));
+        assert!(!is_protected_frontend_path("/do-not-scan/query"));
+        assert!(!is_protected_frontend_path("/do-not-scan-query"));
         assert!(is_frontend_resource_path("/search.html"));
         assert!(is_frontend_resource_path("/asset"));
         assert!(is_frontend_resource_path("/asset.html"));
@@ -741,6 +825,47 @@ mod tests {
                 );
             }
         }
+        fs::remove_dir_all(directory).expect("remove frontend fixture");
+    }
+
+    #[actix_web::test]
+    async fn do_not_scan_and_query_pages_are_public_without_login() {
+        let directory = frontend_fixture();
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(FrontendAssets::new(&directory)))
+                .wrap(crate::middlewares::smiddleware::AuthMiddleware)
+                .configure(configure),
+        )
+        .await;
+
+        for (path, expected) in [
+            ("/do-not-scan", "<main>do not scan entry</main>"),
+            ("/do-not-scan.html", "<main>do not scan entry</main>"),
+            ("/do-not-scan/query", "<main>do not scan query entry</main>"),
+            (
+                "/do-not-scan/query.html",
+                "<main>do not scan query entry</main>",
+            ),
+            ("/do-not-scan-query", "<main>do not scan query entry</main>"),
+            (
+                "/do-not-scan-query.html",
+                "<main>do not scan query entry</main>",
+            ),
+        ] {
+            let request = actix_test::TestRequest::get()
+                .uri(path)
+                .insert_header(("Accept", "text/html"))
+                .to_request();
+            let response = actix_test::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                actix_test::read_body(response).await,
+                web::Bytes::from(expected),
+                "{path}"
+            );
+        }
+
         fs::remove_dir_all(directory).expect("remove frontend fixture");
     }
 

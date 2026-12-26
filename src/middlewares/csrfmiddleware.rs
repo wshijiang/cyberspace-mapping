@@ -72,6 +72,7 @@ where
         );
         let safe_method = matches!(req.method().as_str(), "GET" | "HEAD") && !csrf_protected_get;
         let pass = is_scanner_api_request(req.method(), &path)
+            || crate::do_not_scan::is_public_request(req.method(), &path)
             || crate::sso::logout::is_request(req.method(), &path)
             || crate::sso::scim::is_request(&path)
             // This namespace is exclusively mounted to the independently authenticated

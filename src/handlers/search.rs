@@ -54,6 +54,8 @@ pub struct AdvancedSearchRequest {
     pub asset_type: Option<String>,
     #[serde(default)]
     pub generate_if_needed: bool,
+    #[serde(default)]
+    pub count_only: bool,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     pub sort_field: Option<String>,
@@ -71,6 +73,8 @@ pub(crate) struct SearchStatisticsRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchValuesQuery {
     field: SearchValueField,
+    #[serde(default)]
+    q: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -263,6 +267,7 @@ pub async fn elasticsearch_status(
 pub(crate) async fn search_values(
     req: HttpRequest,
     elasticsearch: web::Data<ElasticsearchService>,
+    generation_data: Option<web::Data<crate::task_generation::GenerationData>>,
     query: web::Query<SearchValuesQuery>,
     user: UserBaseI,
 ) -> impl Responder {
@@ -279,12 +284,126 @@ pub(crate) async fn search_values(
         }
         _ => {}
     }
-    let values = elasticsearch
-        .suggest_search_values(search_scope_role(&req, &user), user.id, query.field)
+    let role = search_scope_role(&req, &user);
+    // Avoid aggregating the `wildcard` `as_org` field directly in Elasticsearch;
+    // reuse the cached `asn` buckets and resolve organization names from MaxMind in RAM.
+    let es_query_field = if query.field.field() == Field::Org {
+        SearchValueField::asn()
+    } else {
+        query.field
+    };
+    let mut suggestions = elasticsearch
+        .suggest_search_values(role, user.id, es_query_field)
         .await;
+    if let Some(data) = generation_data
+        && matches!(query.field.field(), Field::Asn | Field::Org)
+    {
+        let snapshot = data.get().await;
+        let observed_asns_raw: Vec<(String, u32)> = suggestions
+            .values
+            .iter()
+            .filter_map(|raw| {
+                let digits = raw
+                    .trim()
+                    .strip_prefix("AS")
+                    .or_else(|| raw.trim().strip_prefix("as"))
+                    .unwrap_or(raw.trim());
+                digits.parse::<u32>().ok().map(|n| (raw.clone(), n))
+            })
+            .collect();
+        if !observed_asns_raw.is_empty() {
+            let nums: Vec<u32> = observed_asns_raw.iter().map(|(_, n)| *n).collect();
+            let snap_lookup = snapshot.clone();
+            if let Ok(name_map) =
+                tokio::task::spawn_blocking(move || snap_lookup.lookup_asn_names(&nums)).await
+            {
+                if query.field.field() == Field::Org {
+                    let mut org_values = Vec::new();
+                    for (_, num) in &observed_asns_raw {
+                        if let Some(org_name) = name_map.get(num) {
+                            suggestions
+                                .labels
+                                .entry(org_name.clone())
+                                .or_insert_with(|| format!("AS{num}"));
+                            if !org_values.contains(org_name) {
+                                org_values.push(org_name.clone());
+                            }
+                        }
+                    }
+                    suggestions.values = org_values;
+                } else {
+                    for (raw, num) in &observed_asns_raw {
+                        if let Some(org_name) = name_map.get(num) {
+                            suggestions
+                                .labels
+                                .entry(raw.clone())
+                                .or_insert_with(|| org_name.clone());
+                        }
+                    }
+                }
+            }
+        } else if query.field.field() == Field::Org {
+            suggestions.values.clear();
+        }
+        if let Some(raw_q) = query.q.as_deref().map(str::trim)
+            && !raw_q.is_empty()
+            && raw_q.len() <= 80
+        {
+            let search = raw_q.to_owned();
+            if let Ok(Ok(page)) =
+                tokio::task::spawn_blocking(move || snapshot.search_asns(&search, 24, 0)).await
+            {
+                let candidate_asns: Vec<u32> = page.items.iter().map(|item| item.asn).collect();
+                let observed_asns = elasticsearch
+                    .filter_observed_asns(role, user.id, &candidate_asns)
+                    .await;
+                for item in page.items {
+                    let is_observed = observed_asns.contains(&item.asn);
+                    let asn = item.asn.to_string();
+                    let name = item.name.trim();
+                    match query.field.field() {
+                        Field::Asn => {
+                            if !name.is_empty() {
+                                suggestions
+                                    .labels
+                                    .entry(asn.clone())
+                                    .or_insert_with(|| name.to_owned());
+                            }
+                            if is_observed {
+                                if !suggestions.values.contains(&asn) {
+                                    suggestions.values.push(asn);
+                                }
+                            } else {
+                                suggestions.fallback_values.push(asn);
+                            }
+                        }
+                        Field::Org => {
+                            if !name.is_empty() {
+                                let org = name.to_owned();
+                                suggestions
+                                    .labels
+                                    .entry(org.clone())
+                                    .or_insert_with(|| format!("AS{asn}"));
+                                if is_observed {
+                                    if !suggestions.values.contains(&org) {
+                                        suggestions.values.push(org);
+                                    }
+                                } else {
+                                    suggestions.fallback_values.push(org);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    } else if query.field.field() == Field::Org {
+        suggestions.values.clear();
+    }
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "private, no-store"))
-        .json(values)
+        .json(suggestions)
 }
 
 fn redact_domain_endpoint_results(
@@ -376,6 +495,37 @@ pub async fn search_v2(
         } else {
             ("user", user.id)
         };
+        if payload.count_only {
+            match elasticsearch
+                .count_domain_endpoints(scope_type, scope_id, filter)
+                .await
+            {
+                Ok((total, es_took_ms)) => {
+                    let took_ms = started.elapsed().as_millis() as i64;
+                    return HttpResponse::Ok().json(serde_json::json!({
+                        "query_type": "domain_endpoint",
+                        "asset_type": "domain_endpoint",
+                        "query": query,
+                        "items": [],
+                        "total": total,
+                        "limit": 0,
+                        "offset": 0,
+                        "sort_field": sort.field_name(),
+                        "sort_order": sort.order_name(),
+                        "took_ms": took_ms,
+                        "es_took_ms": es_took_ms as i64,
+                        "count_only": true,
+                    }));
+                }
+                Err(error) => {
+                    crate::logs::write::error_logs(&req, "DomainEndpointSearchError", &error);
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                        "success": false,
+                        "message": "域名端点搜索暂时不可用"
+                    }));
+                }
+            }
+        }
         let es_started = std::time::Instant::now();
         match elasticsearch
             .search_domain_endpoints(scope_type, scope_id, filter, limit, offset, sort)
@@ -455,6 +605,58 @@ pub async fn search_v2(
     };
     if let Err(response) = ensure_query_permissions(&req, &user, query) {
         return response;
+    }
+    if payload.count_only {
+        let started = std::time::Instant::now();
+        let es_started = std::time::Instant::now();
+        return match elasticsearch
+            .count(search_scope_role(&req, &user), user.id, filter)
+            .await
+        {
+            Ok(page) => {
+                let es_wall_ms = es_started.elapsed().as_millis() as i64;
+                let dns_took_ms = page.dns_elapsed.as_millis() as i64;
+                let took_ms = started.elapsed().as_millis() as i64;
+                HttpResponse::Ok().json(SearchResponse {
+                    auto_generation: None,
+                    federation: None,
+                    query_type: "advanced",
+                    query: query.to_owned(),
+                    items: Vec::new(),
+                    total: page.total,
+                    limit: 0,
+                    offset: 0,
+                    sort_field: sort.field_name(),
+                    sort_order: sort.order_name(),
+                    took_ms,
+                    es_took_ms: page.took_ms,
+                    es_wall_ms,
+                    dns_took_ms,
+                    intel_took_ms: 0,
+                })
+            }
+            Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
+                domain_result_too_broad(&error_value)
+            }
+            Err(error_value) => {
+                error!(
+                    event = "SearchElasticsearchError",
+                    operation = "execute_elasticsearch_count",
+                    error_kind = "search_storage",
+                    error_code = "elasticsearch_search_failed",
+                    error_message = %error_value,
+                    retryable = true,
+                    outcome = "request_failed",
+                    query_type = "advanced",
+                    user_id = user.id,
+                    user_role = user.role,
+                    limit = 0,
+                    offset = 0,
+                );
+                HttpResponse::ServiceUnavailable()
+                    .json(serde_json::json!({"message": "搜索索引暂时不可用"}))
+            }
+        };
     }
 
     let may_generate = crate::access::Access::from_request(&req)
@@ -1166,7 +1368,21 @@ pub async fn search_network(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_cidr, pagination};
+    use super::{AdvancedSearchRequest, normalize_cidr, pagination};
+
+    #[test]
+    fn advanced_search_request_defaults_count_only_to_false() {
+        let default_req: AdvancedSearchRequest =
+            serde_json::from_str(r#"{"query":"port = 443"}"#).expect("valid default payload");
+        assert!(!default_req.count_only);
+
+        let count_req: AdvancedSearchRequest = serde_json::from_str(
+            r#"{"query":"port = 443","asset_type":"domain_endpoint","count_only":true}"#,
+        )
+        .expect("valid count_only payload");
+        assert!(count_req.count_only);
+        assert_eq!(count_req.asset_type.as_deref(), Some("domain_endpoint"));
+    }
 
     #[test]
     fn query_permissions_block_unauthorized_web_and_service_fields() {

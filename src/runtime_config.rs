@@ -37,6 +37,7 @@ pub const FEDERATION_NAMESPACE: &str = crate::federation::policy::NAMESPACE;
 pub const DOMAIN_DISCOVERY_NAMESPACE: &str = crate::domain_scope::runtime::NAMESPACE;
 pub const DOMAIN_PROBE_NAMESPACE: &str = crate::domain_probe::NAMESPACE;
 pub const CDN_NAMESPACE: &str = crate::cdn::settings::NAMESPACE;
+pub const DO_NOT_SCAN_NAMESPACE: &str = crate::do_not_scan::NAMESPACE;
 
 #[derive(Clone, Debug)]
 pub struct Versioned<T> {
@@ -96,6 +97,7 @@ pub struct RuntimeSettings {
     pub federation: RuntimeConfig<crate::federation::policy::FederationPolicy>,
     pub domain_discovery: RuntimeConfig<crate::domain_scope::runtime::DomainDiscoveryConfig>,
     pub domain_probe: RuntimeConfig<crate::domain_probe::DomainProbeConfig>,
+    pub do_not_scan: RuntimeConfig<crate::do_not_scan::DoNotScanSettings>,
 }
 
 #[derive(Clone)]
@@ -134,7 +136,7 @@ impl RuntimeSettings {
         pool: &Pool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = pool.get().await?;
-        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery', 'domain_probe');", &[]).await?;
+        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery', 'domain_probe', 'do_not_scan');", &[]).await?;
         for row in rows {
             let namespace: String = row.get("namespace");
             let document: Value = row.get("document");
@@ -195,6 +197,11 @@ impl RuntimeSettings {
                             revision,
                         )
                         .await
+                }
+                DO_NOT_SCAN_NAMESPACE => {
+                    let parsed: crate::do_not_scan::DoNotScanSettings =
+                        serde_json::from_value(document).map_err(std::io::Error::other)?;
+                    self.do_not_scan.replace(parsed, revision).await
                 }
                 _ => {}
             }
@@ -331,6 +338,14 @@ impl RuntimeSettings {
                 Default::default(),
                 Default::default(),
                 crate::domain_probe::DomainProbeConfig::validate,
+            )
+            .await?,
+            do_not_scan: load_namespace(
+                pool,
+                DO_NOT_SCAN_NAMESPACE,
+                Default::default(),
+                Default::default(),
+                crate::do_not_scan::DoNotScanSettings::validate,
             )
             .await?,
         })

@@ -165,6 +165,15 @@ impl HumanVerificationService {
         proof: Option<&Proof>,
         client_ip: Option<IpAddr>,
     ) -> Result<(), VerificationError> {
+        self.verify_action(proof, "login", client_ip).await
+    }
+
+    pub async fn verify_action(
+        &self,
+        proof: Option<&Proof>,
+        action: &'static str,
+        client_ip: Option<IpAddr>,
+    ) -> Result<(), VerificationError> {
         let Some(provider) = &self.provider else {
             return Ok(());
         };
@@ -174,7 +183,7 @@ impl HumanVerificationService {
             .permits
             .try_acquire()
             .map_err(|_| VerificationError::Unavailable("busy"))?;
-        tokio::time::timeout(self.timeout, provider.verify(proof, "login", client_ip))
+        tokio::time::timeout(self.timeout, provider.verify(proof, action, client_ip))
             .await
             .map_err(|_| VerificationError::Unavailable("timeout"))?
     }
@@ -255,7 +264,7 @@ pub(crate) fn public_error(
     path: &str,
     code: &str,
 ) -> Option<(&'static str, &'static str)> {
-    if path != "/api/login" {
+    if !matches!(path, "/api/login" | crate::do_not_scan::PUBLIC_SUBMIT_PATH) {
         return None;
     }
     [

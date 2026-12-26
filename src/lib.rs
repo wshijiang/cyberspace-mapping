@@ -23,11 +23,13 @@ pub mod db;
 pub mod dns;
 pub mod dns_follow_up;
 pub mod dns_resolvers;
+pub mod do_not_scan;
 pub mod domain_discovery;
 pub mod domain_probe;
 pub mod domain_scope;
 pub mod elasticsearch;
 pub mod elasticsearch_backup;
+pub mod error_page;
 pub mod federation;
 pub mod frontend;
 mod frontend_deployment;
@@ -113,7 +115,6 @@ pub use web_support::{
     IMAGE_PNG, ReadFile, TEXT_CSS_UTF_8, TEXT_HTML_UTF_8, TemplatesInit, get_conn_ip,
     get_user_agent, path_secure_join,
 };
-pub(crate) use web_support::{FrontEndErrorInfo, front_end_error_page};
 
 pub mod http;
 pub mod human_verification;

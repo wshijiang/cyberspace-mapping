@@ -2,8 +2,7 @@
 
 use actix_web::HttpRequest;
 use std::path::{Path, PathBuf};
-use tera::Context;
-use tracing::{error, warn};
+use tracing::warn;
 
 pub const TEXT_HTML_UTF_8: &str = "text/html; charset=utf-8";
 
@@ -17,6 +16,7 @@ pub const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
 
 pub const APPLICATION_JSON: &str = "application/json";
 
+#[allow(dead_code)]
 pub(crate) struct FrontEndErrorInfo<'a> {
     pub(crate) status_code: u16,
     pub(crate) error_title: &'a str,
@@ -67,45 +67,16 @@ fn get_file_suffix(path_or_file_name: &Path) -> Result<&str, &str> {
 ///# 前端错误页面
 ///
 /// 该函数主要接受错误信息并根据模板返回错误页的HTML
+#[allow(dead_code)]
 pub(crate) fn front_end_error_page(info: &FrontEndErrorInfo, templates: &TemplatesInit) -> String {
-    //在初始化模板时必须用相对路径
-    let mut tera = nm_report_renderer::template_engine();
-    if let Err(e) = tera.load_from_glob(&templates.templates_directory) {
-        error!(
-            event = "FrontendTemplateInitializationError",
-            operation = "initialize_frontend_templates",
-            error_kind = "template",
-            error_code = "frontend_template_initialization_failed",
-            error_message = %e,
-            retryable = false,
-            outcome = "process_panicking",
-        );
-        panic!("tera初始化错误");
-    }
-
-    let mut context = Context::new();
-    context.insert("status_code", &info.status_code);
-    context.insert("error_title", &info.error_title);
-    context.insert("error_message", &info.error_message);
-    context.insert("request_id", &info.request_id);
-
-    match tera.render(&templates.templates_name, &context) {
-        Ok(body) => body,
-        Err(e) => {
-            error!(
-                event = "FrontendErrorPageRenderError",
-                operation = "render_frontend_error_page",
-                error_kind = "template",
-                error_code = "frontend_error_page_render_failed",
-                error_message = %e,
-                retryable = false,
-                outcome = "fallback_error_page_returned",
-                http_status = info.status_code,
-            );
-            eprintln!("Render error: {}", e);
-            "<h1>系统故障</h1><p>故障组件：模板系统</p>".to_string()
-        }
-    }
+    crate::error_page::render_html(
+        info.status_code,
+        crate::error_page::ErrorLocale::ZhCn,
+        Some(info.error_title),
+        Some(info.error_message),
+        &info.request_id,
+        Some(templates),
+    )
 }
 
 ///调用者应当按照实际情况处理None值
@@ -177,7 +148,8 @@ mod tests {
                 templates_name: "error.html".into(),
             },
         );
-        assert!(page.contains("<h1>404</h1>"));
+        assert!(page.contains("<h1 class=\"error-code\">404</h1>"));
         assert!(page.contains("&lt;example&gt;"));
+        assert!(page.contains("Copyright © 2026 - All right reserved by Abdc.world"));
     }
 }

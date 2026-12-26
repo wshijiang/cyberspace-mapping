@@ -747,6 +747,46 @@ impl ElasticsearchService {
         })
     }
 
+    pub(crate) async fn count_domain_endpoints(
+        &self,
+        scope_type: &str,
+        scope_id: i32,
+        filter: Value,
+    ) -> Result<(u64, u64), String> {
+        self.ensure_domain_endpoint_indices().await?;
+        let query = json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"scope_type": scope_type}},
+                        {"term": {"scope_id": scope_id}},
+                        filter
+                    ]
+                }
+            }
+        });
+        let response = self
+            .send_json_request(
+                ElasticsearchOperation::ScanQuery,
+                Method::POST,
+                &format!(
+                    "/{}/_search?{SCAN_INDEX_OPTIONS}",
+                    self.domain_endpoint_index()
+                ),
+                |r| r.json(&query),
+            )
+            .await?;
+        validate_scan_search_response(&response)?;
+        let es_took_ms = response.get("took").and_then(Value::as_u64).unwrap_or(0);
+        let total = response
+            .pointer("/hits/total/value")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Ok((total, es_took_ms))
+    }
+
     /// Look up already-discovered open SNI/Host-sensitive ports on `ips` in
     /// `current_endpoint_index` so DNS resolution can feed known non-standard
     /// Web/TLS ports into `domain_probe` without blind port guessing.

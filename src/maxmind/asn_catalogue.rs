@@ -24,13 +24,13 @@ pub(crate) struct AsnCatalogue {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct AsnOption {
-    asn: u32,
-    name: String,
+    pub(crate) asn: u32,
+    pub(crate) name: String,
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct AsnPage {
-    items: Vec<AsnOption>,
-    has_more: bool,
+    pub(crate) items: Vec<AsnOption>,
+    pub(crate) has_more: bool,
 }
 
 fn number_query(search: &str) -> Option<&str> {
@@ -179,6 +179,29 @@ impl MaxMindState {
             .as_ref()
             .map_err(Clone::clone)?
             .search(search, limit, offset))
+    }
+
+    pub(crate) fn lookup_asn_names(&self, asns: &[u32]) -> std::collections::HashMap<u32, String> {
+        let mut names = std::collections::HashMap::new();
+        if asns.is_empty() {
+            return names;
+        }
+        let Ok(catalogue) = self
+            .asn_catalogue
+            .get_or_init(|| self.build_asn_catalogue())
+            .as_ref()
+        else {
+            return names;
+        };
+        for &asn in asns {
+            if let Ok(index) = catalogue.entries.binary_search_by_key(&asn, |e| e.asn)
+                && let Some(first) = catalogue.entries[index].names.first()
+                && !first.original.trim().is_empty()
+            {
+                names.insert(asn, first.original.clone());
+            }
+        }
+        names
     }
     fn build_asn_catalogue(&self) -> Result<AsnCatalogue, String> {
         let started = std::time::Instant::now();

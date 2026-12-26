@@ -127,7 +127,7 @@ pub fn error_response(
         }))
 }
 
-fn is_api_path(path: &str) -> bool {
+pub(crate) fn is_api_path(path: &str) -> bool {
     path == "/api"
         || path.starts_with("/api/")
         || path == "/logout"
@@ -264,11 +264,25 @@ fn normalize_error_body(
         .as_ref()
         .and_then(|body| account_action_error(status, path, body))
         .map(|(code, message)| (code.to_owned(), bound_public_message(message)));
-    let public_error = verification_error.or(statistics_error).or_else(|| {
-        account_error
+    let do_not_scan_disabled = status == StatusCode::FORBIDDEN
+        && matches!(
+            path,
+            crate::do_not_scan::PUBLIC_SUBMIT_PATH | crate::do_not_scan::PUBLIC_QUERY_PATH
+        )
+        && parsed
             .as_ref()
-            .map(|(code, message)| (code.as_str(), message.as_str()))
-    });
+            .and_then(Value::as_object)
+            .and_then(|body| body.get("code"))
+            .and_then(Value::as_str)
+            == Some("do_not_scan_disabled");
+    let public_error = verification_error
+        .or(statistics_error)
+        .or(do_not_scan_disabled.then_some(("do_not_scan_disabled", "管理员已关闭不要扫描功能")))
+        .or_else(|| {
+            account_error
+                .as_ref()
+                .map(|(code, message)| (code.as_str(), message.as_str()))
+        });
 
     let mut body = if status.is_server_error() && !maintenance {
         Map::new()

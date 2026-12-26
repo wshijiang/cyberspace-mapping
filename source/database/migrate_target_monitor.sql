@@ -82,7 +82,7 @@ BEGIN
         ALTER TABLE audit_event ADD CONSTRAINT audit_event_category_check CHECK (category IN (
             'authentication', 'authorization', 'user_security', 'task', 'scanner',
             'automatic_target', 'configuration', 'data_access', 'audit', 'backup',
-            'data_import', 'federation', 'data_export', 'target_monitor'
+            'data_import', 'federation', 'data_export', 'target_monitor', 'do_not_scan'
         ));
     END IF;
 END $$;
