@@ -2918,6 +2918,56 @@ impl ElasticsearchService {
             .await
     }
 
+    pub(crate) async fn count(
+        &self,
+        role: i32,
+        user_id: i32,
+        filter: Value,
+    ) -> Result<ElasticsearchSearchPage, String> {
+        if !self.can_read() {
+            return Err("Elasticsearch 搜索读路径尚未就绪".to_owned());
+        }
+        let (scope_type, scope_id) = asset_search_scope(role, user_id);
+        let mut es_took_ms = 0;
+        let (filter, dns_elapsed) = self
+            .resolve_search_filter(scope_type, scope_id, filter, &mut es_took_ms)
+            .await?;
+        let query_clause = scoped_asset_query(scope_type, scope_id, filter);
+        let search_index = { &self.inner.config.current_endpoint_index };
+        let body = json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": query_clause,
+        });
+        let result = match self
+            .send_json_request(
+                ElasticsearchOperation::AssetSearch,
+                Method::POST,
+                &format!("{search_index}/_search"),
+                |request| request.json(&body),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(message) => {
+                self.mark_error(&message);
+                return Err(message);
+            }
+        };
+        let total = result
+            .pointer("/hits/total/value")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        es_took_ms += result.get("took").and_then(Value::as_i64).unwrap_or(0);
+        self.mark_success();
+        Ok(ElasticsearchSearchPage {
+            items: Vec::new(),
+            total,
+            took_ms: es_took_ms,
+            dns_elapsed,
+        })
+    }
+
     /// 与 `search` 相同，但直接使用给定的数据范围（后台导出任务使用创建时快照）。
     /// `reject_partial` 为 true 时拒绝超时/失败分片的不完整响应（导出不得写半份数据）。
     pub(crate) async fn search_with_scope(

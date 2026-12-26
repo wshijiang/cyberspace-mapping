@@ -54,6 +54,8 @@ pub struct AdvancedSearchRequest {
     pub asset_type: Option<String>,
     #[serde(default)]
     pub generate_if_needed: bool,
+    #[serde(default)]
+    pub count_only: bool,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     pub sort_field: Option<String>,
@@ -376,6 +378,37 @@ pub async fn search_v2(
         } else {
             ("user", user.id)
         };
+        if payload.count_only {
+            match elasticsearch
+                .count_domain_endpoints(scope_type, scope_id, filter)
+                .await
+            {
+                Ok((total, es_took_ms)) => {
+                    let took_ms = started.elapsed().as_millis() as i64;
+                    return HttpResponse::Ok().json(serde_json::json!({
+                        "query_type": "domain_endpoint",
+                        "asset_type": "domain_endpoint",
+                        "query": query,
+                        "items": [],
+                        "total": total,
+                        "limit": 0,
+                        "offset": 0,
+                        "sort_field": sort.field_name(),
+                        "sort_order": sort.order_name(),
+                        "took_ms": took_ms,
+                        "es_took_ms": es_took_ms as i64,
+                        "count_only": true,
+                    }));
+                }
+                Err(error) => {
+                    crate::logs::write::error_logs(&req, "DomainEndpointSearchError", &error);
+                    return HttpResponse::ServiceUnavailable().json(serde_json::json!({
+                        "success": false,
+                        "message": "域名端点搜索暂时不可用"
+                    }));
+                }
+            }
+        }
         let es_started = std::time::Instant::now();
         match elasticsearch
             .search_domain_endpoints(scope_type, scope_id, filter, limit, offset, sort)
@@ -455,6 +488,58 @@ pub async fn search_v2(
     };
     if let Err(response) = ensure_query_permissions(&req, &user, query) {
         return response;
+    }
+    if payload.count_only {
+        let started = std::time::Instant::now();
+        let es_started = std::time::Instant::now();
+        return match elasticsearch
+            .count(search_scope_role(&req, &user), user.id, filter)
+            .await
+        {
+            Ok(page) => {
+                let es_wall_ms = es_started.elapsed().as_millis() as i64;
+                let dns_took_ms = page.dns_elapsed.as_millis() as i64;
+                let took_ms = started.elapsed().as_millis() as i64;
+                HttpResponse::Ok().json(SearchResponse {
+                    auto_generation: None,
+                    federation: None,
+                    query_type: "advanced",
+                    query: query.to_owned(),
+                    items: Vec::new(),
+                    total: page.total,
+                    limit: 0,
+                    offset: 0,
+                    sort_field: sort.field_name(),
+                    sort_order: sort.order_name(),
+                    took_ms,
+                    es_took_ms: page.took_ms,
+                    es_wall_ms,
+                    dns_took_ms,
+                    intel_took_ms: 0,
+                })
+            }
+            Err(error_value) if error_value.starts_with("DOMAIN_RESULT_TOO_BROAD:") => {
+                domain_result_too_broad(&error_value)
+            }
+            Err(error_value) => {
+                error!(
+                    event = "SearchElasticsearchError",
+                    operation = "execute_elasticsearch_count",
+                    error_kind = "search_storage",
+                    error_code = "elasticsearch_search_failed",
+                    error_message = %error_value,
+                    retryable = true,
+                    outcome = "request_failed",
+                    query_type = "advanced",
+                    user_id = user.id,
+                    user_role = user.role,
+                    limit = 0,
+                    offset = 0,
+                );
+                HttpResponse::ServiceUnavailable()
+                    .json(serde_json::json!({"message": "搜索索引暂时不可用"}))
+            }
+        };
     }
 
     let may_generate = crate::access::Access::from_request(&req)
@@ -1166,7 +1251,21 @@ pub async fn search_network(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_cidr, pagination};
+    use super::{AdvancedSearchRequest, normalize_cidr, pagination};
+
+    #[test]
+    fn advanced_search_request_defaults_count_only_to_false() {
+        let default_req: AdvancedSearchRequest =
+            serde_json::from_str(r#"{"query":"port = 443"}"#).expect("valid default payload");
+        assert!(!default_req.count_only);
+
+        let count_req: AdvancedSearchRequest = serde_json::from_str(
+            r#"{"query":"port = 443","asset_type":"domain_endpoint","count_only":true}"#,
+        )
+        .expect("valid count_only payload");
+        assert!(count_req.count_only);
+        assert_eq!(count_req.asset_type.as_deref(), Some("domain_endpoint"));
+    }
 
     #[test]
     fn query_permissions_block_unauthorized_web_and_service_fields() {
