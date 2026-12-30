@@ -90,6 +90,7 @@ nav:
       - 扫描器任务恢复协议: scanner-recovery.md
   - 存储与性能:
       - Elasticsearch 存储: ELASTICSEARCH.md
+      - Elasticsearch 全局资产统一与分片迁移: ELASTICSEARCH_GLOBAL_SHARDING_MIGRATION.md
       - 扫描性能与慢 SQL 调查: SCANNER_PERFORMANCE.md
       - 扫描写入与资产发布: WRITE_SPEED.md
       - 扫描分析快照: ANALYTICS_SNAPSHOTS.md

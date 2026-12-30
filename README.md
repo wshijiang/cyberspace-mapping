@@ -112,6 +112,7 @@ cargo build --locked --release
 | 镜像、Compose 与容器升级 | [Docker 部署](https://docs.abdc.world/s/DOCKER/) |
 | 搜索、扫描模式与自动任务 | [功能指南](https://docs.abdc.world/s/FEATURES/) |
 | API、存储、备份与排障 | [文档中心](https://docs.abdc.world/s/) |
+| ES 全局资产统一与分片迁移 | [ES 迁移指南](docs/ELASTICSEARCH_GLOBAL_SHARDING_MIGRATION.md) |
 | 可选登录人机验证 | [Turnstile 部署与排障](https://docs.abdc.world/s/HUMAN_VERIFICATION/) |
 | 前端与文档多语言支持 | [语言切换与构建](https://docs.abdc.world/s/LOCALIZATION/) |
 
