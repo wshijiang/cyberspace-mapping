@@ -11,7 +11,7 @@
 
 ## 本次版本
 
-服务端 **0.1.34**；配套服务端 **0.1.34**、扫描器 **0.1.25**、控制台 **0.1.28**。变更见[更新日志](docs/CHANGELOG.md)，迁移发布次序见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。
+服务端 **0.1.34**；配套服务端 **0.1.34**、扫描器 **0.1.25**、控制台 **0.1.28**。变更见[更新日志](https://docs.abdc.world/s/CHANGELOG/)，迁移发布次序见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。
 ## 核心能力
 
 | 领域 | 能力 |
@@ -112,7 +112,7 @@ cargo build --locked --release
 | 镜像、Compose 与容器升级 | [Docker 部署](https://docs.abdc.world/s/DOCKER/) |
 | 搜索、扫描模式与自动任务 | [功能指南](https://docs.abdc.world/s/FEATURES/) |
 | API、存储、备份与排障 | [文档中心](https://docs.abdc.world/s/) |
-| ES 全局资产统一与分片迁移 | [ES 迁移指南](docs/ELASTICSEARCH_GLOBAL_SHARDING_MIGRATION.md) |
+| ES 全局资产统一与分片迁移 | [ES 迁移指南](https://docs.abdc.world/s/ELASTICSEARCH_GLOBAL_SHARDING_MIGRATION/) |
 | 可选登录人机验证 | [Turnstile 部署与排障](https://docs.abdc.world/s/HUMAN_VERIFICATION/) |
 | 前端与文档多语言支持 | [语言切换与构建](https://docs.abdc.world/s/LOCALIZATION/) |
 

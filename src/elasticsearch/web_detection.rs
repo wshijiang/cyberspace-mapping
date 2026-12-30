@@ -783,12 +783,12 @@ mod tests {
             let receipt=pool.get().await.map_err(|e|e.to_string())?.query_one("SELECT processed_at IS NOT NULL FROM web_detection_outbox WHERE execution_id=1",&[]).await.map_err(|e|e.to_string())?;
             assert!(receipt.get::<_,bool>(0));
             // Correlate a technology ID and version in real nested mappings.
-            for (expression,expected) in [("tech = \"jquery@3.7.1\"",3),("tech = \"nginx@3.7.1\"",0)] {
+            for (expression,expected) in [("tech = \"jquery@3.7.1\"",1),("tech = \"nginx@3.7.1\"",0)] {
                 let crate::handlers::search_dsl::ElasticsearchCompilation::Supported(filter)=crate::handlers::search_dsl::parse_and_compile_elasticsearch(expression).map_err(|e|e.message)? else { return Err("unsupported technology filter".into()) };
                 let result=service.scan_query(ScanQueryIndex::CurrentEndpoints,&json!({"size":10,"query":filter})).await?;
                 assert_eq!(result.pointer("/hits/total/value").and_then(Value::as_i64),Some(expected));
             }
-            let current_id=sha256_hex(format!("user\0{}\0{}\0{}\0tcp",1,"192.0.2.1",2222).as_bytes());
+            let current_id=sha256_hex(format!("global\0{}\0{}\0{}\0tcp",0,"192.0.2.1",2222).as_bytes());
             // Re-publication of the same observation must retain enrichment.
             let event=endpoint_projection_document(&context,&observation,at);
             let mut bulk=String::new(); append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
@@ -988,7 +988,7 @@ mod tests {
             // Web conclusion, and replaying the older job must not restore it.
             let mut newer=observation.clone(); newer["observation_key"]=json!("http-2");newer["banner"]=json!("HTTP/1.1 201 Created");
             let event=endpoint_projection_document(&context,&newer,at+1000);
-            let current_id=sha256_hex(format!("user\0{}\0{}\0{}\0tcp",1,"192.0.2.1",2222).as_bytes());
+            let current_id=sha256_hex(format!("global\0{}\0{}\0{}\0tcp",0,"192.0.2.1",2222).as_bytes());
             let mut bulk=String::new(); append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
             let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;assert_eq!(response["errors"],false);
             service.enrich_web_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;

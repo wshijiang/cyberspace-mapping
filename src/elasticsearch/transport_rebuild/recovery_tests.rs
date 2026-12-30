@@ -211,7 +211,12 @@ async fn changed_target_uuid_blocks_resume_but_source_checksums_are_not_audited(
 #[tokio::test]
 #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
 async fn partial_publish_bulk_never_advances_checkpoint() {
-    let (pool, schema, fixture, service) = setup(5).await;
+    let (pool, schema, fixture, original) = setup(5).await;
+    let service = ElasticsearchService::new(ElasticsearchConfig {
+        bulk_batch_size: 1,
+        ..original.inner.config.clone()
+    })
+    .unwrap();
     fixture.state.lock().unwrap().projection_fail_after = Some(1);
     service
         .rebuild_transport_endpoints(&pool, TransportRebuildMode::NewIndex)
@@ -306,7 +311,7 @@ async fn live_transport_rebuild_resumes_and_preserves_raw_documents() {
         if summary.port_count!=5 || summary.ip_count!=1 {return Err(format!("端点计数错误：{summary:?}"));}
         let current=resumed.send_json_request(ElasticsearchOperation::ScanQuery,Method::POST,&format!("/{}/_search",config.current_endpoint_index),|r|r.json(&json!({"size":20,"query":{"match_all":{}}}))).await?;
         let hits=current.pointer("/hits/hits").and_then(Value::as_array).ok_or("缺少当前端点")?;
-        if hits.len()!=10 || hits.iter().any(|h|h.pointer("/_source/tags")!=Some(&json!([]))) {return Err("当前范围或标签同步错误".into());}
+        if hits.len()!=5 || hits.iter().any(|h|h.pointer("/_source/tags")!=Some(&json!([]))) {return Err("当前范围或标签同步错误".into());}
         let before=resumed.rebuild_index(&config.current_endpoint_index).await?.ok_or("目标不存在")?;
         resumed.send_json_request(ElasticsearchOperation::IndexAdmin,Method::PUT,&format!("/{}/_doc/obsolete",config.current_endpoint_index),|r|r.json(&hits[0]["_source"])).await?;
         let stop=AtomicBool::new(false);
@@ -317,11 +322,11 @@ async fn live_transport_rebuild_resumes_and_preserves_raw_documents() {
         let after=restarted.rebuild_index(&config.current_endpoint_index).await?.ok_or("新目标不存在")?;
         if before.pointer("/settings/index/uuid")==after.pointer("/settings/index/uuid") {return Err("原地模式没有重建索引".into());}
         let count=restarted.send_json_request(ElasticsearchOperation::ScanQuery,Method::POST,&format!("/{}/_count",config.current_endpoint_index),|r|r.json(&json!({"query":{"match_all":{}}}))).await?;
-        if count["count"]!=10 {return Err("原地重建未清除旧投影".into());}
+        if count["count"]!=5 {return Err("原地重建未清除旧投影".into());}
         let completed:Run=serde_json::from_value(load(&pool,STATE_KEY).await?.ok_or("缺少重建断点")?).map_err(|e|e.to_string())?;
         let backup=restarted.rebuild_backup_name(completed.run_id,&config.current_endpoint_index);
         let old_count=restarted.send_json_request(ElasticsearchOperation::ScanQuery,Method::POST,&format!("/{backup}/_count"),|r|r.json(&json!({"query":{"match_all":{}}}))).await?;
-        if old_count["count"]!=11 {return Err("原地重建未保留旧投影备份".into());}
+        if old_count["count"]!=6 {return Err("原地重建未保留旧投影备份".into());}
         let raw_after=restarted.send_json_request(ElasticsearchOperation::ScanQuery,Method::POST,&format!("/{source}/_search"),|r|r.json(&json!({"size":10,"sort":[{"observation_key":"asc"}]}))).await?;
         if raw_before["hits"]!=raw_after["hits"] {return Err("原地重建改写了原始事实".into());}
 
@@ -424,7 +429,7 @@ async fn tag_pages_resume_without_a_full_data_audit() {
 #[ignore = "requires disposable STORAGE_TEST_DATABASE_URL"]
 async fn tag_pages_use_and_close_the_latest_rotated_pit() {
     // Exercise both a short final page and a full final page followed by EOF.
-    for count in [3, 4] {
+    for count in [6, 8] {
         let (pool, schema, fixture, original) = setup(count).await;
         let service = ElasticsearchService::new(ElasticsearchConfig {
             projection_page_size: 3,
@@ -451,7 +456,7 @@ async fn tag_pages_use_and_close_the_latest_rotated_pit() {
             serde_json::from_value(load(&pool, STATE_KEY).await.unwrap().unwrap()).unwrap();
         assert!(run.tag_complete);
         assert!(run.tag_pit_id.is_none());
-        assert_eq!(run.tagged, count as u64 * 2);
+        assert_eq!(run.tagged, count as u64);
         cleanup(&pool, &schema).await;
     }
 }
@@ -783,7 +788,7 @@ async fn full_size_pages_and_parallel_publication_preserve_execution_order() {
                         && d["service"] == "ssh"
                 )
                 .count(),
-            2
+            1
         );
     }
     cleanup(&pool, &schema).await;

@@ -309,7 +309,7 @@ async fn projection_resumes_pages_and_retries_refresh_without_republishing() {
                 .keys()
                 .filter(|(index, _)| index.contains("endpoints-current"))
                 .count(),
-            10
+            5
         );
     }
     let row = pool
@@ -453,7 +453,7 @@ async fn projection_recovers_a_partially_written_page_after_process_loss() {
             .keys()
             .filter(|(index, _)| index.contains("endpoints-current"))
             .count(),
-        4
+        2
     );
     assert_eq!(
         service

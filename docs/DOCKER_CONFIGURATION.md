@@ -188,6 +188,8 @@ docker compose --env-file docker/.env -f docker/compose.example.yml up -d --forc
 | `NM__ELASTICSEARCH__DNS_OBSERVATION_DATA_STREAM` | 字符串 | `network-mapping-dns-observations` | DNS 观察 Data Stream 名称 |
 | `NM__ELASTICSEARCH__DNS_RECORD_INDEX` | 字符串 | `network-mapping-dns-records-v1` | 当前 DNS 记录投影索引 |
 | `NM__ELASTICSEARCH__DNS_OBSERVATION_RETENTION_DAYS` | 整数，天 | `180` | DNS 观察保留期，30–365 |
+| `NM__ELASTICSEARCH__EXECUTION_ENDPOINT_SHARDS` | 整数 | `2` | 执行端点投影索引主分片数，1–32（仅对新建或重建索引生效） |
+| `NM__ELASTICSEARCH__CURRENT_ENDPOINT_SHARDS` | 整数 | `4` | 当前端点投影索引主分片数，1–32（仅对新建或重建索引生效） |
 | `NM__ELASTICSEARCH__SCAN_NUMBER_OF_REPLICAS` | 整数 | `0` | 扫描索引副本数，0–5；单节点示例为 0 |
 | `NM__ELASTICSEARCH__WRITE_WAIT_FOR_ACTIVE_SHARDS` | 字符串 | `1` | Bulk 写入分片等待数，接受 `1`、`all` 或正整数；单节点使用 `1` |
 | `NM__ELASTICSEARCH__INDEX` | 旧字段 | 未使用 | 仅兼容名称，当前配置类型不再使用该字段；应删除，设置不会改变索引 |

@@ -186,7 +186,7 @@ mod tests {
             docs.iter()
                 .filter(|((index, _), _)| index == &service.inner.config.current_endpoint_index)
                 .count(),
-            4
+            2
         );
         for (key, value) in raw {
             assert_eq!(docs.get(&key), Some(&value));
