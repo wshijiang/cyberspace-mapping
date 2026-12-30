@@ -21,8 +21,6 @@ pub(crate) enum Permission {
     ReadResults,
     ReadWebDetection,
     ReadServiceIdentification,
-    SearchAllData,
-    ReadAllAssets,
     AccessAnalysis,
     CreateScan,
     CancelScan,
@@ -33,12 +31,10 @@ pub(crate) enum Permission {
 }
 
 impl Permission {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 10] = [
         Self::ReadResults,
         Self::ReadWebDetection,
         Self::ReadServiceIdentification,
-        Self::SearchAllData,
-        Self::ReadAllAssets,
         Self::AccessAnalysis,
         Self::CreateScan,
         Self::CancelScan,
@@ -56,8 +52,6 @@ impl Permission {
                 ReadResults
                     | ReadWebDetection
                     | ReadServiceIdentification
-                    | SearchAllData
-                    | ReadAllAssets
                     | AccessAnalysis
                     | CreateScan
                     | CancelScan
@@ -69,8 +63,6 @@ impl Permission {
                 ReadResults
                     | ReadWebDetection
                     | ReadServiceIdentification
-                    | SearchAllData
-                    | ReadAllAssets
                     | AccessAnalysis
                     | ExportResults
             ),
@@ -80,9 +72,29 @@ impl Permission {
     }
 }
 
+/// 兼容历史 `user_access_policy` 中可能残留的已废弃全局作用域权限名，
+/// 防止老用户升级后因枚举移除而反序列化失败。
+fn deserialize_permissions<'de, D>(deserializer: D) -> Result<Vec<Permission>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if matches!(entry.as_str(), "search_all_data" | "read_all_assets") {
+            continue;
+        }
+        let permission = serde_json::from_value::<Permission>(Value::String(entry))
+            .map_err(serde::de::Error::custom)?;
+        out.push(permission);
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Policy {
+    #[serde(deserialize_with = "deserialize_permissions")]
     pub permissions: Vec<Permission>,
     pub expires_at: Option<DateTime<Utc>>,
     // Target scope is unrestricted only when both target lists are empty.
@@ -109,12 +121,8 @@ impl Policy {
             permissions: Permission::ALL
                 .into_iter()
                 .filter(|permission| {
-                    !matches!(
-                        permission,
-                        Permission::SearchAllData
-                            | Permission::ReadAllAssets
-                            | Permission::AccessAnalysis
-                    ) && permission.grantable_to(role)
+                    !matches!(permission, Permission::AccessAnalysis)
+                        && permission.grantable_to(role)
                 })
                 .collect(),
             max_priority: if role == USER { 4 } else { 0 },
@@ -207,12 +215,6 @@ impl Policy {
                 || self.permissions.contains(&AccessAnalysis))
         {
             return Err("查看服务识别需要读取结果或平台数据分析权限");
-        }
-        if self.permissions.contains(&SearchAllData) && !self.permissions.contains(&ReadResults) {
-            return Err("访问所有测绘数据需要读取结果权限");
-        }
-        if self.permissions.contains(&ReadAllAssets) && !self.permissions.contains(&ReadResults) {
-            return Err("访问所有资产详情需要读取结果权限");
         }
         if self.permissions.contains(&ExportResults) && !self.permissions.contains(&ReadResults) {
             return Err("导出结果需要读取结果权限");
@@ -483,8 +485,7 @@ impl Access {
                     && path == "/api/access/verify"
                     && self.allows(ExportAudit));
         }
-        // Domain discovery scopes: read-only for restricted users with result access;
-        // which scopes/assets they see is decided by search_all_data/read_all_assets.
+        // Domain discovery scopes: read-only for restricted users with result access.
         if read
             && (path == "/api/domain-scopes"
                 || path == "/api/domain-assets/search"
@@ -881,40 +882,26 @@ mod tests {
     }
 
     #[test]
-    fn global_asset_detail_grant_is_independent_and_requires_results_access() {
-        use Permission::*;
-        for role in [USER, READ_ONLY] {
-            let mut policy = Policy {
-                permissions: vec![ReadAllAssets],
-                ..Policy::default()
-            };
-            assert!(policy.validate(role).is_err());
-            policy.permissions.push(ReadResults);
-            assert!(policy.validate(role).is_ok());
-            let access = scoped(role, policy.permissions);
-            assert!(access.allows(ReadAllAssets));
-            assert!(!access.allows(SearchAllData));
-            assert!(!access.allows(ExportResults));
-            assert!(!access.allows_route(&Method::POST, "/api/task/create"));
-        }
-        assert!(!scoped(AUDITOR, vec![ReadAllAssets]).allows(ReadAllAssets));
-    }
+    fn policy_deserialization_ignores_retired_global_scope_permissions() {
+        let mut policy: Policy = serde_json::from_value(json!({
+            "permissions": [
+                "read_results",
+                "search_all_data",
+                "read_all_assets",
+                "export_results"
+            ]
+        }))
+        .expect("legacy policy with retired global permissions should deserialize");
+        assert_eq!(
+            policy.permissions,
+            vec![Permission::ReadResults, Permission::ExportResults]
+        );
+        assert!(policy.validate(READ_ONLY).is_ok());
 
-    #[test]
-    fn global_search_requires_explicit_grant_and_read_permission() {
-        use Permission::*;
-        for role in [USER, READ_ONLY] {
-            let mut policy = Policy {
-                permissions: vec![SearchAllData],
-                ..Policy::default()
-            };
-            assert!(policy.validate(role).is_err());
-            policy.permissions.push(ReadResults);
-            assert!(policy.validate(role).is_ok());
-            assert!(scoped(role, policy.permissions).allows(SearchAllData));
-            assert!(!scoped(role, vec![ReadResults]).allows(SearchAllData));
-        }
-        assert!(!scoped(AUDITOR, vec![SearchAllData]).allows(SearchAllData));
+        let invalid = serde_json::from_value::<Policy>(json!({
+            "permissions": ["read_results", "nonexistent_permission"]
+        }));
+        assert!(invalid.is_err());
     }
 
     #[test]

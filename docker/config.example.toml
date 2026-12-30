@@ -107,6 +107,8 @@ fallback_to_postgres = false
 url = "http://elasticsearch:9200"
 # 接受正式版 9.5.x 和 9.6.x；可填写任一系列或其具体正式补丁版本。
 expected_version = "9.5.x"
+# execution_endpoint_shards = 2
+# current_endpoint_shards = 4
 scan_number_of_replicas = 0
 write_wait_for_active_shards = "1"
 # 可选认证：API Key 或用户名+密码二选一，不要同时取消这两组的注释。

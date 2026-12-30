@@ -505,7 +505,7 @@ mod tests {
             let job=OsJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:context.clone(),api_client_id:Some(77), publish_global: true };
             let results=service.scan_query(ScanQueryIndex::CurrentEndpoints,&json!({"size":10,"query":{"match_all":{}}})).await?;
             let hits=results.pointer("/hits/hits").and_then(Value::as_array).ok_or("missing enriched hits")?;
-            assert_eq!(hits.len(),3);
+            assert_eq!(hits.len(),1);
             for hit in hits {assert_eq!(hit["_source"]["os"]["family"],"linux");}
             assert_eq!(before,scan_batch_payload_checksum(&context,std::slice::from_ref(&observation))?);
             let receipt=pool.get().await.map_err(|e|e.to_string())?.query_one("SELECT processed_at IS NOT NULL FROM os_detection_outbox WHERE execution_id=1",&[]).await.map_err(|e|e.to_string())?;
@@ -514,7 +514,7 @@ mod tests {
             // OS conclusion, and replaying the older job must not restore it.
             let mut newer=observation.clone(); newer["observation_key"]=json!("ssh-2");newer["banner"]=json!("SSH-2.0-OpenSSH_for_Windows_9.5");
             let event=endpoint_projection_document(&context,&newer,at+1000);
-            let current_id=sha256_hex(format!("user\0{}\0{}\0{}\0tcp",1,"192.0.2.1",2222).as_bytes());
+            let current_id=sha256_hex(format!("global\0{}\0{}\0{}\0tcp",0,"192.0.2.1",2222).as_bytes());
             let mut bulk=String::new(); append_projection_update(&mut bulk,&service.inner.config.current_endpoint_index,&current_id,&event)?;
             let response=service.send_bulk_with_retry("/_bulk",&bulk,false).await?;assert_eq!(response["errors"],false);
             service.enrich_os_page(&job, crate::limits::DEFAULT_EXCERPT_BYTES).await?;

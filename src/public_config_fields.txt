@@ -53,11 +53,13 @@ elasticsearch.bulk_max_retries
 elasticsearch.bulk_retry_initial_ms
 elasticsearch.bulk_total_timeout_seconds
 elasticsearch.current_endpoint_index
+elasticsearch.current_endpoint_shards
 elasticsearch.dns_observation_data_stream
 elasticsearch.dns_observation_retention_days
 elasticsearch.dns_record_index
 elasticsearch.enabled
 elasticsearch.execution_endpoint_index
+elasticsearch.execution_endpoint_shards
 elasticsearch.expected_version
 elasticsearch.fallback_to_postgres
 elasticsearch.index

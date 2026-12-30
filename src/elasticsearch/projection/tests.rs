@@ -75,7 +75,7 @@ async fn api_task_projection_publishes_an_independent_application_scope() {
         .unwrap()
         .documents
         .values()
-        .filter(|v| v["scope_type"] == "api_client" && v["scope_id"] == id)
+        .filter(|v| v["scope_type"] == "global" && v["scope_id"] == 0)
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(documents.len(), 1);
@@ -309,7 +309,7 @@ async fn projection_resumes_pages_and_retries_refresh_without_republishing() {
                 .keys()
                 .filter(|(index, _)| index.contains("endpoints-current"))
                 .count(),
-            10
+            5
         );
     }
     let row = pool
@@ -453,7 +453,7 @@ async fn projection_recovers_a_partially_written_page_after_process_loss() {
             .keys()
             .filter(|(index, _)| index.contains("endpoints-current"))
             .count(),
-        4
+        2
     );
     assert_eq!(
         service
@@ -520,7 +520,7 @@ async fn projection_requires_global_permission_from_the_persisted_execution() {
                 .map(str::to_owned)
         })
         .collect();
-    assert_eq!(scopes, ["user"]);
+    assert_eq!(scopes, ["global"]);
     clean(&pool, &schema).await;
 }
 

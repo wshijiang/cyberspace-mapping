@@ -16,14 +16,8 @@ use crate::handlers::search_dsl::{
 };
 use crate::handlers::tags::AssetTag;
 
-fn search_scope_role(req: &HttpRequest, user: &UserBaseI) -> i32 {
-    if crate::access::Access::from_request(req)
-        .is_some_and(|access| access.allows(crate::access::Permission::SearchAllData))
-    {
-        crate::access::ADMIN
-    } else {
-        user.role
-    }
+fn search_scope_role(_req: &HttpRequest, _user: &UserBaseI) -> i32 {
+    crate::access::ADMIN
 }
 
 const DEFAULT_LIMIT: i64 = 50;

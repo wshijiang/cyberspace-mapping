@@ -299,11 +299,7 @@ impl Principal {
         self.scopes.iter().any(|s| s == scope) && self.policy.scopes.iter().any(|s| s == scope)
     }
     pub fn scope(&self) -> (&str, i32) {
-        if self.policy.data_mode == "owner" {
-            ("user", self.owner_id)
-        } else {
-            ("api_client", self.client_pk)
-        }
+        ("global", 0)
     }
     pub fn project_endpoint(&self, source: &Value, requested: Option<&Vec<String>>) -> Value {
         let mut out = serde_json::Map::new();

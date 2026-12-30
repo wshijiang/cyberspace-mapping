@@ -238,12 +238,7 @@ async fn execute_task(
         task.filter.clone()
     } else {
         elasticsearch
-            .resolve_search_filter(
-                &task.scope_type,
-                task.scope_id,
-                task.filter.clone(),
-                &mut es_took_ms,
-            )
+            .resolve_search_filter("global", 0, task.filter.clone(), &mut es_took_ms)
             .await?
             .0
     };
@@ -377,15 +372,7 @@ async fn run_export(
         let limit = task.page_limit.unwrap_or(50);
         let query_started = Instant::now();
         let page = elasticsearch
-            .search_with_scope(
-                &task.scope_type,
-                task.scope_id,
-                filter.clone(),
-                limit,
-                offset,
-                sort,
-                true,
-            )
+            .search_with_scope("global", 0, filter.clone(), limit, offset, sort, true)
             .await?;
         query_ms += query_started.elapsed().as_millis() as u64;
         matched_total = Some(page.total);
@@ -414,8 +401,8 @@ async fn run_export(
                 let (items, batch_total, next, refreshed_pit) = elasticsearch
                     .search_export_page(
                         &pit_id,
-                        &task.scope_type,
-                        task.scope_id,
+                        "global",
+                        0,
                         filter,
                         sort,
                         search_after.as_ref(),

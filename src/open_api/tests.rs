@@ -113,9 +113,9 @@ fn scopes_fields_and_tag_projection_are_intersections() {
         json!({"port":443})
     );
     p.policy.data_mode = "owner".into();
-    assert_eq!(p.scope(), ("user", 1));
+    assert_eq!(p.scope(), ("global", 0));
     p.policy.data_mode = "application".into();
-    assert_eq!(p.scope(), ("api_client", 1));
+    assert_eq!(p.scope(), ("global", 0));
 }
 
 #[test]

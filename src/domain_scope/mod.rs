@@ -187,8 +187,8 @@ impl From<deadpool_postgres::PoolError> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// What the requesting user may see or change (plan §12). Visibility reuses
-/// the existing `search_all_data` / `read_all_assets` permissions.
+/// What the requesting user may see or change. Read access to all mapping data
+/// is unified under `read_results`; write management stays owner/admin scoped.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Viewer {
     pub user_id: i32,
@@ -204,11 +204,12 @@ impl Viewer {
         let access = Access::from_request(req);
         let admin = user.role == ADMIN;
         let allows = |permission| admin || access.as_ref().is_some_and(|a| a.allows(permission));
+        let can_read = allows(Permission::ReadResults);
         Self {
             user_id: user.id,
             admin,
-            search_all: allows(Permission::SearchAllData),
-            read_all_assets: allows(Permission::ReadAllAssets),
+            search_all: can_read,
+            read_all_assets: can_read,
             can_manage: admin || access.as_ref().is_some_and(Access::allows_automatic_scan),
         }
     }

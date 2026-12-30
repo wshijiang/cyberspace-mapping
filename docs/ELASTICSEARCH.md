@@ -31,6 +31,8 @@ current_endpoint_index = "network-mapping-endpoints-current-v3"
 dns_observation_data_stream = "network-mapping-dns-observations"
 dns_record_index = "network-mapping-dns-records-v1"
 dns_observation_retention_days = 180
+execution_endpoint_shards = 2
+current_endpoint_shards = 4
 scan_number_of_replicas = 1
 write_wait_for_active_shards = "all"
 expected_version = "9.5.x"
@@ -77,8 +79,8 @@ ES 是必需依赖；禁用 ES、禁用读取或启用 PG 回退会被配置检�
 ## 索引与提交协议
 
 - `network-mapping-scan-observations-v1-YYYY.MM`：不可变原始观察，月份由扫描器 `observed_at` 确定。
-- `network-mapping-execution-endpoints-v2`：每次执行的端点投影。
-- `network-mapping-endpoints-current-v3`：`global/user` 权限范围内的当前端点投影。
+- `network-mapping-execution-endpoints-v2`：每次执行的端点投影（默认 `execution_endpoint_shards = 2`）。
+- `network-mapping-endpoints-current-v3`：统一全局（`scope_type = "global"`）当前端点投影（默认 `current_endpoint_shards = 4`）。存量单分片或多作用域实例升级与瘦身迁移步骤见[Elasticsearch 全局资产统一与端点索引分片迁移](ELASTICSEARCH_GLOBAL_SHARDING_MIGRATION.md)。
 - `network-mapping-dns-observations`：DNS 查询证据 Data Stream。
 - `network-mapping-dns-records-v1`：当前 DNS RR 投影。
 

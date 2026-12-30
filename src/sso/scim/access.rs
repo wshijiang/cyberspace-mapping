@@ -25,8 +25,6 @@ pub(super) fn permission_label(permission: Permission) -> &'static str {
         Permission::ReadResults => "read_results",
         Permission::ReadWebDetection => "read_web_detection",
         Permission::ReadServiceIdentification => "read_service_identification",
-        Permission::SearchAllData => "search_all_data",
-        Permission::ReadAllAssets => "read_all_assets",
         Permission::AccessAnalysis => "access_analysis",
         Permission::CreateScan => "create_scan",
         Permission::CancelScan => "cancel_scan",
@@ -47,24 +45,24 @@ pub(super) fn parse_builtin_role(value: &str) -> Option<i32> {
     }
 }
 
-pub(super) fn parse_permission(value: &str) -> Result<Permission, &'static str> {
+pub(super) fn parse_permission(value: &str) -> Result<Option<Permission>, &'static str> {
     let normalized = value.trim().to_ascii_lowercase();
     let key = normalized
         .strip_prefix("permission:")
         .unwrap_or(&normalized);
     match key {
-        "read_results" => Ok(Permission::ReadResults),
-        "read_web_detection" => Ok(Permission::ReadWebDetection),
-        "read_service_identification" => Ok(Permission::ReadServiceIdentification),
-        "search_all_data" => Ok(Permission::SearchAllData),
-        "read_all_assets" => Ok(Permission::ReadAllAssets),
-        "access_analysis" => Ok(Permission::AccessAnalysis),
-        "create_scan" => Ok(Permission::CreateScan),
-        "cancel_scan" => Ok(Permission::CancelScan),
-        "retry_scan" => Ok(Permission::RetryScan),
-        "export_results" => Ok(Permission::ExportResults),
-        "read_audit" => Ok(Permission::ReadAudit),
-        "export_audit" => Ok(Permission::ExportAudit),
+        "read_results" => Ok(Some(Permission::ReadResults)),
+        "read_web_detection" => Ok(Some(Permission::ReadWebDetection)),
+        "read_service_identification" => Ok(Some(Permission::ReadServiceIdentification)),
+        // Retired global scope permissions are ignored so existing IdP mappings keep syncing.
+        "search_all_data" | "read_all_assets" => Ok(None),
+        "access_analysis" => Ok(Some(Permission::AccessAnalysis)),
+        "create_scan" => Ok(Some(Permission::CreateScan)),
+        "cancel_scan" => Ok(Some(Permission::CancelScan)),
+        "retry_scan" => Ok(Some(Permission::RetryScan)),
+        "export_results" => Ok(Some(Permission::ExportResults)),
+        "read_audit" => Ok(Some(Permission::ReadAudit)),
+        "export_audit" => Ok(Some(Permission::ExportAudit)),
         _ => Err("Unsupported permission in SCIM entitlements"),
     }
 }
@@ -197,8 +195,9 @@ pub(super) fn resolve_from_names(
 fn parse_unique_permissions(raw_perms: &[String]) -> Result<Vec<Permission>, &'static str> {
     let mut out = Vec::new();
     for raw in raw_perms {
-        let perm = parse_permission(raw)?;
-        if !out.contains(&perm) {
+        if let Some(perm) = parse_permission(raw)?
+            && !out.contains(&perm)
+        {
             out.push(perm);
         }
     }

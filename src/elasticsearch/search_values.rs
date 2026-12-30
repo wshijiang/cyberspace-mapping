@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(body["timeout"], "350ms");
         assert_eq!(
             body["query"]["bool"]["filter"],
-            json!([{"term":{"scope_type":"user"}}, {"term":{"scope_id":7}}])
+            json!([{"term":{"scope_type":"global"}}, {"term":{"scope_id":0}}])
         );
         assert_eq!(body["aggs"]["values"]["terms"]["size"], VALUE_LIMIT);
         let scope = asset_search_scope(crate::access::ADMIN, 7);

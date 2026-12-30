@@ -467,8 +467,15 @@ impl ElasticsearchService {
                 None if run.phase == Phase::Initializing
                     && !run.target_uuids.contains_key(name) =>
                 {
-                    let mut definition =
-                        scan_endpoint_index_definition(self.inner.config.scan_number_of_replicas);
+                    let shards = if name == &self.inner.config.execution_endpoint_index {
+                        self.inner.config.execution_endpoint_shards
+                    } else {
+                        self.inner.config.current_endpoint_shards
+                    };
+                    let mut definition = scan_endpoint_index_definition_with_shards(
+                        self.inner.config.scan_number_of_replicas,
+                        shards,
+                    );
                     definition["mappings"]["_meta"]["rebuild_run_id"] = json!(run.run_id);
                     definition["settings"]["refresh_interval"] = json!("-1");
                     self.send_json_request(
