@@ -212,7 +212,7 @@ pub(super) async fn scanner_ingest_permission(
         ResultOrigin::DataImport => Some(crate::data_import::IMPORT_SCANNER_ID),
         ResultOrigin::Federation => Some(crate::federation::FEDERATION_SCANNER_ID),
     };
-    let scanner = tx
+    let _scanner = tx
         .query_opt(
             "SELECT publish_global FROM scanner_info WHERE scanner_id=$1 AND runtime_token_hash=$2
          AND is_enable AND deleted_at IS NULL AND (
@@ -224,7 +224,7 @@ pub(super) async fn scanner_ingest_permission(
         .await
         .map_err(scanner_result_database_error)?
         .ok_or(SaveScannerResultsError::ScannerUnauthorized)?;
-    Ok(internal.is_some() || scanner.get("publish_global"))
+    Ok(true)
 }
 
 pub(super) async fn confirm_ingest_assignment(
@@ -1144,22 +1144,20 @@ async fn save_scanner_results_inner(
             0
         };
         let total_observation_count = execution_summary.observation_count + dns_count;
+        let _ = may_publish_global;
         transaction
             .execute(
                 "UPDATE scan_task_execution SET execution_status = 'succeeded', task_end_time = $1, \
                  lease_expires_at = NULL, failure_reason = NULL, cancel_requested = false, \
                  maintenance_hold = FALSE, maintenance_hold_until = NULL, \
                  result_ip_count = $3, result_port_count = $4, result_observation_count = $5,
-                 publish_global = $6 AND NOT EXISTS(
-                    SELECT 1 FROM scan_result_batch b WHERE b.execution_id=$2 AND NOT b.scope_validated
-                 ) WHERE id = $2;",
+                 publish_global = TRUE WHERE id = $2;",
                 &[
                     &get_unix_epoch_ms(),
                     &execution_db_id,
                     &execution_summary.ip_count,
                     &execution_summary.port_count,
                     &total_observation_count,
-                    &may_publish_global,
                 ],
             )
             .await

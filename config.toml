@@ -152,6 +152,9 @@ current_endpoint_index = "network-mapping-endpoints-current-v3"
 dns_observation_data_stream = "network-mapping-dns-observations"
 dns_record_index = "network-mapping-dns-records-v1"
 dns_observation_retention_days = 180
+# 端点投影索引主分片数（仅对新建或重建的索引生效；存量索引需离线 _reindex/_clone 调整）。
+execution_endpoint_shards = 2
+current_endpoint_shards = 4
 # 当前开发环境为单节点：副本无法分配，设为 0 可保持集群 green。
 # 多节点生产环境可设为 1 或更高，并同步调整 write_wait_for_active_shards。
 scan_number_of_replicas = 0

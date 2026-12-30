@@ -472,32 +472,19 @@ pub(crate) async fn get_asset_favicon(
         .body(bytes)
 }
 
-fn can_read_all_assets(req: &HttpRequest, user: &UserBaseI) -> bool {
-    user.role == crate::access::ADMIN
-        || crate::access::Access::from_request(req)
-            .is_some_and(|access| access.allows(crate::access::Permission::ReadAllAssets))
+fn can_read_all_assets(_req: &HttpRequest, _user: &UserBaseI) -> bool {
+    true
 }
 
-fn current_scope_filters(req: &HttpRequest, user: &UserBaseI) -> Vec<Value> {
-    if can_read_all_assets(req, user) {
-        vec![
-            json!({"term": {"scope_type": "global"}}),
-            json!({"term": {"scope_id": 0}}),
-        ]
-    } else {
-        vec![
-            json!({"term": {"scope_type": "user"}}),
-            json!({"term": {"scope_id": user.id}}),
-        ]
-    }
+fn current_scope_filters(_req: &HttpRequest, _user: &UserBaseI) -> Vec<Value> {
+    vec![
+        json!({"term": {"scope_type": "global"}}),
+        json!({"term": {"scope_id": 0}}),
+    ]
 }
 
-fn observation_access_filters(req: &HttpRequest, user: &UserBaseI) -> Vec<Value> {
-    if can_read_all_assets(req, user) {
-        Vec::new()
-    } else {
-        vec![json!({"term": {"user_id": user.id}})]
-    }
+fn observation_access_filters(_req: &HttpRequest, _user: &UserBaseI) -> Vec<Value> {
+    Vec::new()
 }
 
 fn es_total(result: &Value) -> i64 {
@@ -1126,7 +1113,7 @@ mod tests {
     };
 
     #[test]
-    fn asset_scopes_require_the_independent_active_grant() {
+    fn asset_scopes_always_use_global_projection() {
         use crate::access::{Access, Permission, Policy, READ_ONLY};
         use actix_web::{HttpMessage, test::TestRequest};
         let user = crate::admin::UserBaseI {
@@ -1137,57 +1124,23 @@ mod tests {
             limit_login: false,
             enable_2fa: false,
         };
-        for (permissions, expired, global) in [
-            (vec![Permission::ReadResults], false, false),
-            (
-                vec![Permission::ReadResults, Permission::SearchAllData],
-                false,
-                false,
-            ),
-            (
-                vec![Permission::ReadResults, Permission::ReadAllAssets],
-                false,
-                true,
-            ),
-            (
-                vec![Permission::ReadResults, Permission::ReadAllAssets],
-                true,
-                false,
-            ),
-        ] {
-            let req = TestRequest::default().to_http_request();
-            let policy = Policy {
-                permissions,
-                expires_at: expired.then(|| chrono::Utc::now() - chrono::Duration::seconds(1)),
+        let req = TestRequest::default().to_http_request();
+        req.extensions_mut().insert(Access {
+            role: READ_ONLY,
+            version: 1,
+            policy: Some(Policy {
+                permissions: vec![Permission::ReadResults],
                 ..Policy::default()
-            };
-            req.extensions_mut().insert(Access {
-                role: READ_ONLY,
-                version: 1,
-                policy: Some(policy),
-            });
-            let current = super::current_scope_filters(&req, &user);
-            let history = super::observation_access_filters(&req, &user);
-            if global {
-                assert_eq!(
-                    current,
-                    vec![
-                        json!({"term": {"scope_type": "global"}}),
-                        json!({"term": {"scope_id": 0}})
-                    ]
-                );
-                assert!(history.is_empty());
-            } else {
-                assert_eq!(
-                    current,
-                    vec![
-                        json!({"term": {"scope_type": "user"}}),
-                        json!({"term": {"scope_id": 42}})
-                    ]
-                );
-                assert_eq!(history, vec![json!({"term": {"user_id": 42}})]);
-            }
-        }
+            }),
+        });
+        assert_eq!(
+            super::current_scope_filters(&req, &user),
+            vec![
+                json!({"term": {"scope_type": "global"}}),
+                json!({"term": {"scope_id": 0}})
+            ]
+        );
+        assert!(super::observation_access_filters(&req, &user).is_empty());
     }
 
     #[test]

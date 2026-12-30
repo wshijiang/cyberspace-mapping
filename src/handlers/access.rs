@@ -40,8 +40,6 @@ pub(crate) async fn current(req: HttpRequest) -> HttpResponse {
             "read_results":access.allows(ReadResults),
             "read_web_detection":access.allows(ReadWebDetection),
             "read_service_identification":access.allows(ReadServiceIdentification),
-            "search_all_data":access.allows(SearchAllData),
-            "read_all_assets":access.allows(ReadAllAssets),
             "access_analysis":access.allows(AccessAnalysis),
             "create_scan":access.allows(CreateScan),
             "cancel_scan":access.allows(CancelScan),

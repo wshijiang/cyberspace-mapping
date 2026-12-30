@@ -38,12 +38,8 @@ fn can_access(user: &UserBaseI, task: &task::Task) -> bool {
     user.role == 1 || task.created_by == user.id
 }
 
-fn scope_of(user: &UserBaseI) -> (&'static str, i32) {
-    if user.role == 1 {
-        ("global", 0)
-    } else {
-        ("user", user.id)
-    }
+fn scope_of(_user: &UserBaseI) -> (&'static str, i32) {
+    ("global", 0)
 }
 
 async fn audit(

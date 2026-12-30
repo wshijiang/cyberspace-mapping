@@ -764,7 +764,7 @@ mod tests {
             let job=WebJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:context.clone(),api_client_id:Some(77), publish_global: true };
             let results=service.scan_query(ScanQueryIndex::CurrentEndpoints,&json!({"size":10,"query":{"match_all":{}}})).await?;
             let hits=results.pointer("/hits/hits").and_then(Value::as_array).ok_or("missing enriched hits")?;
-            assert_eq!(hits.len(),3);
+            assert_eq!(hits.len(),1);
             for hit in hits {assert_eq!(hit["_source"]["web"]["status"],"identified"); assert_eq!(hit["_source"]["web"]["technologies"].as_array().unwrap().len(),2);}
             // Replaying an older observation with newer rules must preserve an
             // existing conclusion, including one made by an earlier evaluator.

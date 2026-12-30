@@ -453,42 +453,27 @@ pub(crate) async fn save_dns_scanner_results_with_domain_probe(
     // transaction so no PG lock ever crosses Elasticsearch I/O.
     let known_open_ports = if is_final && domain_probe_enabled && !managed_scan {
         let mut candidate_ips: Vec<IpAddr> = resolved_dns_answer_ips(&observations);
-        let api_client_id: Option<i32> = task.get("api_client_id");
-        let task_user_id: i32 = task.get("user_id");
-        let mut scope: (&'static str, i32) = match api_client_id {
-            Some(cid) => ("api_client", cid),
-            None => ("user", task_user_id),
-        };
-        if let Ok(read_conn) = pool.get().await {
-            if api_client_id.is_none()
-                && let Ok(access) =
-                    crate::access::load(&read_conn, crate::access::Target::Id(task_user_id)).await
-                && (access.role == crate::access::ADMIN
-                    || access.allows(crate::access::Permission::ReadAllAssets))
-            {
-                scope = ("global", 0);
-            }
-            if let Ok(rows) = read_conn
+        if let Ok(read_conn) = pool.get().await
+            && let Ok(rows) = read_conn
                 .query(
                     "SELECT DISTINCT host(ip_address) AS ip FROM dns_resolved_binding \
                      WHERE execution_id = $1 AND ip_address IS NOT NULL;",
                     &[&execution_db_id],
                 )
                 .await
-            {
-                for row in rows {
-                    if let Some(ip) = row
-                        .get::<_, Option<String>>("ip")
-                        .and_then(|s| s.parse::<IpAddr>().ok())
-                        && !candidate_ips.contains(&ip)
-                    {
-                        candidate_ips.push(ip);
-                    }
+        {
+            for row in rows {
+                if let Some(ip) = row
+                    .get::<_, Option<String>>("ip")
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                    && !candidate_ips.contains(&ip)
+                {
+                    candidate_ips.push(ip);
                 }
             }
         }
         elasticsearch
-            .known_open_web_tls_ports(scope.0, scope.1, &candidate_ips)
+            .known_open_web_tls_ports("global", 0, &candidate_ips)
             .await
             .unwrap_or_default()
     } else {

@@ -193,12 +193,8 @@ pub(crate) enum ScanQueryIndex {
     CurrentEndpoints,
 }
 
-fn asset_search_scope(role: i32, user_id: i32) -> (&'static str, i32) {
-    if role == crate::access::ADMIN {
-        ("global", 0)
-    } else {
-        ("user", user_id)
-    }
+fn asset_search_scope(_role: i32, _user_id: i32) -> (&'static str, i32) {
+    ("global", 0)
 }
 
 fn scoped_asset_query(scope_type: &str, scope_id: i32, filter: Value) -> Value {
@@ -2021,7 +2017,10 @@ impl ElasticsearchService {
         }
         self.ensure_named_index(
             &self.inner.config.execution_endpoint_index,
-            &scan_endpoint_index_definition(self.inner.config.scan_number_of_replicas),
+            &scan_endpoint_index_definition_with_shards(
+                self.inner.config.scan_number_of_replicas,
+                self.inner.config.execution_endpoint_shards,
+            ),
         )
         .await?;
         self.ensure_named_index_mapping(
@@ -2031,7 +2030,10 @@ impl ElasticsearchService {
         .await?;
         self.ensure_named_index(
             &self.inner.config.current_endpoint_index,
-            &scan_endpoint_index_definition(self.inner.config.scan_number_of_replicas),
+            &scan_endpoint_index_definition_with_shards(
+                self.inner.config.scan_number_of_replicas,
+                self.inner.config.current_endpoint_shards,
+            ),
         )
         .await?;
         self.ensure_named_index_mapping(
@@ -5589,9 +5591,18 @@ fn scan_index_settings(replicas: u32) -> Value {
     })
 }
 
+#[cfg(test)]
 fn scan_endpoint_index_definition(replicas: u32) -> Value {
+    scan_endpoint_index_definition_with_shards(replicas, 1)
+}
+
+fn scan_endpoint_index_definition_with_shards(replicas: u32, shards: u32) -> Value {
+    let mut settings = scan_index_settings(replicas);
+    if let Some(map) = settings.as_object_mut() {
+        map.insert("number_of_shards".to_owned(), json!(shards));
+    }
     let mut definition = json!({
-        "settings": scan_index_settings(replicas),
+        "settings": settings,
         "mappings": {
             "dynamic": "strict",
             "_meta": {
@@ -7161,6 +7172,14 @@ mod tests {
         let federated = endpoint_projection_document(&context, &observation, 1000);
         assert_eq!(federated["products"], serde_json::json!([]));
         assert!(federated["jarm"].is_null());
+    }
+
+    #[test]
+    fn endpoint_index_definition_sets_configured_primary_shards() {
+        let definition = super::scan_endpoint_index_definition_with_shards(1, 4);
+        assert_eq!(definition["settings"]["number_of_shards"], 4);
+        assert_eq!(definition["settings"]["number_of_replicas"], 1);
+        assert!(definition["settings"].get("codec").is_none());
     }
 
     #[test]

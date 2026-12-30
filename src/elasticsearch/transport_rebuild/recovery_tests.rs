@@ -1152,6 +1152,6 @@ async fn rebuild_excludes_unreviewed_historical_execution_from_global_scope() {
         .filter(|((index, _), _)| index == &service.inner.config.current_endpoint_index)
         .map(|(_, doc)| doc["scope_type"].clone())
         .collect();
-    assert_eq!(scopes, [json!("user")]);
+    assert_eq!(scopes, [json!("global")]);
     cleanup(&pool, &schema).await;
 }

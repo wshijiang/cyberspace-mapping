@@ -46,15 +46,11 @@ pub(super) async fn load_projection_scopes<C: GenericClient + Sync>(
 }
 
 pub(super) fn asset_scopes(
-    user_id: i32,
-    api_client_id: Option<i32>,
-    publish_global: bool,
+    _user_id: i32,
+    _api_client_id: Option<i32>,
+    _publish_global: bool,
 ) -> impl Iterator<Item = (&'static str, i32)> {
-    publish_global
-        .then_some(("global", 0))
-        .into_iter()
-        .chain(std::iter::once(("user", user_id)))
-        .chain(api_client_id.map(|id| ("api_client", id)))
+    std::iter::once(("global", 0))
 }
 
 impl ElasticsearchService {

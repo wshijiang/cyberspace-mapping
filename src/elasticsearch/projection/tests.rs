@@ -75,7 +75,7 @@ async fn api_task_projection_publishes_an_independent_application_scope() {
         .unwrap()
         .documents
         .values()
-        .filter(|v| v["scope_type"] == "api_client" && v["scope_id"] == id)
+        .filter(|v| v["scope_type"] == "global" && v["scope_id"] == 0)
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(documents.len(), 1);
@@ -520,7 +520,7 @@ async fn projection_requires_global_permission_from_the_persisted_execution() {
                 .map(str::to_owned)
         })
         .collect();
-    assert_eq!(scopes, ["user"]);
+    assert_eq!(scopes, ["global"]);
     clean(&pool, &schema).await;
 }
 

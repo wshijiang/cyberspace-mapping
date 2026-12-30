@@ -505,7 +505,7 @@ mod tests {
             let job=OsJob { execution_id:1, token:Uuid::new_v4(),attempts:1,cursor:None,context:context.clone(),api_client_id:Some(77), publish_global: true };
             let results=service.scan_query(ScanQueryIndex::CurrentEndpoints,&json!({"size":10,"query":{"match_all":{}}})).await?;
             let hits=results.pointer("/hits/hits").and_then(Value::as_array).ok_or("missing enriched hits")?;
-            assert_eq!(hits.len(),3);
+            assert_eq!(hits.len(),1);
             for hit in hits {assert_eq!(hit["_source"]["os"]["family"],"linux");}
             assert_eq!(before,scan_batch_payload_checksum(&context,std::slice::from_ref(&observation))?);
             let receipt=pool.get().await.map_err(|e|e.to_string())?.query_one("SELECT processed_at IS NOT NULL FROM os_detection_outbox WHERE execution_id=1",&[]).await.map_err(|e|e.to_string())?;

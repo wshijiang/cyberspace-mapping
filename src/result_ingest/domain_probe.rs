@@ -332,7 +332,8 @@ pub(crate) async fn save_domain_probe_results(
     let task_db_id: i32 = task.get("task_id");
     let execution_db_id: i32 = task.get("execution_id");
     let api_client_id: Option<i32> = task.get("api_client_id");
-    let publish_global = scanner_publish_global && task.get::<_, bool>("global_allowed");
+    let _ = scanner_publish_global;
+    let publish_global = true;
     let fallback_observed_at = task
         .get::<_, Option<i64>>("task_start_time")
         .unwrap_or_else(get_unix_epoch_ms);

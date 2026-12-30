@@ -522,6 +522,8 @@ pub struct ElasticsearchConfig {
     pub dns_observation_data_stream: String,
     pub dns_record_index: String,
     pub dns_observation_retention_days: u16,
+    pub execution_endpoint_shards: u32,
+    pub current_endpoint_shards: u32,
     pub scan_number_of_replicas: u32,
     /// Bulk 写入等待的分片副本数；单节点应使用 `1`（仅主分片）。
     pub write_wait_for_active_shards: String,
@@ -588,6 +590,8 @@ impl fmt::Debug for ElasticsearchConfig {
                 "dns_observation_retention_days",
                 &self.dns_observation_retention_days,
             )
+            .field("execution_endpoint_shards", &self.execution_endpoint_shards)
+            .field("current_endpoint_shards", &self.current_endpoint_shards)
             .field("scan_number_of_replicas", &self.scan_number_of_replicas)
             .field(
                 "write_wait_for_active_shards",
@@ -644,6 +648,8 @@ impl Default for ElasticsearchConfig {
             dns_observation_data_stream: "network-mapping-dns-observations".to_owned(),
             dns_record_index: "network-mapping-dns-records-v1".to_owned(),
             dns_observation_retention_days: 180,
+            execution_endpoint_shards: 2,
+            current_endpoint_shards: 4,
             scan_number_of_replicas: 0,
             write_wait_for_active_shards: "1".to_owned(),
             expected_version: "9.5.x".to_owned(),
@@ -845,6 +851,12 @@ impl SelfChecking for ElasticsearchConfig {
         }
         if self.scan_migration_checkpoint_batches == 0 {
             return Err("elasticsearch.scan_migration_checkpoint_batches 必须大于 0".into());
+        }
+        if !(1..=32).contains(&self.execution_endpoint_shards) {
+            return Err("elasticsearch.execution_endpoint_shards 必须在 1 到 32 之间".into());
+        }
+        if !(1..=32).contains(&self.current_endpoint_shards) {
+            return Err("elasticsearch.current_endpoint_shards 必须在 1 到 32 之间".into());
         }
         if self.scan_number_of_replicas > 5 {
             return Err("elasticsearch.scan_number_of_replicas 必须在 0 到 5 之间".into());
@@ -2974,6 +2986,8 @@ mod tests {
         assert_eq!(config.scan_migration_concurrency, 4);
         assert!(config.scan_migration_page_size >= config.scan_migration_concurrency);
         assert_eq!(config.bulk_max_retries, 4);
+        assert_eq!(config.execution_endpoint_shards, 2);
+        assert_eq!(config.current_endpoint_shards, 4);
         assert_eq!(config.scan_number_of_replicas, 0);
         assert_eq!(config.write_wait_for_active_shards, "1");
         assert_eq!(config.bulk_total_timeout_seconds, 25);
