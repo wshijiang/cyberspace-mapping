@@ -21,9 +21,17 @@
 | `nbns` | UDP/137 | 默认候选；单播 NBSTAT 节点状态查询并校验事务 ID 与响应标志，不保留主机名或 MAC |
 | `sip` | UDP/5060 | 默认候选；最小 `OPTIONS` 请求（含 RFC 3581 `rport`）并关联随机 `Call-ID` 与 `CSeq`，记录状态码 |
 | `memcached_udp` → `service=memcached` | UDP/11211 | 默认候选；带随机 Request ID 的 UDP 帧头 `version` 查询，校验帧头并提取版本 |
+| `ike` | UDP/500 | 默认候选；最小 IKEv2 `IKE_SA_INIT` 携带随机 8 字节 Initiator SPI，校验 SPI、版本、交换类型与载荷链结构 |
+| `ipmi` | UDP/623 | 默认候选；无凭据 RMCP v6 / ASF Presence Ping（随机 Tag），校验 28 字节 Presence Pong 与 IPMI 支持位 |
+| `cldap` | UDP/389 | 默认候选；无凭据 UDP LDAPv3 Root DSE 搜索，校验随机 Message ID 与 BER 响应结构，不保留目录内容 |
+| `l2tp` | UDP/1701 | 默认候选；最小 L2TPv2 `SCCRQ`（随机 Assigned Tunnel ID），校验回传 Tunnel ID、`Nr=1` 与 AVP 帧结构 |
 | `nats` | TCP/4222 | 默认候选；校验服务端 `INFO` JSON 问候（`proto` 与 `version`），不保留 `server_id` |
 | `socks5` | TCP/1080 | 默认候选；仅发送 RFC 1928 方法协商 `[0x05, 0x01, 0x00]`，记录协商认证方式，不发起转发 |
 | `rtsp` | TCP/554 / 8554 | 默认候选；发送带随机 `CSeq` 的 `OPTIONS * RTSP/1.0` 请求并关联校验响应 |
+| `kafka` | TCP/9092 | 默认候选；发送 `ApiVersions` v0（随机 32-bit `CorrelationId`），校验长度分帧、回传 ID 与合法 API 版本数组 |
+| `cassandra` | TCP/9042 | 默认候选；发送 CQL v4 `OPTIONS`（随机 16-bit `stream` ID），校验 `SUPPORTED` 响应及 `CQL_VERSION` |
+| `clickhouse_native` | TCP/9000 | 默认候选；发送原生 `Client::Hello`，校验 `Server::Hello` 或结构化 `Server::Exception` 后立即关闭，不保留堆栈或执行查询 |
+| `rsync` | TCP/873 | 默认候选；只读校验服务端 `@RSYNCD:` 协议版本问候，不列举模块或传输文件 |
 | `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
 | `elasticsearch_transport` | TCP/9300 等 | 默认候选。明文或验证证书的 TLS，按请求 ID 校验两种原生 Transport 握手。结果为 Elasticsearch 兼容 Transport |
 | `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |
@@ -57,9 +65,9 @@
 
 节点必须声明所选协议和足够的探测预算。先升级服务端，再配套升级扫描节点和 IPC 3 Worker，最后升级控制台。显式盘点只执行所选协议的应用层确认。明文 LDAP 返回合法拒绝时仍可确认协议；LDAPS 和 AMQPS 需先完成证书校验。AMQP 范围为 0-9-1。
 
-节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送一个剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 38，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
+节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 45，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
 
-先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算提高到 37 或 38。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
+先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算自动提升至 45（旧节点按 38/41 兼容）。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
 
 Elasticsearch 兼容 Transport 可在任意任务 TCP 端口参与自动回退。定向任务使用 `required_services: ["elasticsearch_transport"]`。可设置 `server_name` 和 `tls_ca_pem` 验证 TLS，任务未配置客户端证书时，需要双向 TLS 的服务可能无法确认。该识别只发起 Transport 握手，版本字段表示线协议版本。
 

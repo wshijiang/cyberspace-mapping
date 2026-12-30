@@ -24,8 +24,9 @@ pub fn default_service_runtime() -> u64 {
     1800
 }
 
-pub(crate) const MAX_SERVICE_PROBES: usize = 41;
-const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 38;
+pub(crate) const MAX_SERVICE_PROBES: usize = 45;
+const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 41;
+const LEGACY_SERVICE_PROBE_BUDGET: i32 = 38;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScannerRuntimeConfig {
@@ -481,10 +482,17 @@ where
                     to_jsonb(CASE \
                         WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int \
                         WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $4 THEN $4::int \
+                        WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $5 THEN $5::int \
                         ELSE 8 END)) \
          FROM scanner_info WHERE scanner_id = $1 AND deleted_at IS NULL \
          ON CONFLICT (scanner_id) DO NOTHING;",
-            &[&scanner_id, &document, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
+            &[
+                &scanner_id,
+                &document,
+                &supported_budget,
+                &PREVIOUS_SERVICE_PROBE_BUDGET,
+                &LEGACY_SERVICE_PROBE_BUDGET,
+            ],
         )
         .await?;
     client.execute(
@@ -525,6 +533,7 @@ where
                     CASE
                         WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $2 THEN $2::int
                         WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int
+                        WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $4 THEN $4::int
                         ELSE 8 END AS supported_budget,
                     (c.document #>> '{service_detection,max_probes_per_endpoint}')::int AS current_budget,
                     c.document #> '{service_detection,target_timeout_seconds}' = '15'::jsonb AS shorten_timeout
@@ -535,7 +544,7 @@ where
                AND r.document = c.document
                AND r.change_reason IN ('initial defaults', 'enable JARM for initial defaults', 'update service detection defaults')
          ), defaults AS (
-             SELECT *, current_budget IN (8, $3) AND current_budget < supported_budget AS raise_budget FROM budgets
+             SELECT *, current_budget IN (8, $3, $4) AND current_budget < supported_budget AS raise_budget FROM budgets
          ), upgraded AS (
              UPDATE scanner_runtime_configuration c SET
                document = jsonb_set(jsonb_set(c.document, '{service_detection,max_probes_per_endpoint}',
@@ -549,7 +558,7 @@ where
          ) INSERT INTO scanner_runtime_configuration_revision
            (scanner_id, revision, schema_version, document, change_reason)
          SELECT scanner_id, revision, schema_version, document, 'update service detection defaults' FROM upgraded;",
-        &[&scanner_id, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
+        &[&scanner_id, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET, &LEGACY_SERVICE_PROBE_BUDGET],
     ).await?;
     Ok(())
 }
@@ -560,6 +569,8 @@ fn supported_service_probe_budget(max_supported_service_probes: u16) -> i32 {
         MAX_SERVICE_PROBES as i32
     } else if probes >= PREVIOUS_SERVICE_PROBE_BUDGET {
         PREVIOUS_SERVICE_PROBE_BUDGET
+    } else if probes >= LEGACY_SERVICE_PROBE_BUDGET {
+        LEGACY_SERVICE_PROBE_BUDGET
     } else {
         8
     }
@@ -584,7 +595,10 @@ fn needs_configuration_upgrade(
     }
     let supported_budget = supported_service_probe_budget(max_supported_service_probes);
     current_budget.is_some_and(|budget| {
-        (budget == 8 || budget == PREVIOUS_SERVICE_PROBE_BUDGET) && budget < supported_budget
+        (budget == 8
+            || budget == LEGACY_SERVICE_PROBE_BUDGET
+            || budget == PREVIOUS_SERVICE_PROBE_BUDGET)
+            && budget < supported_budget
     })
 }
 

@@ -16,7 +16,7 @@ pub(crate) const UDP_RANGE_PLAN_VERSION: u16 = 4;
 pub const DEFAULT_SCAN_PORTS: &str = "1-11000,11211,20000,27017,47808,11210,11300,11371,12174,13720,13721,16379,16992,16993,17185,19071,26379,27018,27019,28015,29015,34962-34964,37777,44818,50000,50090,51413,51820,60010,60030,61613,61616,62078,64738";
 /// Historical full-port default; existing tasks keep it and stay reusable.
 pub const LEGACY_FULL_SCAN_PORTS: &str = "1-65535";
-pub(crate) const UDP_INVENTORY_SERVICES: [&str; 16] = [
+pub(crate) const UDP_INVENTORY_SERVICES: [&str; 20] = [
     "dns_udp",
     "enip_udp",
     "bacnet",
@@ -33,8 +33,12 @@ pub(crate) const UDP_INVENTORY_SERVICES: [&str; 16] = [
     "nbns",
     "sip",
     "memcached_udp",
+    "ike",
+    "ipmi",
+    "cldap",
+    "l2tp",
 ];
-pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 10] = [
+pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 14] = [
     "ldap",
     "ldaps",
     "amqp",
@@ -45,8 +49,12 @@ pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 10] = [
     "nats",
     "socks5",
     "rtsp",
+    "kafka",
+    "cassandra",
+    "clickhouse_native",
+    "rsync",
 ];
-const DEFAULT_UDP_SERVICES: [&str; 16] = UDP_INVENTORY_SERVICES;
+const DEFAULT_UDP_SERVICES: [&str; 20] = UDP_INVENTORY_SERVICES;
 
 /// Expands a comma-separated port expression (`80,443,8000-8010`) into a set.
 /// Returns `None` for malformed segments so callers can fail closed.
@@ -133,7 +141,7 @@ fn skip_open_tcp() -> bool {
     true
 }
 
-pub(crate) const TCP_PROBES: [&str; 41] = [
+pub(crate) const TCP_PROBES: [&str; 45] = [
     "modbus",
     "enip",
     "s7",
@@ -175,6 +183,10 @@ pub(crate) const TCP_PROBES: [&str; 41] = [
     "nats",
     "socks5",
     "rtsp",
+    "kafka",
+    "cassandra",
+    "clickhouse_native",
+    "rsync",
 ];
 
 impl TransportInventory {

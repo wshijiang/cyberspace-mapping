@@ -2559,5 +2559,440 @@
     ],
     "confidence": "high",
     "usage": "response_marker"
+  },
+  {
+    "id": "ollama-root",
+    "technology": "ollama",
+    "name": "Ollama",
+    "category": "application",
+    "source": "ollama_root",
+    "pattern": "^Ollama is running$",
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "open-webui-ui",
+    "technology": "open-webui",
+    "name": "Open WebUI",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Open WebUI$"
+      }
+    ],
+    "any": [
+      {
+        "source": "selector",
+        "selector": "div#splash-screen",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[rel=\"search\" i][href=\"/opensearch.xml\"][title=\"Open WebUI\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "img#logo[src=\"/static/splash.png\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "mlflow-ui",
+    "technology": "mlflow",
+    "name": "MLflow",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^MLflow$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#root",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[href*=\"static-files/\"], script[src*=\"static-files/\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "comfyui-ui",
+    "technology": "comfyui",
+    "name": "ComfyUI",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^ComfyUI$"
+      }
+    ],
+    "any": [
+      {
+        "source": "selector",
+        "selector": "link[href$=\"user.css\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "script[src*=\"scripts/app.js\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#vue-app",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "argocd-ui",
+    "technology": "argocd",
+    "name": "Argo CD",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Argo CD$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#app",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[rel=\"icon\" i][href*=\"assets/favicon/\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "harbor-ui",
+    "technology": "harbor",
+    "name": "Harbor",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Harbor$"
+      },
+      {
+        "source": "selector",
+        "selector": "harbor-app",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "nexus-server",
+    "technology": "nexus",
+    "name": "Sonatype Nexus",
+    "category": "application",
+    "source": "header",
+    "field": "server",
+    "pattern": "(?i)^nexus/([0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:-[0-9A-Za-z.]+)?)(?:\\s|$)",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "nexus-ui",
+    "technology": "nexus",
+    "name": "Sonatype Nexus",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Nexus Repository Manager$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[href*=\"nexus-rapture\"], script[src*=\"nexus-rapture\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "rancher-header",
+    "technology": "rancher",
+    "name": "Rancher",
+    "category": "application",
+    "source": "header_name",
+    "field": "x-api-cattle-auth",
+    "pattern": "^x-api-cattle-auth$",
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "rancher-ui",
+    "technology": "rancher",
+    "name": "Rancher",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Rancher$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#app",
+        "pattern": "^$"
+      }
+    ],
+    "any": [
+      {
+        "source": "selector",
+        "selector": "base[href=\"/dashboard/\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[href*=\"/dashboard/favicon\"]",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "script[src*=\"/dashboard/\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "proxmox-ve-server",
+    "technology": "proxmox-ve",
+    "name": "Proxmox VE",
+    "category": "application",
+    "source": "header",
+    "field": "server",
+    "pattern": "(?i)^pve-api-daemon(?:/[0-9]+(?:\\.[0-9]+)*)?$",
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "proxmox-ve-ui",
+    "technology": "proxmox-ve",
+    "name": "Proxmox VE",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "Proxmox Virtual Environment$"
+      },
+      {
+        "source": "selector",
+        "selector": "script[src*=\"/pve2/js/pvemanagerlib.js\"]",
+        "attribute": "src",
+        "pattern": "/pve2/js/pvemanagerlib\\.js(?:\\?ver=([0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:-[0-9]+)?))?",
+        "version_group": 1
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "uptime-kuma-ui",
+    "technology": "uptime-kuma",
+    "name": "Uptime Kuma",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Uptime Kuma$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#app",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[rel=\"icon\" i][href=\"/icon.svg\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "nginx-proxy-manager-ui",
+    "technology": "nginx-proxy-manager",
+    "name": "Nginx Proxy Manager",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^Nginx Proxy Manager$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#app",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "script[src*=\"/js/main.bundle.js\"]",
+        "attribute": "src",
+        "pattern": "/js/main\\.bundle\\.js(?:\\?v=([0-9]+\\.[0-9]+(?:\\.[0-9]+)?))?",
+        "version_group": 1
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "emqx-dashboard-ui",
+    "technology": "emqx",
+    "name": "EMQX Dashboard",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "title",
+        "pattern": "^EMQX Dashboard$"
+      },
+      {
+        "source": "selector",
+        "selector": "div#app",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[href*=\"static/\"], script[src*=\"static/\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "tengine-server",
+    "technology": "tengine",
+    "name": "Tengine",
+    "category": "web_server",
+    "source": "header",
+    "field": "server",
+    "pattern": "(?i)^tengine(?:/([0-9]+(?:\\.[0-9]+)*))?(?:\\s|$)",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "traffic-server-header",
+    "technology": "traffic-server",
+    "name": "Apache Traffic Server",
+    "category": "web_server",
+    "source": "header",
+    "field": "server",
+    "pattern": "^ATS(?:/([0-9]+(?:\\.[0-9]+)*))?(?:\\s|$)",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "traffic-server-via",
+    "technology": "traffic-server",
+    "name": "Apache Traffic Server",
+    "category": "web_server",
+    "source": "header",
+    "field": "via",
+    "pattern": "\\(ApacheTrafficServer(?:/([0-9]+(?:\\.[0-9]+)*))?",
+    "version_group": 1,
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "authentik-ui",
+    "technology": "authentik",
+    "name": "authentik",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "ak-flow-executor",
+        "pattern": "^$"
+      },
+      {
+        "source": "selector",
+        "selector": "link[href*=\"/static/dist/\"], script[src*=\"/static/dist/\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "nextcloud-cookies",
+    "technology": "nextcloud",
+    "name": "Nextcloud",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "cookie_name",
+        "pattern": "^oc_sessionPassphrase$"
+      },
+      {
+        "source": "cookie_name",
+        "pattern": "^nc_sameSiteCookie(?:lax|strict)$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
+  },
+  {
+    "id": "nextcloud-html",
+    "technology": "nextcloud",
+    "name": "Nextcloud",
+    "category": "application",
+    "source": "composite",
+    "all": [
+      {
+        "source": "selector",
+        "selector": "head[data-requesttoken]",
+        "pattern": "^$"
+      },
+      {
+        "source": "title",
+        "pattern": "(?i)\\bNextcloud\\b"
+      },
+      {
+        "source": "selector",
+        "selector": "meta[name=\"apple-itunes-app\"][content*=\"1125420102\"], link[href*=\"/apps/theming/\"], link[href*=\"/core/img/favicon\"]",
+        "pattern": "^$"
+      }
+    ],
+    "confidence": "high",
+    "usage": "response_marker"
   }
 ]

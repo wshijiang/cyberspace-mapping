@@ -4,7 +4,7 @@
 
 ## 当前支持目录
 
-当前内置 **149 条规则、113 种技术**，规则版本 `2026-12-06.9`。以下目录由既有技术和本次新增技术组成，命中取决于保留的具体响应。
+当前内置 **193 条规则、151 种技术**，规则版本 `2026-12-30.13`。以下目录由既有技术和本次新增技术组成，命中取决于保留的具体响应。
 
 | 组件 ID | 技术 | 类别 | 证据类型 |
 | --- | --- | --- | --- |
@@ -111,6 +111,29 @@
 | `zimbra` | Zimbra | `application` | 专用 Cookie 名称 |
 
 ## 本次新增技术
+
+（规则版本 `2026-12-30.13`，修订 13，本批新增 **16 种技术 / 21 条规则**）
+
+| 组件 ID | 技术 | 类别 | 证据 |
+| --- | --- | --- | --- |
+| `ollama` | Ollama | `application` | HTTP 200 `text/plain` 精确根响应 `Ollama is running` |
+| `open-webui` | Open WebUI | `application` | `Open WebUI` 标题与 `#splash-screen`、`opensearch.xml` 或 `/static/splash.png` 组合标记 |
+| `mlflow` | MLflow | `application` | `MLflow` 标题、`#root` 节点与 `static-files/` 静态资源路径组合 |
+| `comfyui` | ComfyUI | `application` | `ComfyUI` 标题与 `user.css`、`scripts/app.js` 或 `#vue-app` 组合标记 |
+| `argocd` | Argo CD | `application` | `Argo CD` 标题、`#app` 节点与 `assets/favicon/` 图标路径组合 |
+| `harbor` | Harbor | `application` | `Harbor` 标题与 `<harbor-app>` 自定义元素组合 |
+| `nexus` | Sonatype Nexus | `application` | `Server: Nexus/<版本>` 响应头或 `Nexus Repository Manager` 标题与 `nexus-rapture` 资源组合 |
+| `rancher` | Rancher | `application` | `X-Api-Cattle-Auth` 专用响应头或 `Rancher` 标题、`#app` 与 `/dashboard/` 资源组合 |
+| `proxmox-ve` | Proxmox VE | `application` | `Server: pve-api-daemon` 响应头或 `Proxmox Virtual Environment` 标题与 `/pve2/js/pvemanagerlib.js`（含版本提取） |
+| `uptime-kuma` | Uptime Kuma | `application` | `Uptime Kuma` 标题、`#app` 节点与 `/icon.svg` 图标组合 |
+| `nginx-proxy-manager` | Nginx Proxy Manager | `application` | `Nginx Proxy Manager` 标题、`#app` 与 `/js/main.bundle.js`（含版本提取） |
+| `emqx` | EMQX Dashboard | `application` | `EMQX Dashboard` 标题、`#app` 节点与 `static/` 资源路径组合 |
+| `tengine` | Tengine | `web_server` | `Server: Tengine[/版本]` 响应头 |
+| `traffic-server` | Apache Traffic Server | `web_server` | `Server: ATS[/版本]` 或 `Via` 中的 `ApacheTrafficServer[/版本]` 响应头 |
+| `authentik` | authentik | `application` | `<ak-flow-executor>` 自定义元素与 `/static/dist/` 静态资源路径组合 |
+| `nextcloud` | Nextcloud | `application` | `oc_sessionPassphrase` + `nc_sameSiteCookie*` Cookie 组合或 `head[data-requesttoken]`、`Nextcloud` 标题与专用资源组合 |
+
+### 历史批次（2026-12-25.12）
 
 （规则版本 `2026-12-25.12`，修订 12，本批在实机容器 HTTP 响应验证下新增 **12 种技术 / 13 条规则**）
 
