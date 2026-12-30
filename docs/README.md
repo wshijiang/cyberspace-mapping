@@ -136,3 +136,9 @@
 [语言切换与多语言文档](LOCALIZATION.md)：浏览器首选语言、手动 cookie、英文覆盖范围及中英统一构建。
 
 新增专题时同步本页与 `mkdocs/mkdocs.yml` 的导航，提交前完成严格构建。内容归属、链接规则和命令见[文档维护与本地预览](DOCUMENTATION.md)。
+
+## Telegram
+
+https://t.me/+mIyjG9MPfndmNDJl
+
+讨论：https://t.me/+jnJtfyPZD_s0MDU1

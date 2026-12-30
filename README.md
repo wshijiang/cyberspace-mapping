@@ -11,7 +11,7 @@
 
 ## 本次版本
 
-服务端 **0.1.34**；配套服务端 **0.1.34**、扫描器 **0.1.25**、控制台 **0.1.28**。变更见[更新日志](CHANGELOG.md)，迁移发布次序见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。
+服务端 **0.1.34**；配套服务端 **0.1.34**、扫描器 **0.1.25**、控制台 **0.1.28**。变更见[更新日志](docs/CHANGELOG.md)，迁移发布次序见[配套发布指南](https://docs.abdc.world/s/RELEASING/)。
 ## 核心能力
 
 | 领域 | 能力 |
@@ -131,3 +131,9 @@ cargo build --locked --release
 全部环境变量及 Compose 设置见 [Docker 完整配置参考](https://docs.abdc.world/s/DOCKER_CONFIGURATION/)。
 
 Web 技术栈识别的支持范围、使用方式及维护说明见[专题文档](https://docs.abdc.world/s/WEB_DETECTION/)。
+
+## Telegram
+
+https://t.me/+mIyjG9MPfndmNDJl
+
+讨论：https://t.me/+jnJtfyPZD_s0MDU1

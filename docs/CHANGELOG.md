@@ -2,7 +2,7 @@
 
 [文档中心](README.md) · [配套发布与升级](https://docs.abdc.world/s/RELEASING/)
 
-## 未发布
+## v0.1.34
 
 - **搜索 · HTTP 响应头** 新增端点级字段 `http.header`（别名 `header`、`http_header`）、`http.header_name`（别名 `header_name`、`http_header_name`）和 `http.header.<name>`（别名 `header.<name>`、`http_header.<name>`），支持精确、包含、集合、否定、`EXISTS` 及 `has_endpoint(...)` 组合，并为 `http.header_name` 开放观测值推荐。端点投影从 `http` / `https` / `doh` 证据（含 zgrab2 `unknown` 头部、多值头部与重定向链兜底）归一化提取并做容量截断（每端点至多 64 条、单值 1 KiB、总计 16 KiB）；端点索引升级至 schema 10，启动时对存量索引执行增量 mapping 升级，搜索响应 `_source` 排除完整头部索引字段。[搜索语法](SEARCH_SYNTAX.md#42-端点与服务字段)
 - **扫描器心跳与任务完成判定** 将扫描器心跳与通知锁解耦以缓解锁等待，并区分任务正常完成与租约丢失，避免任务完成误报。
