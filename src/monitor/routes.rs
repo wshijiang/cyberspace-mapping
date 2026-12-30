@@ -154,6 +154,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("GET /api/assets/port-history", "读取资产端口历史"),
     ("GET /api/assets/ports", "读取资产端口列表"),
     ("GET /api/assets/summary", "资产汇总"),
+    ("GET /api/assets/domain-summary", "域名资产汇总"),
     ("GET /api/assets/tags", "读取资产标签"),
     ("GET /api/audit/events", "读取审计事件列表"),
     ("GET /api/audit/events/{event_id}", "读取审计事件详情"),

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::str::FromStr;
 
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin::UserBaseI;
-use crate::elasticsearch::{ElasticsearchService, ScanQueryIndex};
+use crate::elasticsearch::{ElasticsearchService, ScanQueryIndex, SearchSort};
 use crate::handlers::tags::{AssetTag, tags_from_json};
 use crate::logs::write::error_logs;
 
@@ -16,10 +17,18 @@ const MAX_PORT_LIMIT: i64 = 100;
 const DEFAULT_HISTORY_LIMIT: i64 = 50;
 const MAX_HISTORY_LIMIT: i64 = 100;
 const ASSET_DOMAIN_LIMIT: usize = 50;
+const MAX_DOMAIN_ENDPOINTS: i64 = 100;
+const MAX_DOMAIN_DNS_RECORDS: usize = 200;
+const MAX_DOMAIN_RESOLVED_IPS: usize = 32;
 
 #[derive(Deserialize)]
 pub(crate) struct AssetQuery {
     ip: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DomainAssetQuery {
+    domain: String,
 }
 
 #[derive(Deserialize)]
@@ -125,10 +134,85 @@ struct AssetObservationHistoryItem {
     batch_index: i32,
 }
 
+#[derive(Serialize)]
+struct DomainAssetSummary {
+    domain: String,
+    endpoint_count: usize,
+    dns_record_count: usize,
+    active_dns_count: usize,
+    resolved_ip_count: usize,
+    scanner_count: usize,
+    first_seen_at: Option<i64>,
+    last_seen_at: Option<i64>,
+    cname_chain: Vec<String>,
+    cdn: Option<Value>,
+    cdn_flag: bool,
+    cdn_fronting: Option<String>,
+    asn: Option<String>,
+    isp: Option<String>,
+    as_org: Option<String>,
+    country_code: Option<String>,
+    country_name: Option<String>,
+    region_name: Option<String>,
+    city_name: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    intel: crate::threat_intel::Annotation,
+    can_view_discovery: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+struct DomainDnsRecord {
+    record_type: String,
+    value: String,
+    ip: Option<String>,
+    target_domain: Option<String>,
+    ttl: Option<i64>,
+    priority: Option<i64>,
+    weight: Option<i64>,
+    port: Option<i64>,
+    state: String,
+    first_seen_at: Option<i64>,
+    last_seen_at: Option<i64>,
+    last_task_id: Option<String>,
+    dns_view_id: Option<String>,
+    evidence_sources: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+struct DomainResolvedIp {
+    ip: String,
+    asn: Option<String>,
+    isp: Option<String>,
+    as_org: Option<String>,
+    country_code: Option<String>,
+    country_name: Option<String>,
+    region_name: Option<String>,
+    city_name: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    port_count: i64,
+    last_seen_at: Option<i64>,
+    from_dns: bool,
+    from_endpoint: bool,
+}
+
 fn normalize_ip(value: &str) -> Result<String, &'static str> {
     IpAddr::from_str(value.trim())
         .map(|address| address.to_string())
         .map_err(|_| "IP 地址格式无效")
+}
+
+fn normalize_domain_query(value: &str) -> Result<String, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("域名不能为空");
+    }
+    let canonical = crate::dns::canonical_domain(trimmed).map_err(|_| "域名格式无效")?;
+    if canonical.parse::<IpAddr>().is_ok() {
+        return Err("请输入域名而非 IP 地址");
+    }
+    Ok(canonical)
 }
 
 fn normalize_port_pagination(
@@ -186,6 +270,33 @@ pub(crate) async fn get_asset_summary(
         &user,
     )
     .await;
+}
+
+#[get("/api/assets/domain-summary")]
+pub(crate) async fn get_domain_asset_summary(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    query: web::Query<DomainAssetQuery>,
+    user: UserBaseI,
+) -> impl Responder {
+    let domain = match normalize_domain_query(&query.domain) {
+        Ok(value) => value,
+        Err(message) => return bad_request(message),
+    };
+    if !elasticsearch.enabled() {
+        return HttpResponse::ServiceUnavailable()
+            .json(json!({"message": "扫描结果索引暂时不可用"}));
+    }
+
+    get_domain_asset_summary_from_elasticsearch(
+        &req,
+        pool.get_ref(),
+        elasticsearch.get_ref(),
+        &domain,
+        &user,
+    )
+    .await
 }
 
 #[get("/api/assets/ports")]
@@ -1103,6 +1214,532 @@ async fn get_asset_history_from_elasticsearch(
     }}))
 }
 
+fn dns_record_sort_rank(record_type: &str) -> u8 {
+    match record_type {
+        "A" => 0,
+        "AAAA" => 1,
+        "CNAME" => 2,
+        "HTTPS" => 3,
+        "SVCB" => 4,
+        "MX" => 5,
+        "NS" => 6,
+        "TXT" => 7,
+        "SOA" => 8,
+        "CAA" => 9,
+        "SRV" => 10,
+        "PTR" => 11,
+        _ => 12,
+    }
+}
+
+fn parse_dns_record(source: &Value) -> Option<DomainDnsRecord> {
+    let record_type = source
+        .get("record_type")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_uppercase();
+    let value = source
+        .get("value")
+        .and_then(Value::as_str)
+        .or_else(|| source.get("ip").and_then(Value::as_str))
+        .or_else(|| source.get("target_domain").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_owned();
+    let state = source
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("active")
+        .to_owned();
+    let evidence_sources = source
+        .get("evidence_sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    Some(DomainDnsRecord {
+        record_type,
+        value,
+        ip: source.get("ip").and_then(Value::as_str).map(str::to_owned),
+        target_domain: source
+            .get("target_domain")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        ttl: source.get("ttl").and_then(Value::as_i64),
+        priority: source.get("priority").and_then(Value::as_i64),
+        weight: source.get("weight").and_then(Value::as_i64),
+        port: source.get("port").and_then(Value::as_i64),
+        state,
+        first_seen_at: es_time_ms(source.get("first_seen_ms"))
+            .or_else(|| es_time_ms(source.get("first_seen_at"))),
+        last_seen_at: es_time_ms(source.get("last_seen_ms"))
+            .or_else(|| es_time_ms(source.get("last_seen_at"))),
+        last_task_id: source
+            .get("last_task_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        dns_view_id: source
+            .get("dns_view_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        evidence_sources,
+    })
+}
+
+fn redact_domain_endpoint(item: &mut Value, allow_web: bool, allow_service: bool) {
+    if allow_web && allow_service {
+        return;
+    }
+    if let Some(obj) = item.as_object_mut() {
+        if !allow_web {
+            obj.remove("web");
+        }
+        if !allow_service {
+            obj.remove("banner");
+            obj.remove("products");
+            obj.remove("jarm");
+        }
+    }
+}
+
+fn domain_resolved_ips_agg_body(filters: Vec<Value>, ips: &[String]) -> Value {
+    let mut all_filters = filters;
+    all_filters.push(json!({"terms": {"ip": ips}}));
+    json!({
+        "size": 0,
+        "track_total_hits": false,
+        "query": {"bool": {"filter": all_filters}},
+        "aggs": {
+            "by_ip": {
+                "terms": {"field": "ip", "size": MAX_DOMAIN_RESOLVED_IPS},
+                "aggs": {
+                    "latest": {
+                        "top_hits": {
+                            "size": 1,
+                            "sort": [{"observed_at_ms": "desc"}, {"port": "asc"}],
+                            "_source": [
+                                "asn", "isp", "as_org", "country_code", "country_name",
+                                "region_name", "city_name", "latitude", "longitude",
+                                "observed_at_ms", "last_seen"
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn pick_primary_domain_cdn(endpoints: &[Value]) -> (Option<Value>, bool, Option<String>) {
+    let mut notable: Option<(Value, bool, Option<String>)> = None;
+    let mut fallback: Option<(Value, bool, Option<String>)> = None;
+    for endpoint in endpoints {
+        let Some(cdn) = endpoint.get("cdn").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let is_cdn = cdn.get("is_cdn").and_then(Value::as_bool).unwrap_or(false)
+            || endpoint
+                .get("cdn_flag")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let status = cdn
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let fronting = endpoint
+            .get("cdn_fronting")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && *v != "none")
+            .map(str::to_owned);
+        if is_cdn {
+            return (Some(cdn.clone()), true, fronting);
+        }
+        if matches!(status, "suspected" | "expired") && notable.is_none() {
+            notable = Some((cdn.clone(), false, fronting));
+        } else if fallback.is_none() {
+            fallback = Some((cdn.clone(), false, fronting));
+        }
+    }
+    match notable.or(fallback) {
+        Some((cdn, flag, fronting)) => (Some(cdn), flag, fronting),
+        None => (None, false, None),
+    }
+}
+
+async fn get_domain_asset_summary_from_elasticsearch(
+    req: &HttpRequest,
+    pool: &Pool,
+    elasticsearch: &ElasticsearchService,
+    domain: &str,
+    user: &UserBaseI,
+) -> HttpResponse {
+    let (endpoints_result, dns_result) = tokio::join!(
+        elasticsearch.search_domain_endpoints(
+            "global",
+            0,
+            json!({"term": {"domain": domain}}),
+            MAX_DOMAIN_ENDPOINTS,
+            0,
+            SearchSort::default(),
+        ),
+        elasticsearch.domain_dns_records(domain, MAX_DOMAIN_DNS_RECORDS),
+    );
+
+    let (mut endpoints, raw_dns) = match (endpoints_result, dns_result) {
+        (Ok(ep), Ok(dns)) => (ep.items, dns),
+        (Err(error), _) | (_, Err(error)) => {
+            error_logs(req, "DomainAssetSummaryElasticsearchError", &error);
+            return HttpResponse::ServiceUnavailable()
+                .json(json!({"message": "扫描结果索引暂时不可用"}));
+        }
+    };
+
+    let mut dns_records: Vec<DomainDnsRecord> =
+        raw_dns.iter().filter_map(parse_dns_record).collect();
+    dns_records.sort_by(|a, b| {
+        let a_active = a.state == "active";
+        let b_active = b.state == "active";
+        b_active
+            .cmp(&a_active)
+            .then_with(|| {
+                dns_record_sort_rank(&a.record_type).cmp(&dns_record_sort_rank(&b.record_type))
+            })
+            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+            .then_with(|| a.value.cmp(&b.value))
+    });
+
+    if endpoints.is_empty() && dns_records.is_empty() {
+        return HttpResponse::NotFound().json(json!({"message": "没有可访问的域名资产记录"}));
+    }
+
+    endpoints.sort_by(|a, b| {
+        let port_a = a.get("port").and_then(Value::as_i64).unwrap_or(0);
+        let port_b = b.get("port").and_then(Value::as_i64).unwrap_or(0);
+        let scheme_a = a.get("scheme").and_then(Value::as_str).unwrap_or_default();
+        let scheme_b = b.get("scheme").and_then(Value::as_str).unwrap_or_default();
+        port_a
+            .cmp(&port_b)
+            .then_with(|| scheme_a.cmp(scheme_b))
+            .then_with(|| {
+                es_time_ms(b.get("observed_at_ms")).cmp(&es_time_ms(a.get("observed_at_ms")))
+            })
+    });
+
+    let allow_web = crate::access::allows_web_detection(req, user);
+    let allow_service = crate::access::allows_service_identification(req, user);
+    for item in &mut endpoints {
+        redact_domain_endpoint(item, allow_web, allow_service);
+    }
+
+    let mut first_seen_at: Option<i64> = None;
+    let mut last_seen_at: Option<i64> = None;
+    let mut update_bounds = |first: Option<i64>, last: Option<i64>| {
+        if let Some(t) = first.filter(|t| *t > 0) {
+            first_seen_at = Some(first_seen_at.map_or(t, |cur| cur.min(t)));
+        }
+        if let Some(t) = last.filter(|t| *t > 0) {
+            last_seen_at = Some(last_seen_at.map_or(t, |cur| cur.max(t)));
+        }
+    };
+
+    let mut scanners = BTreeSet::new();
+    let mut cname_seen = BTreeSet::new();
+    let mut cname_chain = Vec::new();
+    let mut ip_map: BTreeMap<String, DomainResolvedIp> = BTreeMap::new();
+
+    for record in &dns_records {
+        update_bounds(record.first_seen_at, record.last_seen_at);
+        if record.state == "active" {
+            if matches!(record.record_type.as_str(), "A" | "AAAA")
+                && let Some(ip_str) = record.ip.as_deref().or(Some(record.value.as_str()))
+                && let Ok(parsed) = ip_str.parse::<IpAddr>()
+            {
+                let key = parsed.to_string();
+                let entry = ip_map
+                    .entry(key.clone())
+                    .or_insert_with(|| DomainResolvedIp {
+                        ip: key,
+                        ..DomainResolvedIp::default()
+                    });
+                entry.from_dns = true;
+                if let Some(ts) = record.last_seen_at {
+                    entry.last_seen_at = Some(entry.last_seen_at.map_or(ts, |cur| cur.max(ts)));
+                }
+            } else if record.record_type == "CNAME"
+                && let Some(target) = record
+                    .target_domain
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| (!record.value.is_empty()).then_some(record.value.as_str()))
+                && cname_seen.insert(target.to_ascii_lowercase())
+            {
+                cname_chain.push(target.to_owned());
+            }
+        }
+    }
+
+    for source in &raw_dns {
+        if let Some(scanner_id) = source
+            .get("last_scanner_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            scanners.insert(scanner_id.to_owned());
+        }
+    }
+
+    for ep in &endpoints {
+        let ep_first =
+            es_time_ms(ep.get("first_seen_ms")).or_else(|| es_time_ms(ep.get("first_seen")));
+        let ep_last =
+            es_time_ms(ep.get("observed_at_ms")).or_else(|| es_time_ms(ep.get("last_seen")));
+        update_bounds(ep_first, ep_last);
+
+        if let Some(scanner_id) = ep
+            .get("scanner_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            scanners.insert(scanner_id.to_owned());
+        }
+        for cname in ep
+            .get("cname_chain")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            if cname_seen.insert(cname.to_ascii_lowercase()) {
+                cname_chain.push(cname.to_owned());
+            }
+        }
+
+        let primary_ip = ep
+            .get("ip")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .map(|a| a.to_string());
+        if let Some(ref ip_key) = primary_ip {
+            let entry = ip_map
+                .entry(ip_key.clone())
+                .or_insert_with(|| DomainResolvedIp {
+                    ip: ip_key.clone(),
+                    ..DomainResolvedIp::default()
+                });
+            entry.from_endpoint = true;
+            let text = |field: &str| {
+                ep.get(field)
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            };
+            if entry.asn.is_none() {
+                entry.asn = text("asn");
+            }
+            if entry.isp.is_none() {
+                entry.isp = text("isp");
+            }
+            if entry.as_org.is_none() {
+                entry.as_org = text("as_org");
+            }
+            if entry.country_code.is_none() {
+                entry.country_code = text("country_code");
+            }
+            if entry.country_name.is_none() {
+                entry.country_name = text("country_name");
+            }
+            if entry.region_name.is_none() {
+                entry.region_name = text("region_name");
+            }
+            if entry.city_name.is_none() {
+                entry.city_name = text("city_name");
+            }
+            if entry.latitude.is_none() {
+                entry.latitude = ep.get("latitude").and_then(Value::as_f64);
+            }
+            if entry.longitude.is_none() {
+                entry.longitude = ep.get("longitude").and_then(Value::as_f64);
+            }
+            if let Some(ts) = ep_last {
+                entry.last_seen_at = Some(entry.last_seen_at.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+
+        for extra_ip in ep
+            .get("resolved_ips")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+        {
+            let key = extra_ip.to_string();
+            let entry = ip_map
+                .entry(key.clone())
+                .or_insert_with(|| DomainResolvedIp {
+                    ip: key,
+                    ..DomainResolvedIp::default()
+                });
+            entry.from_endpoint = true;
+        }
+    }
+
+    // Batch-enrich resolved IPs from current_endpoint_index in one ES aggregation.
+    let lookup_ips: Vec<String> = ip_map
+        .keys()
+        .take(MAX_DOMAIN_RESOLVED_IPS)
+        .cloned()
+        .collect();
+    if !lookup_ips.is_empty() {
+        let body = domain_resolved_ips_agg_body(current_scope_filters(req, user), &lookup_ips);
+        if let Ok(resp) = elasticsearch
+            .scan_query(ScanQueryIndex::CurrentEndpoints, &body)
+            .await
+            && let Some(buckets) = resp
+                .pointer("/aggregations/by_ip/buckets")
+                .and_then(Value::as_array)
+        {
+            for bucket in buckets {
+                let Some(key) = bucket.get("key").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(entry) = ip_map.get_mut(key) else {
+                    continue;
+                };
+                entry.port_count = bucket.get("doc_count").and_then(Value::as_i64).unwrap_or(0);
+                if let Some(src) = bucket.pointer("/latest/hits/hits/0/_source") {
+                    let text = |field: &str| {
+                        src.get(field)
+                            .and_then(Value::as_str)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned)
+                    };
+                    if let Some(v) = text("asn") {
+                        entry.asn = Some(v);
+                    }
+                    if let Some(v) = text("isp") {
+                        entry.isp = Some(v);
+                    }
+                    if let Some(v) = text("as_org") {
+                        entry.as_org = Some(v);
+                    }
+                    if let Some(v) = text("country_code") {
+                        entry.country_code = Some(v);
+                    }
+                    if let Some(v) = text("country_name") {
+                        entry.country_name = Some(v);
+                    }
+                    if let Some(v) = text("region_name") {
+                        entry.region_name = Some(v);
+                    }
+                    if let Some(v) = text("city_name") {
+                        entry.city_name = Some(v);
+                    }
+                    if let Some(v) = src.get("latitude").and_then(Value::as_f64) {
+                        entry.latitude = Some(v);
+                    }
+                    if let Some(v) = src.get("longitude").and_then(Value::as_f64) {
+                        entry.longitude = Some(v);
+                    }
+                    if let Some(ts) = es_time_ms(src.get("observed_at_ms"))
+                        .or_else(|| es_time_ms(src.get("last_seen")))
+                    {
+                        entry.last_seen_at = Some(entry.last_seen_at.map_or(ts, |cur| cur.max(ts)));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut resolved_ips: Vec<DomainResolvedIp> = ip_map.into_values().collect();
+    resolved_ips.sort_by(|a, b| {
+        b.from_endpoint
+            .cmp(&a.from_endpoint)
+            .then_with(|| b.port_count.cmp(&a.port_count))
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+
+    let primary_ip_info = resolved_ips
+        .iter()
+        .find(|item| item.latitude.is_some() && item.longitude.is_some())
+        .or_else(|| {
+            resolved_ips
+                .iter()
+                .find(|item| item.country_code.is_some() || item.asn.is_some())
+        })
+        .or_else(|| resolved_ips.first());
+
+    let (mut cdn, mut cdn_flag, cdn_fronting) = pick_primary_domain_cdn(&endpoints);
+    if cdn.is_none()
+        && let Some(first_ip) = primary_ip_info
+        && let Ok(parsed) = first_ip.ip.parse::<IpAddr>()
+    {
+        let matcher = crate::cdn::active_matcher();
+        let inferred = crate::cdn::infer_endpoint(
+            &crate::cdn::EndpointInput {
+                ip: Some(parsed),
+                asn: first_ip.asn.as_deref(),
+                tls_names: &[],
+                tls_issuer: None,
+                tls_default_cert: None,
+                http_headers: &[],
+                web: None,
+                ip_reverse_hint: None,
+                evaluated_at: chrono::Utc::now().timestamp_millis(),
+            },
+            &matcher,
+        );
+        cdn_flag = inferred.is_cdn;
+        if let Ok(value) = serde_json::to_value(inferred) {
+            cdn = Some(value);
+        }
+    }
+
+    let primary_asn = primary_ip_info.and_then(|item| item.asn.as_deref());
+    let keys = [vec![("domain".to_owned(), domain.to_owned())]];
+    let asns = [primary_asn];
+    let mut intelligence = crate::threat_intel::annotate_assets(pool, &keys, &asns).await;
+
+    let active_dns_count = dns_records.iter().filter(|r| r.state == "active").count();
+    let summary = DomainAssetSummary {
+        domain: domain.to_owned(),
+        endpoint_count: endpoints.len(),
+        dns_record_count: dns_records.len(),
+        active_dns_count,
+        resolved_ip_count: resolved_ips.len(),
+        scanner_count: scanners.len(),
+        first_seen_at,
+        last_seen_at,
+        cname_chain,
+        cdn,
+        cdn_flag,
+        cdn_fronting,
+        asn: primary_ip_info.and_then(|i| i.asn.clone()),
+        isp: primary_ip_info.and_then(|i| i.isp.clone()),
+        as_org: primary_ip_info.and_then(|i| i.as_org.clone()),
+        country_code: primary_ip_info.and_then(|i| i.country_code.clone()),
+        country_name: primary_ip_info.and_then(|i| i.country_name.clone()),
+        region_name: primary_ip_info.and_then(|i| i.region_name.clone()),
+        city_name: primary_ip_info.and_then(|i| i.city_name.clone()),
+        latitude: primary_ip_info.and_then(|i| i.latitude),
+        longitude: primary_ip_info.and_then(|i| i.longitude),
+        intel: intelligence.remove(0),
+        can_view_discovery: user.role == 1,
+    };
+
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": {
+            "summary": summary,
+            "endpoints": endpoints,
+            "dns_records": dns_records,
+            "resolved_ips": resolved_ips,
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1226,6 +1863,66 @@ mod tests {
                 {"observed_at_ms": "desc"},
                 {"port": "asc"}
             ])
+        );
+    }
+
+    #[test]
+    fn normalizes_domain_asset_queries_and_rejects_ips() {
+        assert_eq!(
+            super::normalize_domain_query("  Example.COM. "),
+            Ok("example.com".to_owned())
+        );
+        assert!(super::normalize_domain_query("").is_err());
+        assert!(super::normalize_domain_query("192.0.2.1").is_err());
+        assert!(super::normalize_domain_query("2001:db8::1").is_err());
+    }
+
+    #[test]
+    fn redacts_domain_endpoint_fields_by_permission() {
+        let mut item = json!({
+            "domain": "app.example.com",
+            "web": {"status": "identified"},
+            "banner": "HTTP/1.1 200 OK",
+            "products": [{"id": "nginx"}],
+            "jarm": "abc"
+        });
+        super::redact_domain_endpoint(&mut item, false, false);
+        assert!(item.get("web").is_none());
+        assert!(item.get("banner").is_none());
+        assert!(item.get("products").is_none());
+        assert!(item.get("jarm").is_none());
+        assert_eq!(item["domain"], "app.example.com");
+    }
+
+    #[test]
+    fn parses_dns_record_and_ranks_common_types_first() {
+        let raw = json!({
+            "record_type": "a",
+            "value": "203.0.113.10",
+            "ip": "203.0.113.10",
+            "ttl": 300,
+            "state": "active",
+            "first_seen_ms": 1_700_000_000_000i64,
+            "last_seen_ms": 1_700_000_100_000i64,
+            "evidence_sources": ["dns"]
+        });
+        let parsed = super::parse_dns_record(&raw).expect("valid dns record");
+        assert_eq!(parsed.record_type, "A");
+        assert_eq!(parsed.ip.as_deref(), Some("203.0.113.10"));
+        assert_eq!(parsed.ttl, Some(300));
+        assert!(super::dns_record_sort_rank("A") < super::dns_record_sort_rank("CNAME"));
+        assert!(super::dns_record_sort_rank("CNAME") < super::dns_record_sort_rank("TXT"));
+    }
+
+    #[test]
+    fn domain_resolved_ips_agg_batches_lookup_with_stable_sort() {
+        let body = super::domain_resolved_ips_agg_body(
+            vec![json!({"term": {"scope_type": "global"}})],
+            &["192.0.2.1".to_owned(), "2001:db8::1".to_owned()],
+        );
+        assert_eq!(
+            body["aggs"]["by_ip"]["aggs"]["latest"]["top_hits"]["sort"],
+            json!([{"observed_at_ms": "desc"}, {"port": "asc"}])
         );
     }
 }

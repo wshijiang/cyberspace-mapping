@@ -524,6 +524,7 @@ impl Access {
                     path,
                     "/api/task/all"
                         | "/api/assets/summary"
+                        | "/api/assets/domain-summary"
                         | "/api/assets/favicon"
                         | "/api/assets/domain-favicon"
                         | "/api/assets/ports"
@@ -1106,6 +1107,10 @@ mod tests {
         assert!(reader.allows_route(&Method::GET, "/api/assets/domain-favicon"));
         assert!(
             !scoped(READ_ONLY, vec![]).allows_route(&Method::GET, "/api/assets/domain-favicon")
+        );
+        assert!(reader.allows_route(&Method::GET, "/api/assets/domain-summary"));
+        assert!(
+            !scoped(READ_ONLY, vec![]).allows_route(&Method::GET, "/api/assets/domain-summary")
         );
         assert!(!reader.allows_route(&Method::POST, "/api/task/create"));
         assert!(!reader.allows_route(&Method::GET, "/api/scanner/anything"));

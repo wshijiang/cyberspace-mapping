@@ -1031,6 +1031,53 @@ impl ElasticsearchService {
             "probe_recommended": !resolved_ips.is_empty(),
         })))
     }
+
+    /// Fetch current and historical DNS resource records for a canonical domain
+    /// from `dns_record_index`, bounded by `limit`.
+    pub(crate) async fn domain_dns_records(
+        &self,
+        domain: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        if !self.enabled() {
+            return Err("domain DNS lookup requires elasticsearch.enabled=true".into());
+        }
+        let query = json!({
+            "size": limit.clamp(1, 500),
+            "track_total_hits": false,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": "default"}},
+                        {"term": {"domain": domain}}
+                    ]
+                }
+            },
+            "sort": [
+                {"last_seen_ms": {"order": "desc", "missing": "_last"}},
+                {"record_type": "asc"}
+            ]
+        });
+        let response = self
+            .send_json_request(
+                ElasticsearchOperation::DomainFilter,
+                Method::POST,
+                &format!(
+                    "/{}/_search?{SCAN_INDEX_OPTIONS}",
+                    self.inner.config.dns_record_index
+                ),
+                |r| r.json(&query),
+            )
+            .await?;
+        validate_scan_search_response(&response)?;
+        Ok(response
+            .pointer("/hits/hits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| hit.get("_source").cloned())
+            .collect())
+    }
 }
 
 #[cfg(test)]
