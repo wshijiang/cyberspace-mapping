@@ -24,11 +24,13 @@ const MAX_DOMAIN_RESOLVED_IPS: usize = 32;
 #[derive(Deserialize)]
 pub(crate) struct AssetQuery {
     ip: String,
+    generate: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct DomainAssetQuery {
     domain: String,
+    generate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +251,73 @@ fn bad_request(message: &'static str) -> HttpResponse {
     HttpResponse::BadRequest().json(serde_json::json!({"message": message}))
 }
 
+fn should_generate_on_detail(param: Option<&str>) -> bool {
+    !matches!(
+        param.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+fn asset_generation_query(target_kind: &str, target_value: &str) -> Option<String> {
+    if !matches!(target_kind, "ip" | "domain") {
+        return None;
+    }
+    let quoted = serde_json::to_string(target_value).ok()?;
+    Some(format!("{target_kind} = {quoted}"))
+}
+
+async fn try_auto_generate_asset(
+    req: &HttpRequest,
+    pool: &Pool,
+    elasticsearch: &ElasticsearchService,
+    user: &UserBaseI,
+    generate_enabled: bool,
+    target_kind: &str,
+    target_value: &str,
+) -> Option<crate::target_generated::search::GenerationResult> {
+    if !generate_enabled {
+        return None;
+    }
+    let may_generate = crate::access::Access::from_request(req)
+        .is_some_and(|access| access.allows_automatic_scan());
+    if !may_generate {
+        return None;
+    }
+    let settings = req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>()?;
+    let query = asset_generation_query(target_kind, target_value)?;
+    let policy = settings.automatic_target.get().await;
+    let dns_policy = settings.dns_follow_up.get().await.value;
+    let audit = crate::audit::AuditContext::from_request(req);
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        crate::target_generated::search::generate(
+            pool,
+            elasticsearch,
+            user,
+            &policy.value,
+            policy.revision,
+            &query,
+            &dns_policy,
+            &audit,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(result)) => Some(result),
+        result => {
+            tracing::warn!(
+                event = "AssetDetailGenerationUnavailable",
+                target_kind,
+                target_value,
+                error = ?result
+            );
+            Some(crate::target_generated::search::GenerationResult::status(
+                "unavailable",
+            ))
+        }
+    }
+}
+
 #[get("/api/assets/summary")]
 pub(crate) async fn get_asset_summary(
     req: HttpRequest,
@@ -261,6 +330,7 @@ pub(crate) async fn get_asset_summary(
         Ok(value) => value,
         Err(message) => return bad_request(message),
     };
+    let generate_enabled = should_generate_on_detail(query.generate.as_deref());
 
     return get_asset_summary_from_elasticsearch(
         &req,
@@ -268,6 +338,7 @@ pub(crate) async fn get_asset_summary(
         elasticsearch.get_ref(),
         &ip,
         &user,
+        generate_enabled,
     )
     .await;
 }
@@ -288,6 +359,7 @@ pub(crate) async fn get_domain_asset_summary(
         return HttpResponse::ServiceUnavailable()
             .json(json!({"message": "扫描结果索引暂时不可用"}));
     }
+    let generate_enabled = should_generate_on_detail(query.generate.as_deref());
 
     get_domain_asset_summary_from_elasticsearch(
         &req,
@@ -295,6 +367,7 @@ pub(crate) async fn get_domain_asset_summary(
         elasticsearch.get_ref(),
         &domain,
         &user,
+        generate_enabled,
     )
     .await
 }
@@ -657,6 +730,7 @@ async fn get_asset_summary_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     ip: &str,
     user: &UserBaseI,
+    generate_enabled: bool,
 ) -> HttpResponse {
     let mut current_filters = current_scope_filters(req, user);
     current_filters.push(json!({"term": {"ip": ip}}));
@@ -687,8 +761,13 @@ async fn get_asset_summary_from_elasticsearch(
         }
     };
     let observation_count = es_total(&observations);
+    let auto_generation =
+        try_auto_generate_asset(req, pool, elasticsearch, user, generate_enabled, "ip", ip).await;
     if observation_count == 0 {
-        return HttpResponse::NotFound().json(json!({"message": "没有可访问的资产观察记录"}));
+        return HttpResponse::NotFound().json(json!({
+            "message": "没有可访问的资产观察记录",
+            "auto_generation": auto_generation,
+        }));
     }
     let latest = current.pointer("/aggregations/latest/hits/hits/0/_source");
     let tags = match pool.get().await {
@@ -833,7 +912,13 @@ async fn get_asset_summary_from_elasticsearch(
         tags,
         can_manage_tags: user.role == 1,
     };
-    HttpResponse::Ok().json(json!({"success": true, "data": {"summary": summary}}))
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": {
+            "summary": summary,
+            "auto_generation": auto_generation,
+        }
+    }))
 }
 
 async fn get_asset_ports_from_elasticsearch(
@@ -1373,6 +1458,7 @@ async fn get_domain_asset_summary_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     domain: &str,
     user: &UserBaseI,
+    generate_enabled: bool,
 ) -> HttpResponse {
     let (endpoints_result, dns_result) = tokio::join!(
         elasticsearch.search_domain_endpoints(
@@ -1409,8 +1495,22 @@ async fn get_domain_asset_summary_from_elasticsearch(
             .then_with(|| a.value.cmp(&b.value))
     });
 
+    let auto_generation = try_auto_generate_asset(
+        req,
+        pool,
+        elasticsearch,
+        user,
+        generate_enabled,
+        "domain",
+        domain,
+    )
+    .await;
+
     if endpoints.is_empty() && dns_records.is_empty() {
-        return HttpResponse::NotFound().json(json!({"message": "没有可访问的域名资产记录"}));
+        return HttpResponse::NotFound().json(json!({
+            "message": "没有可访问的域名资产记录",
+            "auto_generation": auto_generation,
+        }));
     }
 
     endpoints.sort_by(|a, b| {
@@ -1736,6 +1836,7 @@ async fn get_domain_asset_summary_from_elasticsearch(
             "endpoints": endpoints,
             "dns_records": dns_records,
             "resolved_ips": resolved_ips,
+            "auto_generation": auto_generation,
         }
     }))
 }
@@ -1924,5 +2025,30 @@ mod tests {
             body["aggs"]["by_ip"]["aggs"]["latest"]["top_hits"]["sort"],
             json!([{"observed_at_ms": "desc"}, {"port": "asc"}])
         );
+    }
+
+    #[test]
+    fn detail_auto_generation_flag_and_query_builder_work() {
+        assert!(super::should_generate_on_detail(None));
+        assert!(super::should_generate_on_detail(Some("1")));
+        assert!(super::should_generate_on_detail(Some("true")));
+        assert!(!super::should_generate_on_detail(Some("0")));
+        assert!(!super::should_generate_on_detail(Some("false")));
+        assert!(!super::should_generate_on_detail(Some("OFF")));
+
+        let domain_query =
+            super::asset_generation_query("domain", "mxn.mxhichina.com").expect("domain query");
+        assert_eq!(domain_query, "domain = \"mxn.mxhichina.com\"");
+        let parsed_domain =
+            crate::handlers::search_dsl::extract_search_target(&domain_query).expect("target");
+        assert_eq!(parsed_domain.kind, "domain");
+        assert_eq!(parsed_domain.key, "mxn.mxhichina.com");
+
+        let ip_query = super::asset_generation_query("ip", "192.0.2.1").expect("ip query");
+        assert_eq!(ip_query, "ip = \"192.0.2.1\"");
+        let parsed_ip =
+            crate::handlers::search_dsl::extract_search_target(&ip_query).expect("target");
+        assert_eq!(parsed_ip.kind, "ip");
+        assert_eq!(parsed_ip.key, "192.0.2.1");
     }
 }
