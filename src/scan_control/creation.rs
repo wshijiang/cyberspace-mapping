@@ -38,7 +38,7 @@ pub(crate) const UDP_INVENTORY_SERVICES: [&str; 20] = [
     "cldap",
     "l2tp",
 ];
-pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 14] = [
+pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 19] = [
     "ldap",
     "ldaps",
     "amqp",
@@ -53,6 +53,11 @@ pub(crate) const TCP_INVENTORY_ONLY_SERVICES: [&str; 14] = [
     "cassandra",
     "clickhouse_native",
     "rsync",
+    "zookeeper",
+    "oracle_tns",
+    "kerberos",
+    "pptp",
+    "iec104",
 ];
 const DEFAULT_UDP_SERVICES: [&str; 20] = UDP_INVENTORY_SERVICES;
 
@@ -141,7 +146,7 @@ fn skip_open_tcp() -> bool {
     true
 }
 
-pub(crate) const TCP_PROBES: [&str; 45] = [
+pub(crate) const TCP_PROBES: [&str; 50] = [
     "modbus",
     "enip",
     "s7",
@@ -187,6 +192,11 @@ pub(crate) const TCP_PROBES: [&str; 45] = [
     "cassandra",
     "clickhouse_native",
     "rsync",
+    "zookeeper",
+    "oracle_tns",
+    "kerberos",
+    "pptp",
+    "iec104",
 ];
 
 impl TransportInventory {

@@ -17,7 +17,7 @@ pub(crate) use rules::{RuleSet, Stamp as RuleStamp};
 pub(crate) use rules_cli::execute as execute_rules_command;
 
 const MAX_EVIDENCE: usize = 8;
-const EVALUATOR_REVISION: u32 = 7;
+const EVALUATOR_REVISION: u32 = 8;
 pub(crate) const RETIRED_PRODUCT_IDS: [&str; 3] = ["nginx", "apache_http_server", "openssh"];
 
 pub(crate) fn rules_snapshot() -> std::sync::Arc<rules::RuleSet> {

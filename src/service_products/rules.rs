@@ -104,6 +104,7 @@ pub(crate) struct RuleSet {
     pub stamp: Stamp,
     tls: Vec<Rule>,
     http: Vec<Rule>,
+    http_response: Vec<Rule>,
     jarm_rules: jarm::JarmRules,
     native_rules: HashMap<String, native::NativeRule>,
 }
@@ -148,6 +149,7 @@ struct Identity {
 enum Source {
     TlsLeaf,
     HttpManagementPage,
+    HttpResponse,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -247,6 +249,7 @@ impl RuleSet {
             },
             tls: Vec::new(),
             http: Vec::new(),
+            http_response: Vec::new(),
             jarm_rules: jarm::JarmRules::default(),
             native_rules: native::compile(file.native_rules, &mut ids)?,
         };
@@ -277,6 +280,7 @@ impl RuleSet {
             match source {
                 Source::TlsLeaf => rules.tls.push(rule),
                 Source::HttpManagementPage => rules.http.push(rule),
+                Source::HttpResponse => rules.http_response.push(rule),
             }
         }
         let defaults = default_document();
@@ -310,7 +314,20 @@ impl RuleSet {
     }
 
     pub fn count(&self) -> usize {
-        self.tls.len() + self.http.len()
+        self.tls.len() + self.http.len() + self.http_response.len()
+    }
+
+    pub(super) fn http_response_products(
+        &self,
+        response: &Value,
+        context: &Context<'_>,
+    ) -> Vec<Product> {
+        self.http_response
+            .iter()
+            .filter_map(|rule| {
+                rule.evaluate(&Input::HttpResponse(response), context, "http_fingerprint")
+            })
+            .collect()
     }
 
     pub(super) fn tls_products(&self, leaf: &Value, context: &Context<'_>) -> Vec<Product> {
@@ -406,8 +423,10 @@ impl RawRule {
         {
             return Err(format!("{path}.product: 产品名或组件名无效"));
         }
-        if (self.source == Source::HttpManagementPage)
-            != (self.basis == Basis::HttpManagementFingerprint)
+        if matches!(
+            self.source,
+            Source::HttpManagementPage | Source::HttpResponse
+        ) != (self.basis == Basis::HttpManagementFingerprint)
         {
             return Err(format!("{path}.basis: 与 source 不兼容"));
         }

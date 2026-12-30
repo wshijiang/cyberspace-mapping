@@ -32,6 +32,11 @@
 | `cassandra` | TCP/9042 | 默认候选；发送 CQL v4 `OPTIONS`（随机 16-bit `stream` ID），校验 `SUPPORTED` 响应及 `CQL_VERSION` |
 | `clickhouse_native` | TCP/9000 | 默认候选；发送原生 `Client::Hello`，校验 `Server::Hello` 或结构化 `Server::Exception` 后立即关闭，不保留堆栈或执行查询 |
 | `rsync` | TCP/873 | 默认候选；只读校验服务端 `@RSYNCD:` 协议版本问候，不列举模块或传输文件 |
+| `zookeeper` | TCP/2181 | 默认候选；发送只读 `ConnectRequest`，校验 36/37 字节 `ConnectResponse` 结构后立即关闭，不保留会话 ID 或口令 |
+| `oracle_tns` | TCP/1521 | 默认候选；发送最小 TNS `Connect` 请求，校验 `Refuse`/`Accept`/`Redirect` 响应帧与描述符结构，不发起登录 |
+| `kerberos` | TCP/88 | 默认候选；发送带随机 Nonce 的最小 RFC 4120 `AS-REQ`，校验 `KRB-ERROR` ASN.1 结构，不保留域名或主体文本 |
+| `pptp` | TCP/1723 | 默认候选；发送 156 字节 `Start-Control-Connection-Request`，校验魔数、控制消息类型与结果码，不保留主机名/厂商名 |
+| `iec104` | TCP/2404 | 默认候选；单连接连续校验两次 `TESTFR act` → `TESTFR con`（反回显且排除静态 Banner），不发送 `STARTDT` 或读取过程数据 |
 | `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
 | `elasticsearch_transport` | TCP/9300 等 | 默认候选。明文或验证证书的 TLS，按请求 ID 校验两种原生 Transport 握手。结果为 Elasticsearch 兼容 Transport |
 | `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |
@@ -65,9 +70,9 @@
 
 节点必须声明所选协议和足够的探测预算。先升级服务端，再配套升级扫描节点和 IPC 3 Worker，最后升级控制台。显式盘点只执行所选协议的应用层确认。明文 LDAP 返回合法拒绝时仍可确认协议；LDAPS 和 AMQPS 需先完成证书校验。AMQP 范围为 0-9-1。
 
-节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 45，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
+节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 50，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
 
-先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算自动提升至 45（旧节点按 38/41 兼容）。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
+先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算自动提升至 50（旧节点按 38/41/45 兼容）。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
 
 Elasticsearch 兼容 Transport 可在任意任务 TCP 端口参与自动回退。定向任务使用 `required_services: ["elasticsearch_transport"]`。可设置 `server_name` 和 `tls_ca_pem` 验证 TLS，任务未配置客户端证书时，需要双向 TLS 的服务可能无法确认。该识别只发起 Transport 握手，版本字段表示线协议版本。
 
@@ -219,7 +224,7 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 
 ### 当前支持与判断范围
 
-内置规则覆盖 **24 个 C2 产品候选 ID**。AsyncRAT 与 DcRAT 共享一个候选 ID，JARM 参考线索独立展示。
+内置规则覆盖 **26 个 C2 / 钓鱼框架产品候选 ID**。AsyncRAT 与 DcRAT 共享一个候选 ID，JARM 参考线索独立展示。
 
 | 产品 ID | 展示名称 | 依据与结果 |
 | --- | --- | --- |
@@ -339,7 +344,7 @@ EXISTS(product)
 
 证据路径相对于该次服务观察，实际数组下标随观察排列变化。原始数据已清理时，详情仍可展示保存的规则依据。
 
-内置产品规则版本为 **12**，新增 Pupy RAT 历史叶证书与 WithSecure C3 Web Controller 管理页。判定器修订为 **7**。统一规则包使用格式 2，并兼容导入格式 1。管理员可在 Web 校验、发布规则，并按需从已有观察更新存量搜索结果。旧观察或旧规则产生的结果标记为 `stale`。[新增规则与命中条件](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
+内置产品规则版本为 **13**，新增 Gophish 管理页/响应头与 Havoc C2 默认监听响应头。判定器修订为 **8**。统一规则包使用格式 2，并兼容导入格式 1。管理员可在 Web 校验、发布规则，并按需从已有观察更新存量搜索结果。旧观察或旧规则产生的结果标记为 `stale`。[新增规则与命中条件](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
 
 先升级服务端，再升级控制台。新版服务端立即在搜索与详情中过滤已退役的普通产品 ID。详情在原始数据确属该次服务观察时可即时重算。要从 Elasticsearch 的存量文档中清除旧条目，并统一更新产品状态和规则版本，按 [存储升级与回滚](#存储升级与回滚) 重建端点投影。重建使用原始观察，保留证据时间，无需重新探测。优先使用新索引模式，保留原索引以便回滚。
 

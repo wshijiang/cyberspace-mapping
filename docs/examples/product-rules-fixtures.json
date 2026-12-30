@@ -3933,5 +3933,145 @@
       ]
     },
     "expected_status": "not_matched"
+  },
+  {
+    "name": "gophish-management-html",
+    "expected_rule_ids": [
+      "gophish_management_html"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>Gophish - Login</title></head><body><form class=\"form-signin\" method=\"POST\"><img id=\"logo\" src=\"/images/logo_purple.png\" /><input type=\"text\" name=\"username\" /><input type=\"password\" name=\"password\" /><input type=\"hidden\" name=\"csrf_token\" value=\"token\" /></form></body></html>"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "gophish-admin-response-headers",
+    "expected_rule_ids": [
+      "gophish_admin_http_response"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 302,
+              "headers": {
+                "server": [
+                  "gophish"
+                ],
+                "set_cookie": [
+                  "gophish=PRIVATE; Path=/; HttpOnly"
+                ],
+                "location": [
+                  "/login"
+                ]
+              },
+              "body": ""
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "gophish-title-only-rejected",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>Gophish - Login</title></head><body>Generic page</body></html>"
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
+  },
+  {
+    "name": "havoc-default-http-header",
+    "expected_rule_ids": [
+      "havoc_default_http_headers"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 404,
+              "headers": {
+                "content_type": [
+                  "text/plain"
+                ],
+                "x_havoc": [
+                  "true"
+                ]
+              },
+              "body": "404 page not found\n"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "havoc-false-header-rejected",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 404,
+              "headers": {
+                "content_type": [
+                  "text/plain"
+                ],
+                "x_havoc": [
+                  "false"
+                ]
+              },
+              "body": "404 page not found\n"
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
   }
 ]

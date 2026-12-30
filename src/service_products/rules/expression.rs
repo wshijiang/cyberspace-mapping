@@ -25,6 +25,7 @@ pub(super) struct Test {
     field: Field,
     selector: Option<Selector>,
     attribute: Option<String>,
+    header: Option<String>,
     comparison: Comparison,
     evidence_key: String,
 }
@@ -46,6 +47,8 @@ enum Field {
     Element,
     ElementText,
     ElementAttribute,
+    Header,
+    CookieName,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +57,7 @@ struct RawTest {
     field: Field,
     selector: Option<String>,
     attribute: Option<String>,
+    header: Option<String>,
     op: Op,
     value: Option<Scalar>,
     values: Option<Vec<Scalar>>,
@@ -111,6 +115,7 @@ pub(super) enum Input<'a> {
         landing_path: Option<&'a str>,
         favicon_md5: Option<&'a str>,
     },
+    HttpResponse(&'a Value),
 }
 
 struct Fact {
@@ -226,17 +231,24 @@ fn evaluate_any(
 }
 
 impl Field {
-    fn is_http(self) -> bool {
-        matches!(
-            self,
+    fn source(self) -> Source {
+        match self {
+            Self::SubjectDn
+            | Self::IssuerDn
+            | Self::SelfSigned
+            | Self::SignatureAlgorithm
+            | Self::FingerprintSha1
+            | Self::FingerprintSha256
+            | Self::ValidityEnd => Source::TlsLeaf,
             Self::Title
-                | Self::LandingPath
-                | Self::DirectResponse
-                | Self::FaviconMd5
-                | Self::Element
-                | Self::ElementText
-                | Self::ElementAttribute
-        )
+            | Self::LandingPath
+            | Self::DirectResponse
+            | Self::FaviconMd5
+            | Self::Element
+            | Self::ElementText
+            | Self::ElementAttribute => Source::HttpManagementPage,
+            Self::Header | Self::CookieName => Source::HttpResponse,
+        }
     }
 
     fn accepts(self, scalar: &Scalar) -> bool {
@@ -263,6 +275,8 @@ impl Field {
             Self::Element => "element",
             Self::ElementText => "element_text",
             Self::ElementAttribute => "element_attribute",
+            Self::Header => "header",
+            Self::CookieName => "cookie_name",
         }
     }
 }
@@ -270,7 +284,7 @@ impl Field {
 impl RawTest {
     fn compile(self, source: Source, path: &str) -> Result<Test, String> {
         let field = self.field;
-        if field.is_http() != (source == Source::HttpManagementPage) {
+        if field.source() != source {
             return Err(format!("{path}.field: 与 source 不兼容"));
         }
         let needs_selector = matches!(
@@ -298,6 +312,29 @@ impl RawTest {
         {
             return Err(format!("{path}.attribute: 必须是有效的 DOM 属性名"));
         }
+        if (field == Field::Header) != self.header.is_some() {
+            return Err(format!("{path}.header: 仅 HTTP 响应头条件须提供 header 名"));
+        }
+        let header = self
+            .header
+            .map(|value| {
+                let normalized = value.trim().to_ascii_lowercase().replace('_', "-");
+                if normalized.is_empty()
+                    || normalized.len() > 128
+                    || !normalized
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    return Err(format!("{path}.header: 无效的 HTTP 响应头名称"));
+                }
+                if normalized == "set-cookie" {
+                    return Err(format!(
+                        "{path}.header: 不允许直接匹配 set-cookie 值，请使用 cookie_name"
+                    ));
+                }
+                Ok(normalized)
+            })
+            .transpose()?;
         let comparison = match (self.op, self.value, self.values) {
             (Op::Eq, Some(value), None) if field.accepts(&value) => Comparison::Eq(value),
             (Op::In, None, Some(values))
@@ -341,6 +378,7 @@ impl RawTest {
             field,
             selector,
             attribute: self.attribute,
+            header,
             comparison,
             evidence_key: self.evidence_key.unwrap_or_else(|| field.key().into()),
         })
@@ -425,6 +463,9 @@ impl Test {
                 Truth::Unknown
             };
         }
+        if let Input::HttpResponse(response) = input {
+            return self.evaluate_http_response(response, details);
+        }
         let fact = match input {
             Input::Tls(leaf) => tls_fact(self.field, leaf),
             Input::Http { landing_path, .. } if self.field == Field::LandingPath => {
@@ -447,6 +488,7 @@ impl Test {
                     .filter(|_| titles.next().is_none())
                     .map(|title| Fact::text(title.text().collect::<String>().trim()))
             }
+            Input::HttpResponse(_) => unreachable!("handled above"),
         };
         let Some(fact) = fact else {
             return Truth::Unknown;
@@ -457,6 +499,65 @@ impl Test {
         } else {
             Truth::False
         }
+    }
+
+    fn evaluate_http_response(
+        &self,
+        response: &Value,
+        details: &mut Vec<(String, String)>,
+    ) -> Truth {
+        let Some(headers) = response.get("headers").and_then(Value::as_object) else {
+            return Truth::Unknown;
+        };
+        let target_header = match self.field {
+            Field::Header => match self.header.as_deref() {
+                Some(name) => name,
+                None => return Truth::Unknown,
+            },
+            Field::CookieName => "set-cookie",
+            _ => return Truth::Unknown,
+        };
+        for (raw_name, raw_value) in headers.iter().take(256) {
+            if raw_name.to_ascii_lowercase().replace('_', "-") != target_header {
+                continue;
+            }
+            let values: Vec<&str> = if let Some(s) = raw_value.as_str() {
+                vec![s]
+            } else {
+                raw_value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(16)
+                    .filter_map(Value::as_str)
+                    .collect()
+            };
+            for value in values {
+                if value.len() > 4096 {
+                    continue;
+                }
+                let candidate = match self.field {
+                    Field::Header => value.trim(),
+                    Field::CookieName => {
+                        let Some((name, _)) = value.split(';').next().unwrap_or("").split_once('=')
+                        else {
+                            continue;
+                        };
+                        name.trim()
+                    }
+                    _ => continue,
+                };
+                if candidate.is_empty() || candidate.len() > 1024 {
+                    continue;
+                }
+                let fact = Fact::text(candidate);
+                if self.comparison.matches(&fact.value) {
+                    self.record(fact, details);
+                    return Truth::True;
+                }
+            }
+        }
+        Truth::False
     }
 }
 
