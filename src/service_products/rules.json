@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "ruleset_revision": 13,
+  "ruleset_revision": 14,
   "rules": [
     {
       "id": "sliver_multiplayer_certificate",
@@ -850,6 +850,119 @@
             "op": "eq_ignore_ascii_case",
             "value": "true",
             "evidence_key": "x_ishavocframework_header"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/HavocFramework/Havoc/blob/main/profiles/havoc.yaotl"
+      ]
+    },
+    {
+      "id": "darkcomet_default_v51_banner",
+      "product": {
+        "id": "darkcomet",
+        "name": "DarkComet"
+      },
+      "source": "tcp_banner",
+      "basis": "protocol_banner_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "banner",
+            "op": "eq",
+            "value": "BF7CAB464EFB",
+            "evidence_key": "rc4_idtype_banner"
+          },
+          {
+            "field": "banner_len",
+            "op": "eq",
+            "value": 12,
+            "evidence_key": "banner_len"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/nccgroup/Cyber-Defence/blob/master/Signatures/yara/darkcomet.yar"
+      ]
+    },
+    {
+      "id": "viper_management_html",
+      "product": {
+        "id": "viper",
+        "name": "Viper",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "prefilter": "VIPER",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "VIPER"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > div#root",
+            "evidence_key": "mount"
+          },
+          {
+            "field": "element_attribute",
+            "selector": "script[src]",
+            "attribute": "src",
+            "op": "regex",
+            "value": "\\A/?umi(?:\\.[0-9a-f]+)?\\.js\\z",
+            "evidence_key": "umi_script"
+          },
+          {
+            "field": "element_attribute",
+            "selector": "link[rel=\"stylesheet\"][href]",
+            "attribute": "href",
+            "op": "regex",
+            "value": "\\A/?umi(?:\\.[0-9a-f]+)?\\.css\\z",
+            "evidence_key": "umi_stylesheet"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/FunnyWolf/Viper"
+      ]
+    },
+    {
+      "id": "havoc_ws_active_probe",
+      "product": {
+        "id": "havoc",
+        "name": "Havoc",
+        "component": "Listener"
+      },
+      "source": "c2_probe",
+      "basis": "active_probe_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "probe_id",
+            "op": "eq",
+            "value": "c2_havoc_ws"
+          },
+          {
+            "any": [
+              {
+                "field": "header",
+                "header": "x-havoc",
+                "op": "eq_ignore_ascii_case",
+                "value": "true",
+                "evidence_key": "x_havoc_header"
+              },
+              {
+                "field": "header",
+                "header": "x-ishavocframework",
+                "op": "eq_ignore_ascii_case",
+                "value": "true",
+                "evidence_key": "x_ishavocframework_header"
+              }
+            ]
           }
         ]
       },

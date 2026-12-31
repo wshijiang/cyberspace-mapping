@@ -17,7 +17,7 @@ pub(crate) use rules::{RuleSet, Stamp as RuleStamp};
 pub(crate) use rules_cli::execute as execute_rules_command;
 
 const MAX_EVIDENCE: usize = 8;
-const EVALUATOR_REVISION: u32 = 8;
+const EVALUATOR_REVISION: u32 = 9;
 pub(crate) const RETIRED_PRODUCT_IDS: [&str; 3] = ["nginx", "apache_http_server", "openssh"];
 
 pub(crate) fn rules_snapshot() -> std::sync::Arc<rules::RuleSet> {
@@ -80,6 +80,8 @@ pub(crate) struct Identification {
     pub detection_methods: Vec<DetectionMethod>,
     #[serde(default)]
     pub jarm: Option<JarmObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ja3s: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmrig_attempt: Option<Attempt>,
 }
@@ -214,6 +216,7 @@ fn evaluate(
             observation_ref,
             detection_methods: Vec::new(),
             jarm: None,
+            ja3s: None,
             xmrig_attempt: None,
         },
         xmrig_confirmations: BTreeMap::new(),
@@ -234,6 +237,7 @@ fn evaluate(
         observation.reference_sample = Some(rule.reference());
     }
     result.product_identification.jarm = jarm;
+    result.product_identification.ja3s = detection_methods::ja3s(evidence);
 
     let historical_matches = certificate_templates::matches(data);
     for hit in certificate.matches.iter().chain(&historical_matches) {
@@ -334,6 +338,42 @@ fn evaluate(
                         }
                     }
                     None => {}
+                }
+            }
+            continue;
+        }
+        if module == "banner" {
+            inspected = true;
+            incomplete |= item["truncated"] == true
+                || item["status"].as_str().is_some_and(|s| s != "success");
+            if item["status"] == "success" && item["truncated"] != true {
+                let field_path = format!("/evidence/{index}/result/banner");
+                let context = rules::Context {
+                    probe: module,
+                    field_path: &field_path,
+                    sni: None,
+                    http_host: None,
+                };
+                for product in rules.banner_products(&item["result"], &context) {
+                    push(&mut result.products, product);
+                }
+            }
+            continue;
+        }
+        if item["role"] == "c2_active_probe" || module.starts_with("c2_") {
+            inspected = true;
+            incomplete |= item["truncated"] == true
+                || item["status"].as_str().is_some_and(|s| s != "success");
+            if item["status"] == "success" && item["truncated"] != true {
+                let field_path = format!("/evidence/{index}/result");
+                let context = rules::Context {
+                    probe: module,
+                    field_path: &field_path,
+                    sni: item["result"]["sni"].as_str(),
+                    http_host: item["result"]["http_host"].as_str(),
+                };
+                for product in rules.c2_probe_products(module, &item["result"], &context) {
+                    push(&mut result.products, product);
                 }
             }
             continue;

@@ -64,6 +64,68 @@ pub struct ServiceDetectionRuntimeConfig {
     pub web_content: WebContentRuntimeConfig,
     #[serde(default)]
     pub jarm: JarmRuntimeConfig,
+    #[serde(default)]
+    pub c2_probe: C2ProbeRuntimeConfig,
+}
+
+pub const SUPPORTED_C2_PROBES: [&str; 3] =
+    ["havoc_ws", "cobalt_strike_http_404", "sliver_mtls_probe"];
+
+/// Server-controlled, two-stage, read-only C2 active probe configuration.
+/// Defaults to disabled; synced to scanners centrally via runtime configuration.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct C2ProbeRuntimeConfig {
+    pub enabled: bool,
+    pub concurrency: usize,
+    pub probe_timeout_seconds: u64,
+    pub max_stage_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<String>,
+}
+
+impl Default for C2ProbeRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            concurrency: 2,
+            probe_timeout_seconds: 3,
+            max_stage_seconds: 30,
+            probes: Vec::new(),
+        }
+    }
+}
+
+impl C2ProbeRuntimeConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        check_range(
+            "service_detection.c2_probe.concurrency",
+            self.concurrency,
+            1,
+            8,
+        )?;
+        check_range(
+            "service_detection.c2_probe.probe_timeout_seconds",
+            self.probe_timeout_seconds,
+            1,
+            15,
+        )?;
+        check_range(
+            "service_detection.c2_probe.max_stage_seconds",
+            self.max_stage_seconds,
+            1,
+            600,
+        )?;
+        if self.probes.len() > 16
+            || self
+                .probes
+                .iter()
+                .any(|p| !SUPPORTED_C2_PROBES.contains(&p.as_str()))
+        {
+            return Err("service_detection.c2_probe.probes contains an unsupported probe".into());
+        }
+        Ok(())
+    }
 }
 
 /// Optional, bounded Salesforce JARM collection. Ten connections per TLS endpoint.
@@ -233,6 +295,7 @@ impl Default for ScannerRuntimeConfig {
                 max_result_bytes: 65_536,
                 web_content: WebContentRuntimeConfig::default(),
                 jarm: JarmRuntimeConfig::default(),
+                c2_probe: C2ProbeRuntimeConfig::default(),
             },
             dns: DnsRuntimeConfig {
                 enabled: true,
@@ -332,6 +395,7 @@ impl ScannerRuntimeConfig {
         )?;
         self.service_detection.web_content.validate()?;
         self.service_detection.jarm.validate()?;
+        self.service_detection.c2_probe.validate()?;
         check_range(
             "dns.query_timeout_seconds",
             self.dns.query_timeout_seconds,

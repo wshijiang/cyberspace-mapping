@@ -253,6 +253,8 @@ pub struct ServiceProbeOptions {
     pub server_name: Option<String>,
     pub doh_path: Option<String>,
     pub tls_ca_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c2_active_probe: Option<bool>,
 }
 impl ServiceProbeOptions {
     pub fn normalized(&self) -> Self {
@@ -357,6 +359,14 @@ pub fn build_service_scan_plan_with_options(
             .any(|s| matches!(s.as_str(), "mqtt" | "mqtts"))
     {
         return Err("MQTT version requires MQTT selection");
+    }
+    if options.c2_active_probe.is_some()
+        && !matches!(
+            profile,
+            "service_inventory" | "vulnerability_scan" | "full_scan"
+        )
+    {
+        return Err("C2 active probe option requires a TCP service detection profile");
     }
     let mut plan = build_service_scan_plan(profile, services)?;
     if options != ServiceProbeOptions::default() {

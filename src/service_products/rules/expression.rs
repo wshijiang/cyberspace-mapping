@@ -1,16 +1,20 @@
 //! Typed predicates over a single verified evidence scope.
 use std::sync::LazyLock;
 
+use chrono::DateTime;
 use regex::{Regex, RegexBuilder};
 use scraper::{Html, Selector};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
+use super::super::detection_methods;
 use super::{Source, bounded, identifier, short_text};
 
 const MAX_DEPTH: usize = 8;
 const MAX_NODES: usize = 2048;
 const MAX_DETAILS: usize = 16;
+const MAX_HASHED_BODY_BYTES: usize = 64 * 1024;
 static TITLE: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("head > title").expect("valid title selector"));
 
@@ -33,6 +37,7 @@ pub(super) struct Test {
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Field {
+    // TLS leaf + handshake
     SubjectDn,
     IssuerDn,
     SelfSigned,
@@ -40,6 +45,15 @@ enum Field {
     FingerprintSha1,
     FingerprintSha256,
     ValidityEnd,
+    CertificateRequest,
+    ValidityDays,
+    PublicKeyAlgorithm,
+    PublicKeyBits,
+    SerialNumber,
+    SanCount,
+    SanEntry,
+    Ja3s,
+    // HTTP management page (DOM)
     Title,
     LandingPath,
     DirectResponse,
@@ -47,8 +61,23 @@ enum Field {
     Element,
     ElementText,
     ElementAttribute,
+    // HTTP response (and shared with C2 probe)
     Header,
+    HeaderExists,
+    HeaderOrder,
     CookieName,
+    StatusCode,
+    StatusLine,
+    ContentLength,
+    BodySha256,
+    // TCP banner
+    Banner,
+    BannerHex,
+    BannerLen,
+    // C2 active probe
+    ProbeId,
+    Confirmation,
+    Detail,
 }
 
 #[derive(Deserialize)]
@@ -78,8 +107,9 @@ enum Op {
 #[derive(Deserialize, PartialEq)]
 #[serde(untagged)]
 enum Scalar {
-    Text(String),
     Bool(bool),
+    Int(i64),
+    Text(String),
 }
 
 enum Comparison {
@@ -109,13 +139,21 @@ impl Truth {
 }
 
 pub(super) enum Input<'a> {
-    Tls(&'a Value),
+    Tls {
+        tls: &'a Value,
+        leaf: &'a Value,
+    },
     Http {
         page: &'a Html,
         landing_path: Option<&'a str>,
         favicon_md5: Option<&'a str>,
     },
     HttpResponse(&'a Value),
+    TcpBanner(&'a Value),
+    C2Probe {
+        probe_id: &'a str,
+        result: &'a Value,
+    },
 }
 
 struct Fact {
@@ -128,6 +166,20 @@ impl Fact {
         Self {
             value: Scalar::Text(value.into()),
             excerpt: bounded(value),
+        }
+    }
+
+    fn int(value: i64) -> Self {
+        Self {
+            value: Scalar::Int(value),
+            excerpt: value.to_string(),
+        }
+    }
+
+    fn boolean(value: bool) -> Self {
+        Self {
+            value: Scalar::Bool(value),
+            excerpt: value.to_string(),
         }
     }
 }
@@ -231,7 +283,7 @@ fn evaluate_any(
 }
 
 impl Field {
-    fn source(self) -> Source {
+    fn supports_source(self, source: Source) -> bool {
         match self {
             Self::SubjectDn
             | Self::IssuerDn
@@ -239,22 +291,45 @@ impl Field {
             | Self::SignatureAlgorithm
             | Self::FingerprintSha1
             | Self::FingerprintSha256
-            | Self::ValidityEnd => Source::TlsLeaf,
+            | Self::ValidityEnd
+            | Self::CertificateRequest
+            | Self::ValidityDays
+            | Self::PublicKeyAlgorithm
+            | Self::PublicKeyBits
+            | Self::SerialNumber
+            | Self::SanCount
+            | Self::SanEntry => source == Source::TlsLeaf,
+            Self::Ja3s => matches!(source, Source::TlsLeaf | Source::C2Probe),
             Self::Title
             | Self::LandingPath
             | Self::DirectResponse
             | Self::FaviconMd5
             | Self::Element
             | Self::ElementText
-            | Self::ElementAttribute => Source::HttpManagementPage,
-            Self::Header | Self::CookieName => Source::HttpResponse,
+            | Self::ElementAttribute => source == Source::HttpManagementPage,
+            Self::CookieName | Self::StatusLine | Self::ContentLength | Self::BodySha256 => {
+                source == Source::HttpResponse
+            }
+            Self::Header | Self::HeaderExists | Self::HeaderOrder | Self::StatusCode => {
+                matches!(source, Source::HttpResponse | Source::C2Probe)
+            }
+            Self::Banner | Self::BannerHex | Self::BannerLen => source == Source::TcpBanner,
+            Self::ProbeId | Self::Confirmation | Self::Detail => source == Source::C2Probe,
         }
     }
 
     fn accepts(self, scalar: &Scalar) -> bool {
         match self {
-            Self::SelfSigned | Self::DirectResponse => matches!(scalar, Scalar::Bool(_)),
-            Self::Element => false,
+            Self::SelfSigned | Self::DirectResponse | Self::CertificateRequest => {
+                matches!(scalar, Scalar::Bool(_))
+            }
+            Self::ValidityDays
+            | Self::PublicKeyBits
+            | Self::SanCount
+            | Self::StatusCode
+            | Self::ContentLength
+            | Self::BannerLen => matches!(scalar, Scalar::Int(_)),
+            Self::Element | Self::HeaderExists => false,
             _ => matches!(scalar, Scalar::Text(text) if short_text(text, 1024)),
         }
     }
@@ -268,6 +343,14 @@ impl Field {
             Self::FingerprintSha1 => "fingerprint_sha1",
             Self::FingerprintSha256 => "fingerprint_sha256",
             Self::ValidityEnd => "validity_end",
+            Self::CertificateRequest => "certificate_request",
+            Self::ValidityDays => "validity_days",
+            Self::PublicKeyAlgorithm => "public_key_algorithm",
+            Self::PublicKeyBits => "public_key_bits",
+            Self::SerialNumber => "serial_number",
+            Self::SanCount => "san_count",
+            Self::SanEntry => "san_entry",
+            Self::Ja3s => "ja3s",
             Self::Title => "title",
             Self::LandingPath => "landing_path",
             Self::DirectResponse => "direct_response",
@@ -276,7 +359,19 @@ impl Field {
             Self::ElementText => "element_text",
             Self::ElementAttribute => "element_attribute",
             Self::Header => "header",
+            Self::HeaderExists => "header_exists",
+            Self::HeaderOrder => "header_order",
             Self::CookieName => "cookie_name",
+            Self::StatusCode => "status_code",
+            Self::StatusLine => "status_line",
+            Self::ContentLength => "content_length",
+            Self::BodySha256 => "body_sha256",
+            Self::Banner => "banner",
+            Self::BannerHex => "banner_hex",
+            Self::BannerLen => "banner_len",
+            Self::ProbeId => "probe_id",
+            Self::Confirmation => "confirmation",
+            Self::Detail => "detail",
         }
     }
 }
@@ -284,7 +379,7 @@ impl Field {
 impl RawTest {
     fn compile(self, source: Source, path: &str) -> Result<Test, String> {
         let field = self.field;
-        if field.source() != source {
+        if !field.supports_source(source) {
             return Err(format!("{path}.field: 与 source 不兼容"));
         }
         let needs_selector = matches!(
@@ -304,15 +399,17 @@ impl RawTest {
                 Selector::parse(selector).map_err(|_| format!("{path}.selector: 无效选择器"))
             })
             .transpose()?;
-        if (field == Field::ElementAttribute) != self.attribute.is_some()
+        let needs_attribute = matches!(field, Field::ElementAttribute | Field::Detail);
+        if needs_attribute != self.attribute.is_some()
             || self
                 .attribute
                 .as_ref()
                 .is_some_and(|value| !identifier(value))
         {
-            return Err(format!("{path}.attribute: 必须是有效的 DOM 属性名"));
+            return Err(format!("{path}.attribute: 必须是有效的属性或字段名"));
         }
-        if (field == Field::Header) != self.header.is_some() {
+        let needs_header = matches!(field, Field::Header | Field::HeaderExists);
+        if needs_header != self.header.is_some() {
             return Err(format!("{path}.header: 仅 HTTP 响应头条件须提供 header 名"));
         }
         let header = self
@@ -327,7 +424,7 @@ impl RawTest {
                 {
                     return Err(format!("{path}.header: 无效的 HTTP 响应头名称"));
                 }
-                if normalized == "set-cookie" {
+                if field == Field::Header && normalized == "set-cookie" {
                     return Err(format!(
                         "{path}.header: 不允许直接匹配 set-cookie 值，请使用 cookie_name"
                     ));
@@ -364,7 +461,9 @@ impl RawTest {
                         .map_err(|error| format!("{path}.value: 正则无效或超限：{error}"))?,
                 )
             }
-            (Op::Exists, None, None) if field == Field::Element => Comparison::Exists,
+            (Op::Exists, None, None) if matches!(field, Field::Element | Field::HeaderExists) => {
+                Comparison::Exists
+            }
             _ => return Err(format!("{path}: 操作符、value 或 values 与字段类型不兼容")),
         };
         if self
@@ -410,6 +509,18 @@ impl Test {
                 _ => fact.excerpt,
             };
             details.push((self.evidence_key.clone(), excerpt));
+        }
+    }
+
+    fn evaluate_fact(&self, fact: Option<Fact>, details: &mut Vec<(String, String)>) -> Truth {
+        let Some(fact) = fact else {
+            return Truth::Unknown;
+        };
+        if self.comparison.matches(&fact.value) {
+            self.record(fact, details);
+            Truth::True
+        } else {
+            Truth::False
         }
     }
 
@@ -463,54 +574,82 @@ impl Test {
                 Truth::Unknown
             };
         }
-        if let Input::HttpResponse(response) = input {
-            return self.evaluate_http_response(response, details);
-        }
-        let fact = match input {
-            Input::Tls(leaf) => tls_fact(self.field, leaf),
-            Input::Http { landing_path, .. } if self.field == Field::LandingPath => {
-                landing_path.map(Fact::text)
+        match input {
+            Input::Tls { tls, leaf } => self.evaluate_tls(tls, leaf, details),
+            Input::HttpResponse(response) => self.evaluate_http_response(response, details),
+            Input::TcpBanner(result) => {
+                self.evaluate_fact(tcp_banner_fact(self.field, result), details)
             }
-            Input::Http { landing_path, .. } if self.field == Field::DirectResponse => {
-                let direct = landing_path.is_none();
-                Some(Fact {
-                    value: Scalar::Bool(direct),
-                    excerpt: direct.to_string(),
-                })
+            Input::C2Probe { probe_id, result } => {
+                self.evaluate_c2_probe(probe_id, result, details)
             }
-            Input::Http { favicon_md5, .. } if self.field == Field::FaviconMd5 => {
-                favicon_md5.map(Fact::text)
+            Input::Http {
+                landing_path,
+                favicon_md5,
+                page,
+            } => {
+                let fact = match self.field {
+                    Field::LandingPath => landing_path.map(Fact::text),
+                    Field::DirectResponse => Some(Fact::boolean(landing_path.is_none())),
+                    Field::FaviconMd5 => favicon_md5.map(Fact::text),
+                    _ => {
+                        let mut titles = page.select(&TITLE);
+                        titles
+                            .next()
+                            .filter(|_| titles.next().is_none())
+                            .map(|title| Fact::text(title.text().collect::<String>().trim()))
+                    }
+                };
+                self.evaluate_fact(fact, details)
             }
-            Input::Http { page, .. } => {
-                let mut titles = page.select(&TITLE);
-                titles
-                    .next()
-                    .filter(|_| titles.next().is_none())
-                    .map(|title| Fact::text(title.text().collect::<String>().trim()))
-            }
-            Input::HttpResponse(_) => unreachable!("handled above"),
-        };
-        let Some(fact) = fact else {
-            return Truth::Unknown;
-        };
-        if self.comparison.matches(&fact.value) {
-            self.record(fact, details);
-            Truth::True
-        } else {
-            Truth::False
         }
     }
 
-    fn evaluate_http_response(
+    fn evaluate_tls(
         &self,
-        response: &Value,
+        tls: &Value,
+        leaf: &Value,
         details: &mut Vec<(String, String)>,
     ) -> Truth {
-        let Some(headers) = response.get("headers").and_then(Value::as_object) else {
+        if self.field == Field::SanEntry {
+            let Some(extensions) = leaf.get("extensions").and_then(Value::as_object) else {
+                return Truth::Unknown;
+            };
+            let Some(san) = extensions
+                .get("subject_alt_name")
+                .and_then(Value::as_object)
+            else {
+                return Truth::False;
+            };
+            for key in ["dns_names", "ip_addresses"] {
+                if let Some(entries) = san.get(key).and_then(Value::as_array) {
+                    for entry in entries.iter().take(128).filter_map(Value::as_str) {
+                        if entry.is_empty() || entry.len() > 1024 {
+                            continue;
+                        }
+                        let fact = Fact::text(entry);
+                        if self.comparison.matches(&fact.value) {
+                            self.record(fact, details);
+                            return Truth::True;
+                        }
+                    }
+                }
+            }
+            return Truth::False;
+        }
+        self.evaluate_fact(tls_fact(self.field, tls, leaf), details)
+    }
+
+    fn evaluate_headers_field(
+        &self,
+        container: &Value,
+        details: &mut Vec<(String, String)>,
+    ) -> Truth {
+        let Some(headers) = container.get("headers").and_then(Value::as_object) else {
             return Truth::Unknown;
         };
         let target_header = match self.field {
-            Field::Header => match self.header.as_deref() {
+            Field::Header | Field::HeaderExists => match self.header.as_deref() {
                 Some(name) => name,
                 None => return Truth::Unknown,
             },
@@ -520,6 +659,16 @@ impl Test {
         for (raw_name, raw_value) in headers.iter().take(256) {
             if raw_name.to_ascii_lowercase().replace('_', "-") != target_header {
                 continue;
+            }
+            if self.field == Field::HeaderExists {
+                self.record(
+                    Fact {
+                        value: Scalar::Bool(true),
+                        excerpt: "present".into(),
+                    },
+                    details,
+                );
+                return Truth::True;
             }
             let values: Vec<&str> = if let Some(s) = raw_value.as_str() {
                 vec![s]
@@ -559,19 +708,172 @@ impl Test {
         }
         Truth::False
     }
+
+    fn evaluate_http_response(
+        &self,
+        response: &Value,
+        details: &mut Vec<(String, String)>,
+    ) -> Truth {
+        match self.field {
+            Field::Header | Field::HeaderExists | Field::CookieName => {
+                self.evaluate_headers_field(response, details)
+            }
+            Field::StatusCode => {
+                self.evaluate_fact(response["status_code"].as_i64().map(Fact::int), details)
+            }
+            Field::StatusLine => self.evaluate_fact(
+                response["status_line"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(Fact::text),
+                details,
+            ),
+            Field::ContentLength => {
+                self.evaluate_fact(http_content_length(response).map(Fact::int), details)
+            }
+            Field::HeaderOrder => self.evaluate_fact(header_order_fact(response), details),
+            Field::BodySha256 => self.evaluate_fact(http_body_sha256(response), details),
+            _ => Truth::Unknown,
+        }
+    }
+
+    fn evaluate_c2_probe(
+        &self,
+        probe_id: &str,
+        result: &Value,
+        details: &mut Vec<(String, String)>,
+    ) -> Truth {
+        match self.field {
+            Field::ProbeId => self.evaluate_fact(Some(Fact::text(probe_id)), details),
+            Field::Confirmation => self.evaluate_fact(
+                result["confirmation"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(Fact::text),
+                details,
+            ),
+            Field::StatusCode => {
+                self.evaluate_fact(result["status_code"].as_i64().map(Fact::int), details)
+            }
+            Field::Header | Field::HeaderExists => self.evaluate_headers_field(result, details),
+            Field::HeaderOrder => self.evaluate_fact(header_order_fact(result), details),
+            Field::Ja3s => self.evaluate_fact(
+                result["ja3s"]
+                    .as_str()
+                    .and_then(detection_methods::valid_ja3s_hash)
+                    .map(|hash| Fact::text(&hash)),
+                details,
+            ),
+            Field::Detail => {
+                let fact = self.attribute.as_deref().and_then(|key| {
+                    let value = result.get(key)?;
+                    if let Some(s) = value.as_str() {
+                        (!s.is_empty() && s.len() <= 1024).then(|| Fact::text(s))
+                    } else if let Some(b) = value.as_bool() {
+                        Some(Fact::text(if b { "true" } else { "false" }))
+                    } else {
+                        value.as_i64().map(|n| Fact::text(&n.to_string()))
+                    }
+                });
+                self.evaluate_fact(fact, details)
+            }
+            _ => Truth::Unknown,
+        }
+    }
 }
 
-fn tls_fact(field: Field, leaf: &Value) -> Option<Fact> {
+fn header_order_fact(container: &Value) -> Option<Fact> {
+    let entries = container.get("header_order")?.as_array()?;
+    if entries.is_empty() || entries.len() > 64 {
+        return None;
+    }
+    let mut names = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry.as_str()?.trim();
+        if name.is_empty() || name.len() > 128 {
+            return None;
+        }
+        names.push(name.to_ascii_lowercase().replace('_', "-"));
+    }
+    Some(Fact::text(&names.join(",")))
+}
+
+fn http_content_length(response: &Value) -> Option<i64> {
+    if let Some(len) = response["content_length"].as_i64().filter(|&n| n >= 0) {
+        return Some(len);
+    }
+    let headers = response.get("headers")?.as_object()?;
+    for (raw_name, raw_value) in headers.iter().take(256) {
+        if raw_name.to_ascii_lowercase().replace('_', "-") != "content-length" {
+            continue;
+        }
+        let text = raw_value
+            .as_str()
+            .or_else(|| raw_value.as_array().filter(|a| a.len() == 1)?[0].as_str())?;
+        if let Ok(len) = text.trim().parse::<i64>()
+            && len >= 0
+        {
+            return Some(len);
+        }
+    }
+    None
+}
+
+fn http_body_sha256(response: &Value) -> Option<Fact> {
+    if let Some(hash) = response["body_sha256"]
+        .as_str()
+        .filter(|text| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Some(Fact::text(&hash.to_ascii_lowercase()));
+    }
+    if response["body_truncated"] == true {
+        return None;
+    }
+    let body = response["body"]
+        .as_str()
+        .filter(|body| body.len() <= MAX_HASHED_BODY_BYTES)?;
+    Some(Fact::text(&hex::encode(Sha256::digest(body.as_bytes()))))
+}
+
+fn tcp_banner_fact(field: Field, result: &Value) -> Option<Fact> {
+    match field {
+        Field::Banner => result["banner"]
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= 4096)
+            .map(Fact::text),
+        Field::BannerHex => {
+            // Only read explicit pre-NUL-strip hex captured by the scanner.
+            let raw = result["banner_hex"].as_str().filter(|text| {
+                !text.is_empty()
+                    && text.len() <= 256
+                    && text.len().is_multiple_of(2)
+                    && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })?;
+            Some(Fact::text(&raw.to_ascii_lowercase()))
+        }
+        Field::BannerLen => {
+            if let Some(len) = result["banner_len"].as_i64().filter(|&n| n >= 0) {
+                return Some(Fact::int(len));
+            }
+            if result.get("banner_hex").is_some_and(|v| !v.is_null()) {
+                return None;
+            }
+            result["banner"]
+                .as_str()
+                .map(|text| Fact::int(text.len() as i64))
+        }
+        _ => None,
+    }
+}
+
+fn tls_fact(field: Field, tls: &Value, leaf: &Value) -> Option<Fact> {
     let text = match field {
         Field::SubjectDn | Field::IssuerDn => leaf[field.key()]
             .as_str()
             .filter(|text| !text.is_empty() && text.len() <= 1024)?,
         Field::SelfSigned => {
             let signed = leaf.pointer("/signature/self_signed")?.as_bool()?;
-            return Some(Fact {
-                value: Scalar::Bool(signed),
-                excerpt: signed.to_string(),
-            });
+            return Some(Fact::boolean(signed));
         }
         Field::SignatureAlgorithm => {
             let raw = leaf
@@ -601,6 +903,76 @@ fn tls_fact(field: Field, leaf: &Value) -> Option<Fact> {
             return Some(Fact::text(&raw.to_ascii_lowercase()));
         }
         Field::ValidityEnd => leaf.pointer("/validity/end")?.as_str()?,
+        Field::CertificateRequest => {
+            let handshake = tls.get("handshake_log")?.as_object()?;
+            let present = handshake
+                .get("certificate_request")
+                .is_some_and(|value| !value.is_null());
+            return Some(Fact::boolean(present));
+        }
+        Field::ValidityDays => {
+            let start =
+                DateTime::parse_from_rfc3339(leaf.pointer("/validity/start")?.as_str()?).ok()?;
+            let end =
+                DateTime::parse_from_rfc3339(leaf.pointer("/validity/end")?.as_str()?).ok()?;
+            let seconds = end.signed_duration_since(start).num_seconds();
+            if seconds < 0 {
+                return None;
+            }
+            return Some(Fact::int(seconds / 86_400));
+        }
+        Field::PublicKeyAlgorithm => {
+            let raw = leaf
+                .pointer("/subject_key_info/key_algorithm/name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 128)?;
+            let lower = raw.trim().to_ascii_lowercase();
+            let normalized = match lower.as_str() {
+                "rsa" | "rsaencryption" | "rsa_encryption" => "rsa",
+                "ecdsa" | "id-ecpublickey" | "ec" => "ecdsa",
+                "ed25519" => "ed25519",
+                other => other,
+            };
+            return Some(Fact {
+                value: Scalar::Text(normalized.into()),
+                excerpt: bounded(raw),
+            });
+        }
+        Field::PublicKeyBits => {
+            let bits = leaf
+                .pointer("/subject_key_info/rsa_public_key/length")
+                .or_else(|| leaf.pointer("/subject_key_info/ecdsa_public_key/length"))
+                .or_else(|| leaf.pointer("/subject_key_info/key_algorithm/bits"))
+                .or_else(|| leaf.pointer("/subject_key_info/key_length"))
+                .and_then(Value::as_i64)
+                .filter(|&n| n > 0)?;
+            return Some(Fact::int(bits));
+        }
+        Field::SerialNumber => leaf["serial_number"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)?,
+        Field::SanCount => {
+            let extensions = leaf.get("extensions")?.as_object()?;
+            let count = extensions
+                .get("subject_alt_name")
+                .and_then(Value::as_object)
+                .map_or(0, |san| {
+                    let dns = san
+                        .get("dns_names")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let ips = san
+                        .get("ip_addresses")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    dns + ips
+                });
+            return Some(Fact::int(count as i64));
+        }
+        Field::Ja3s => {
+            let hash = detection_methods::ja3s_from_tls(tls)?;
+            return Some(Fact::text(&hash));
+        }
         _ => return None,
     };
     Some(Fact::text(text))

@@ -1,5 +1,6 @@
 //! Collection metadata is separate from product attribution. JARM alone never
 //! creates a product candidate or a malware assertion.
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -99,11 +100,18 @@ pub(super) fn catalog(evidence: &[Value]) -> Vec<DetectionMethod> {
             false,
             "application_protocol",
         ),
+        (
+            "c2_active_probe",
+            "C2 Active Probe",
+            true,
+            "c2_active_probe",
+        ),
     ]
     .into_iter()
     .map(|(id, name, additional, principle)| {
         let observed = evidence.iter().take(64).any(|item| {
             let module = item["module"].as_str().unwrap_or_default();
+            let is_c2_probe = item["role"] == "c2_active_probe" || module.starts_with("c2_");
             match id {
                 "jarm" => {
                     module == "jarm"
@@ -127,8 +135,10 @@ pub(super) fn catalog(evidence: &[Value]) -> Vec<DetectionMethod> {
                                     .as_array()
                                     .is_some_and(|chain| !chain.is_empty())))
                 }
+                "c2_active_probe" => is_c2_probe,
                 _ => {
-                    !matches!(module, "jarm" | "web_assets" | "tls" | "")
+                    !is_c2_probe
+                        && !matches!(module, "jarm" | "web_assets" | "tls" | "")
                         && item["status"] == "success"
                 }
             }
@@ -136,10 +146,14 @@ pub(super) fn catalog(evidence: &[Value]) -> Vec<DetectionMethod> {
         let active_probe = id != "protocol_fingerprint"
             || !observed
             || evidence.iter().take(64).any(|item| {
-                !matches!(
-                    item["module"].as_str().unwrap_or_default(),
-                    "jarm" | "web_assets" | "tls" | "opcua_pubsub" | "enip_io" | ""
-                ) && item["status"] == "success"
+                let module = item["module"].as_str().unwrap_or_default();
+                let is_c2_probe = item["role"] == "c2_active_probe" || module.starts_with("c2_");
+                !is_c2_probe
+                    && !matches!(
+                        module,
+                        "jarm" | "web_assets" | "tls" | "opcua_pubsub" | "enip_io" | ""
+                    )
+                    && item["status"] == "success"
             });
         DetectionMethod {
             id: id.into(),
@@ -232,6 +246,63 @@ pub(super) fn jarm(evidence: &[Value]) -> Option<JarmObservation> {
                 field_path: format!("/evidence/{index}/result"),
             })
         })
+}
+
+pub(super) fn valid_ja3s_hash(value: &str) -> Option<String> {
+    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    (!lower.bytes().all(|b| b == b'0')).then_some(lower)
+}
+
+/// Computes or reads BSD-3-Clause passive JA3S (`md5(version,cipher,ext1-ext2-...)`)
+/// only when either precomputed by the scanner or backed by exact ordered ServerHello
+/// extension IDs so hashes are never fabricated from unordered fields.
+pub(super) fn ja3s_from_tls(tls: &Value) -> Option<String> {
+    if let Some(hash) = tls["ja3s"].as_str().and_then(valid_ja3s_hash) {
+        return Some(hash);
+    }
+    let server_hello = tls.pointer("/handshake_log/server_hello")?;
+    if let Some(hash) = server_hello["ja3s"].as_str().and_then(valid_ja3s_hash) {
+        return Some(hash);
+    }
+    let version = server_hello
+        .pointer("/version/value")
+        .and_then(Value::as_u64)
+        .filter(|&v| v <= u16::MAX as u64)?;
+    let cipher = server_hello
+        .pointer("/cipher_suite/value")
+        .and_then(Value::as_u64)
+        .filter(|&c| c <= u16::MAX as u64)?;
+    let ext_ids = server_hello.get("extension_ids")?.as_array()?;
+    if ext_ids.len() > 128 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(ext_ids.len());
+    for id in ext_ids {
+        let code = id.as_u64().filter(|&v| v <= u16::MAX as u64)?;
+        parts.push(code.to_string());
+    }
+    let raw = format!("{version},{cipher},{}", parts.join("-"));
+    Some(hex::encode(Md5::digest(raw.as_bytes())))
+}
+
+pub(super) fn ja3s(evidence: &[Value]) -> Option<String> {
+    evidence.iter().take(64).find_map(|item| {
+        if item["truncated"] == true {
+            return None;
+        }
+        let module = item["module"].as_str().unwrap_or_default();
+        if matches!(module, "tls" | "https") {
+            let (tls, _, _) = crate::service_fingerprint::probe_tls(item, module)?;
+            return ja3s_from_tls(tls);
+        }
+        if item["role"] == "c2_active_probe" || module.starts_with("c2_") {
+            return item["result"]["ja3s"].as_str().and_then(valid_ja3s_hash);
+        }
+        None
+    })
 }
 
 #[cfg(test)]
