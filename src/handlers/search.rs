@@ -458,6 +458,7 @@ fn redact_domain_endpoint_results(
                 obj.remove("banner");
                 obj.remove("products");
                 obj.remove("jarm");
+                obj.remove("ja3s");
             }
         }
     }

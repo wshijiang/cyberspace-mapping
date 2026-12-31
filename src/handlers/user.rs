@@ -1281,6 +1281,7 @@ async fn get_scanners_h(
                         "profiles":scanner.scan_capabilities.get("profiles"),
                         "explicit_dns_resolvers":scanner.scan_capabilities.get("explicit_dns_resolvers"),
                         "service_protocols":scanner.scan_capabilities.get("service_protocols"),
+                        "c2_active_probes":scanner.scan_capabilities.get("c2_active_probes"),
                         "max_service_probes":scanner.scan_capabilities.get("max_service_probes"),
                     },
                 })).collect();

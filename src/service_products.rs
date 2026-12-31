@@ -142,6 +142,102 @@ fn first_http_response(result: &Value) -> Option<(&Value, &'static str)> {
     result.get("response").map(|value| (value, "/response"))
 }
 
+fn corroborate_with_c2_probes(evidence: &[Value], products: &mut [Product]) {
+    if products.is_empty() {
+        return;
+    }
+    for (index, item) in evidence.iter().take(64).enumerate() {
+        if item["status"] != "success" || item["truncated"] == true {
+            continue;
+        }
+        let module = item["module"].as_str().unwrap_or_default();
+        let result = &item["result"];
+        let confirmation = result["confirmation"].as_str().unwrap_or_default();
+        match (module, confirmation) {
+            ("c2_cobalt_http", "nanohttpd_404_wire_profile") => {
+                for product in products.iter_mut() {
+                    if product.id != service_fingerprint::COBALT_STRIKE
+                        || product.evidence.len() >= MAX_EVIDENCE
+                        || product
+                            .evidence
+                            .iter()
+                            .any(|e| e.rule_id == "cobalt_strike_nanohttpd_wire_corroboration")
+                    {
+                        continue;
+                    }
+                    product.evidence.push(Evidence {
+                        detection_method: Some("c2_active_probe".into()),
+                        rule_id: "cobalt_strike_nanohttpd_wire_corroboration".into(),
+                        probe: module.into(),
+                        field_path: format!("/evidence/{index}/result"),
+                        details: vec![
+                            ("confirmation".into(), confirmation.into()),
+                            (
+                                "header_order".into(),
+                                "date,content-type,content-length".into(),
+                            ),
+                        ],
+                        sni: result["sni"].as_str().map(bounded),
+                        http_host: result["http_host"].as_str().map(bounded),
+                        source_url: Some(
+                            "https://www.recordedfuture.com/research/cobalt-strike-servers".into(),
+                        ),
+                    });
+                }
+            }
+            ("c2_sliver_mtls", "mtls_empty_ca_request") => {
+                let probe_sni = result["sni"].as_str().filter(|s| !s.is_empty());
+                for product in products.iter_mut() {
+                    if product.id != "sliver"
+                        || product.evidence.len() >= MAX_EVIDENCE
+                        || product
+                            .evidence
+                            .iter()
+                            .any(|e| e.rule_id == "sliver_mtls_empty_ca_corroboration")
+                    {
+                        continue;
+                    }
+                    let sni_compatible = match probe_sni {
+                        Some(sni) => product
+                            .evidence
+                            .iter()
+                            .filter_map(|e| e.sni.as_deref())
+                            .all(|existing| existing.eq_ignore_ascii_case(sni)),
+                        None => true,
+                    };
+                    if !sni_compatible {
+                        continue;
+                    }
+                    let mut details = vec![
+                        ("confirmation".into(), confirmation.into()),
+                        ("cert_authorities_count".into(), "0".into()),
+                    ];
+                    if let Some(ja3s) = result["ja3s"]
+                        .as_str()
+                        .and_then(detection_methods::valid_ja3s_hash)
+                    {
+                        details.push(("ja3s".into(), ja3s));
+                    }
+                    product.evidence.push(Evidence {
+                        detection_method: Some("c2_active_probe".into()),
+                        rule_id: "sliver_mtls_empty_ca_corroboration".into(),
+                        probe: module.into(),
+                        field_path: format!("/evidence/{index}/result"),
+                        details,
+                        sni: probe_sni.map(bounded),
+                        http_host: None,
+                        source_url: Some(
+                            "https://github.com/BishopFox/sliver/blob/v1.5.42/server/transport/mtls.go"
+                                .into(),
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn record_xmrig(
     result: &mut Products,
     host: Option<String>,
@@ -428,6 +524,7 @@ fn evaluate(
             }
         }
     }
+    corroborate_with_c2_probes(evidence, &mut result.products);
 
     let attempt_status = match probe_status {
         Some((_, "success")) => active_declaration.or(Some("invalid_response")),

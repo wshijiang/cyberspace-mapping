@@ -575,6 +575,7 @@ pub(crate) async fn save_domain_probe_results(
             .jarm
             .as_ref()
             .and_then(|j| j.fingerprint.clone());
+        let ja3s = product_detection.product_identification.ja3s.clone();
 
         let meta = target_meta.get(&item.domain);
         let cname_chain = meta.map(|m| m.cname_chain.clone()).unwrap_or_default();
@@ -703,6 +704,7 @@ pub(crate) async fn save_domain_probe_results(
             web: json!(web_inference),
             products: json!(product_detection.products),
             jarm,
+            ja3s,
             cdn: json!(effective_cdn),
             cdn_flag,
             cdn_fronting: fronting.as_str().to_owned(),

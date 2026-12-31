@@ -1384,6 +1384,7 @@ fn redact_domain_endpoint(item: &mut Value, allow_web: bool, allow_service: bool
             obj.remove("banner");
             obj.remove("products");
             obj.remove("jarm");
+            obj.remove("ja3s");
         }
     }
 }

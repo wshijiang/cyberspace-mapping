@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "ruleset_revision": 14,
+  "ruleset_revision": 15,
   "rules": [
     {
       "id": "sliver_multiplayer_certificate",
@@ -969,6 +969,39 @@
       "references": [
         "https://github.com/HavocFramework/Havoc/blob/main/profiles/havoc.yaotl"
       ]
+    },
+    {
+      "id": "metasploit_default_self_signed_leaf",
+      "product": {
+        "id": "metasploit",
+        "name": "Metasploit"
+      },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=MetasploitSelfSignedCA(?:\\z|,)",
+            "evidence_key": "issuer_dn"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=MetasploitSelfSignedCA(?:\\z|,)",
+            "evidence_key": "subject_dn"
+          },
+          {
+            "field": "self_signed",
+            "op": "eq",
+            "value": true
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/rapid7/metasploit-framework"
+      ]
     }
   ],
   "native_rules": [
@@ -1063,9 +1096,12 @@
         "07d14d16d21d21d00042d43d000000aa99ce74e2c6d013c745aa52b5cc042d"
       ],
       "source_url": "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers",
-      "corroborates": [],
+      "corroborates": [
+        "metasploit"
+      ],
       "origin": "builtin",
       "enabled": true,
+      "evidence_id": "metasploit_historical_jarm_profile",
       "overlap": 0
     },
     {

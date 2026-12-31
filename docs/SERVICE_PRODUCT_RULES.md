@@ -70,10 +70,11 @@ Web/系统内置识别队列同样停止自动历史补录，详见 [技术栈�
 
 ## 本次扩充的内置规则
 
-规则包修订为 **14**（判定器修订为 **9**）。默认包包含 29 条声明式条件规则（覆盖 TLS 叶证书、HTTP 管理页、HTTP 响应、TCP Banner 与 C2 专项探测）、14 条 JARM 参考规则和 5 条受控专用判定配置。其中 Sliver mTLS 要求同 SNI 证书与 JARM。已经使用数据库发布规则包的实例可合并、发布新版规则，并按需处理历史观察。
+规则包修订为 **15**（判定器修订为 **9**）。默认包包含 30 条声明式条件规则（覆盖 TLS 叶证书、HTTP 管理页、HTTP 响应、TCP Banner 与 C2 专项探测）、14 条 JARM 参考规则和 5 条受控专用判定配置。其中 Sliver mTLS 要求同 SNI 证书与 JARM；已命中的 Cobalt Strike 与 Sliver 候选还可由 `c2_cobalt_http`（NanoHTTPD 404 线序轮廓）和 `c2_sliver_mtls`（空 CA `CertificateRequest`）只读专项探测附加佐证。已经使用数据库发布规则包的实例可合并、发布新版规则，并按需处理历史观察。
 
 | 产品 ID | 规则 ID | 适用证据 |
 | --- | --- | --- |
+| `metasploit` | `metasploit_default_self_signed_leaf` | Metasploit 默认自签名叶证书（`CN=MetasploitSelfSignedCA`，同时可由历史 Metasploit JARM 样本佐证） |
 | `darkcomet` | `darkcomet_default_v51_banner` | DarkComet v5.1 默认服务端首包 TCP Banner（RC4 加密 `IDTYPE` 对应的 12 字节 ASCII 十六进制 `BF7CAB464EFB`） |
 | `viper` | `viper_management_html` | Viper Web UI 标题 `VIPER`、`body > div#root` 与同源 UmiJS 脚本／样式资源组合 |
 | `havoc` | `havoc_ws_active_probe` | 授权启用的 `c2_havoc_ws` 只读 WebSocket 探测返回的 `X-Havoc: true` 或 `X-IsHavocFramework: true` 响应头 |
@@ -155,7 +156,7 @@ file = "product-rules.json"
 
 Web 可直接新增 JARM，或导入合并后的完整包，校验、保存并发布即可。默认历史样本同样允许编辑、停用和下载。`origin` 为 `builtin` 或 `custom`，决定参考线索的展示标签；`overlap` 可保存研究中的指纹重合数，`evidence_id` 可保留既有佐证证据 ID。修改这些字段不会把 JARM 单独提升为 C2 归属结论。
 
-版本 1 旧包首次导入时自动升级为版本 2，补齐默认历史 JARM 和专用判定器；原 `rules` 和自定义 JARM 保留。版本 2 是完整包，缺失或空的列表不会自动补回默认规则。内置包内容修订为 14，判定器修订为 9。存量结果按摘要和判定器修订识别过期。
+版本 1 旧包首次导入时自动升级为版本 2，补齐默认历史 JARM 和专用判定器；原 `rules` 和自定义 JARM 保留。版本 2 是完整包，缺失或空的列表不会自动补回默认规则。内置包内容修订为 15，判定器修订为 9。存量结果按摘要和判定器修订识别过期。可通过服务端 CLI `scanner-config set-c2-probe <scanner_id>|--all --enabled true|false` 统一下发 C2 只读专项探测开关，无需手工修改各扫描节点本地配置文件。
 
 ## 字段和条件
 

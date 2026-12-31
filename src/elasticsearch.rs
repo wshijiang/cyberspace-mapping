@@ -5665,6 +5665,7 @@ fn scan_endpoint_index_definition_with_shards(replicas: u32, shards: u32) -> Val
             "product_identification": {"type":"object", "enabled":false},
             "product_rules_stamp":{"type":"keyword","doc_values":false},
                 "jarm": {"type":"keyword", "ignore_above":62},
+                "ja3s": {"type":"keyword", "ignore_above":32},
             "xmrig_confirmations": {"type":"object", "enabled":false},
                 "last_c2_fingerprint": {"type": "object", "enabled": false},
                 "import_policy": {"type": "keyword"},
@@ -5923,6 +5924,7 @@ fn endpoint_projection_document(
         "product_identification": product_detection.as_ref().map(|value| &value.product_identification),
         "product_rules_stamp":product_detection.as_ref().and_then(|p|p.product_identification.ruleset_sha256.as_ref().map(|sha|format!("{}:{}:{}",p.product_identification.evaluator_revision,p.product_identification.ruleset_revision,sha))),
         "jarm": product_detection.as_ref().and_then(|value| value.product_identification.jarm.as_ref()?.fingerprint.as_deref()),
+        "ja3s": product_detection.as_ref().and_then(|value| value.product_identification.ja3s.as_deref()),
         "xmrig_confirmations": product_detection.as_ref().map(|value| value.xmrig_confirmations()),
         "c2_fingerprint": c2,
         "last_c2_fingerprint": if c2["status"] == "matched" { &c2 } else { &Value::Null },
@@ -6211,6 +6213,7 @@ fn append_projection_update(
             ctx._source.product_rules_stamp = selectedIdentification == null || selectedIdentification.ruleset_sha256 == null ? null : '' + selectedIdentification.evaluator_revision + ':' + selectedIdentification.ruleset_revision + ':' + selectedIdentification.ruleset_sha256;
             ctx._source.jarm = selectedIdentification == null || selectedIdentification.jarm == null
                 ? null : selectedIdentification.jarm.fingerprint;
+            ctx._source.ja3s = selectedIdentification == null ? null : selectedIdentification.ja3s;
             // Fingerprint observations have their own clock, which includes
             // failed service probes, independently of the service summary.
             ctx._source.c2_fingerprint = newerFingerprint(incomingC2, c2) ? incomingC2 : c2;
@@ -6269,6 +6272,7 @@ fn index_mapping_update() -> Value {
             "product_identification": {"type":"object", "enabled":false},
             "product_rules_stamp":{"type":"keyword","doc_values":false},
             "jarm": {"type":"keyword", "ignore_above":62},
+            "ja3s": {"type":"keyword", "ignore_above":32},
             "xmrig_confirmations": {"type":"object", "enabled":false},
             "last_c2_fingerprint": {"type": "object", "enabled": false},
             "import_policy": {"type": "keyword"},

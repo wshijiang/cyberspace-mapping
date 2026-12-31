@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::audit::{AuditContext, AuditEvent, write as write_audit};
 use crate::scanner_config::{
-    JarmRuntimeConfig, SCHEMA_VERSION, ScannerRuntimeConfig, WebContentRuntimeConfig,
-    ensure_configuration, load_configuration,
+    C2ProbeRuntimeConfig, JarmRuntimeConfig, SCHEMA_VERSION, ScannerRuntimeConfig,
+    WebContentRuntimeConfig, ensure_configuration, load_configuration,
 };
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -41,6 +41,33 @@ pub enum ScannerConfigCommand {
         /// 每块 JARM 总预算秒数（1..=3600）
         #[arg(long)]
         max_stage_seconds: Option<u64>,
+        /// 变更原因（记入历史与审计，≤500 字符）
+        #[arg(long, default_value = "")]
+        change_reason: String,
+    },
+    /// 修改 C2 专项只读主动探测参数（支持单个扫描器或 --all 批量下发，写入新修订）
+    SetC2Probe {
+        /// 扫描器 ID（与 --all 二选一）
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        scanner_id: Option<Uuid>,
+        /// 批量更新所有未删除的扫描器节点
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// 总开关（true/false，默认 false）
+        #[arg(long, value_parser = clap::value_parser!(bool))]
+        enabled: Option<bool>,
+        /// 并发端点上限（1..=8）
+        #[arg(long)]
+        concurrency: Option<usize>,
+        /// 单次探测超时秒数（1..=15）
+        #[arg(long)]
+        probe_timeout_seconds: Option<u64>,
+        /// 每块 C2 探测总预算秒数（1..=600）
+        #[arg(long)]
+        max_stage_seconds: Option<u64>,
+        /// 允许的探针 ID（逗号分隔，空字符串表示全部支持探针）
+        #[arg(long)]
+        probes: Option<String>,
         /// 变更原因（记入历史与审计，≤500 字符）
         #[arg(long, default_value = "")]
         change_reason: String,
@@ -109,6 +136,39 @@ pub async fn execute(command: &ScannerConfigCommand, pool: &Pool) -> CliResult {
                 change_reason,
             )
             .await
+        }
+        ScannerConfigCommand::SetC2Probe {
+            scanner_id,
+            all,
+            enabled,
+            concurrency,
+            probe_timeout_seconds,
+            max_stage_seconds,
+            probes,
+            change_reason,
+        } => {
+            let parsed_probes = probes.as_ref().map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+            let values = C2ProbeOverride {
+                enabled: *enabled,
+                concurrency: *concurrency,
+                probe_timeout_seconds: *probe_timeout_seconds,
+                max_stage_seconds: *max_stage_seconds,
+                probes: parsed_probes,
+            };
+            let update = ConfigurationUpdate::C2Probe(values);
+            if *all {
+                set_configuration_all(pool, update, change_reason).await
+            } else if let Some(id) = scanner_id {
+                set_configuration(pool, id, update, change_reason).await
+            } else {
+                Err("请指定扫描器 ID 或 --all".into())
+            }
         }
         ScannerConfigCommand::SetWebContent {
             scanner_id,
@@ -239,34 +299,74 @@ impl JarmOverride {
     }
 }
 
+#[derive(Clone, Default)]
+struct C2ProbeOverride {
+    enabled: Option<bool>,
+    concurrency: Option<usize>,
+    probe_timeout_seconds: Option<u64>,
+    max_stage_seconds: Option<u64>,
+    probes: Option<Vec<String>>,
+}
+impl C2ProbeOverride {
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.concurrency.is_none()
+            && self.probe_timeout_seconds.is_none()
+            && self.max_stage_seconds.is_none()
+            && self.probes.is_none()
+    }
+    fn apply(self, c2: &mut C2ProbeRuntimeConfig) {
+        if let Some(value) = self.enabled {
+            c2.enabled = value;
+        }
+        if let Some(value) = self.concurrency {
+            c2.concurrency = value;
+        }
+        if let Some(value) = self.probe_timeout_seconds {
+            c2.probe_timeout_seconds = value;
+        }
+        if let Some(value) = self.max_stage_seconds {
+            c2.max_stage_seconds = value;
+        }
+        if let Some(value) = self.probes {
+            c2.probes = value;
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ConfigurationUpdate {
     WebContent(WebContentOverride),
     Jarm(JarmOverride),
+    C2Probe(C2ProbeOverride),
 }
 impl ConfigurationUpdate {
     fn is_empty(&self) -> bool {
         match self {
             Self::WebContent(value) => value.is_empty(),
             Self::Jarm(value) => value.is_empty(),
+            Self::C2Probe(value) => value.is_empty(),
         }
     }
     fn field(&self) -> &'static str {
         match self {
             Self::WebContent(_) => "web_content",
             Self::Jarm(_) => "jarm",
+            Self::C2Probe(_) => "c2_probe",
         }
     }
     fn command(&self) -> &'static str {
         match self {
             Self::WebContent(_) => "scanner-config set-web-content",
             Self::Jarm(_) => "scanner-config set-jarm",
+            Self::C2Probe(_) => "scanner-config set-c2-probe",
         }
     }
     fn apply(self, document: &mut ScannerRuntimeConfig) {
         match self {
             Self::WebContent(value) => value.apply(&mut document.service_detection.web_content),
             Self::Jarm(value) => value.apply(&mut document.service_detection.jarm),
+            Self::C2Probe(value) => value.apply(&mut document.service_detection.c2_probe),
         }
     }
     fn validate(&self, change_reason: &str) -> CliResult {
@@ -298,6 +398,37 @@ async fn show(pool: &Pool, scanner_id: &Uuid) -> CliResult {
             "document": configuration.document,
         }))?
     );
+    Ok(())
+}
+
+async fn set_configuration_all(
+    pool: &Pool,
+    update: ConfigurationUpdate,
+    change_reason: &str,
+) -> CliResult {
+    update.validate(change_reason)?;
+    let client = pool.get().await?;
+    let rows = client
+        .query(
+            "SELECT scanner_id FROM scanner_info WHERE deleted_at IS NULL ORDER BY scanner_id;",
+            &[],
+        )
+        .await?;
+    drop(client);
+    if rows.is_empty() {
+        println!("未找到任何未删除的扫描器");
+        return Ok(());
+    }
+    let mut updated_count = 0usize;
+    for row in rows {
+        let raw_id: String = row.get("scanner_id");
+        let Ok(scanner_id) = Uuid::parse_str(&raw_id) else {
+            continue;
+        };
+        set_configuration(pool, &scanner_id, update.clone(), change_reason).await?;
+        updated_count += 1;
+    }
+    println!("已完成批量下发，共更新 {updated_count} 台扫描器");
     Ok(())
 }
 
@@ -503,7 +634,92 @@ mod tests {
         assert!(valid.validate(&"改".repeat(501)).is_err());
         let help = TestCli::command().render_long_help().to_string();
         assert!(help.contains("set-jarm"));
+        assert!(help.contains("set-c2-probe"));
         assert!(help.contains("set-web-content"));
         assert!(help.contains("show"));
+    }
+
+    #[test]
+    fn c2_probe_cli_supports_single_and_fleet_updates_with_bounds_validation() {
+        let id = Uuid::new_v4().to_string();
+        let parsed = TestCli::try_parse_from([
+            "scanner-config",
+            "set-c2-probe",
+            &id,
+            "--enabled",
+            "true",
+            "--concurrency",
+            "4",
+            "--probe-timeout-seconds",
+            "5",
+            "--max-stage-seconds",
+            "60",
+            "--probes",
+            "havoc_ws,sliver_mtls_probe",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            ScannerConfigCommand::SetC2Probe {
+                scanner_id: Some(_),
+                all: false,
+                enabled: Some(true),
+                concurrency: Some(4),
+                probe_timeout_seconds: Some(5),
+                max_stage_seconds: Some(60),
+                ..
+            }
+        ));
+
+        let fleet = TestCli::try_parse_from([
+            "scanner-config",
+            "set-c2-probe",
+            "--all",
+            "--enabled",
+            "false",
+        ])
+        .unwrap();
+        assert!(matches!(
+            fleet.command,
+            ScannerConfigCommand::SetC2Probe {
+                scanner_id: None,
+                all: true,
+                enabled: Some(false),
+                ..
+            }
+        ));
+        assert!(
+            TestCli::try_parse_from([
+                "scanner-config",
+                "set-c2-probe",
+                &id,
+                "--all",
+                "--enabled",
+                "true"
+            ])
+            .is_err()
+        );
+
+        for invalid in [
+            C2ProbeOverride::default(),
+            C2ProbeOverride {
+                concurrency: Some(9),
+                ..Default::default()
+            },
+            C2ProbeOverride {
+                probe_timeout_seconds: Some(16),
+                ..Default::default()
+            },
+            C2ProbeOverride {
+                max_stage_seconds: Some(601),
+                ..Default::default()
+            },
+            C2ProbeOverride {
+                probes: Some(vec!["unknown_probe".into()]),
+                ..Default::default()
+            },
+        ] {
+            assert!(ConfigurationUpdate::C2Probe(invalid).validate("").is_err());
+        }
     }
 }

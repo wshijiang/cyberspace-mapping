@@ -4225,5 +4225,169 @@
         }
       ]
     }
+  },
+  {
+    "name": "metasploit-default-self-signed-leaf",
+    "expected_rule_ids": [
+      "metasploit_default_self_signed_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "issuer_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "metasploit-non-self-signed-rejected",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "issuer_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "signature": {
+                      "self_signed": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "cobalt-strike-corroborated-by-c2-http-wire-probe",
+    "expected_rule_ids": [
+      "cobalt_strike_default_certificate",
+      "cobalt_strike_nanohttpd_wire_corroboration"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c",
+                    "subject_dn": "CN=Major Cobalt Strike",
+                    "issuer_dn": "CN=Major Cobalt Strike"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "c2_cobalt_http",
+          "role": "c2_active_probe",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "status_code": 404,
+            "content_length": 0,
+            "content_type": "text/plain",
+            "header_order": [
+              "date",
+              "content-type",
+              "content-length"
+            ],
+            "confirmation": "nanohttpd_404_wire_profile"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "sliver-multiplayer-corroborated-by-c2-mtls-probe",
+    "expected_rule_ids": [
+      "sliver_multiplayer_certificate",
+      "sliver_mtls_empty_ca_corroboration"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "sliver.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=multiplayer",
+                    "issuer_dn": "CN=operators",
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "ECDSA-SHA256"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "c2_sliver_mtls",
+          "role": "c2_active_probe",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "sni": "sliver.example",
+            "certificate_request": true,
+            "cert_authorities_count": 0,
+            "ja3s": "ec74a5c51106f0419184d0dd08fb05bc",
+            "confirmation": "mtls_empty_ca_request"
+          }
+        }
+      ]
+    }
   }
 ]
