@@ -329,6 +329,7 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("POST /api/admin/users", "提交用户"),
     ("POST /api/audit/export", "导出审计事件"),
     ("POST /api/admin/users/{user_id}/kick", "提交用户会话"),
+    ("POST /api/assets/auto-generate", "触发资产自动更新扫描"),
     ("POST /api/assets/tags", "提交资产标签"),
     ("POST /api/config/mail", "提交邮件配置"),
     ("POST /api/config/runtime/{namespace}", "运行时配置"),

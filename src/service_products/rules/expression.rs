@@ -432,13 +432,27 @@ impl RawTest {
                 Ok(normalized)
             })
             .transpose()?;
+        let normalize_hex = matches!(
+            field,
+            Field::Ja3s
+                | Field::BannerHex
+                | Field::BodySha256
+                | Field::FingerprintSha1
+                | Field::FingerprintSha256
+        );
+        let normalize_scalar = |scalar: Scalar| match scalar {
+            Scalar::Text(text) if normalize_hex => Scalar::Text(text.to_ascii_lowercase()),
+            other => other,
+        };
         let comparison = match (self.op, self.value, self.values) {
-            (Op::Eq, Some(value), None) if field.accepts(&value) => Comparison::Eq(value),
+            (Op::Eq, Some(value), None) if field.accepts(&value) => {
+                Comparison::Eq(normalize_scalar(value))
+            }
             (Op::In, None, Some(values))
                 if (1..=64).contains(&values.len())
                     && values.iter().all(|value| field.accepts(value)) =>
             {
-                Comparison::In(values)
+                Comparison::In(values.into_iter().map(normalize_scalar).collect())
             }
             (Op::EqIgnoreAsciiCase, Some(Scalar::Text(value)), None)
                 if field.accepts(&Scalar::Text(value.clone())) =>
@@ -448,6 +462,11 @@ impl RawTest {
             (Op::Contains, Some(Scalar::Text(value)), None)
                 if field.accepts(&Scalar::Text(value.clone())) =>
             {
+                let value = if normalize_hex {
+                    value.to_ascii_lowercase()
+                } else {
+                    value
+                };
                 Comparison::Contains(value)
             }
             (Op::Regex, Some(Scalar::Text(pattern)), None)
@@ -661,6 +680,13 @@ impl Test {
                 continue;
             }
             if self.field == Field::HeaderExists {
+                let present = raw_value.is_string()
+                    || raw_value
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(Value::is_string));
+                if !present {
+                    continue;
+                }
                 self.record(
                     Fact {
                         value: Scalar::Bool(true),
@@ -976,4 +1002,53 @@ fn tls_fact(field: Field, tls: &Value, leaf: &Value) -> Option<Fact> {
         _ => return None,
     };
     Some(Fact::text(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn header_exists_rejects_null_and_empty_array_values() {
+        let raw: RawTest = serde_json::from_value(json!({
+            "field": "header_exists",
+            "header": "X-Havoc",
+            "op": "exists"
+        }))
+        .unwrap();
+        let test = raw.compile(Source::HttpResponse, "test").unwrap();
+
+        let null_hdr = json!({"headers": {"x-havoc": null}});
+        assert!(matches!(
+            test.evaluate(&Input::HttpResponse(&null_hdr), &mut Vec::new()),
+            Truth::False
+        ));
+        let empty_arr = json!({"headers": {"x-havoc": []}});
+        assert!(matches!(
+            test.evaluate(&Input::HttpResponse(&empty_arr), &mut Vec::new()),
+            Truth::False
+        ));
+        let valid_arr = json!({"headers": {"x-havoc": ["true"]}});
+        assert!(matches!(
+            test.evaluate(&Input::HttpResponse(&valid_arr), &mut Vec::new()),
+            Truth::True
+        ));
+    }
+
+    #[test]
+    fn hex_fields_normalize_uppercase_literals_at_compile_time() {
+        let raw: RawTest = serde_json::from_value(json!({
+            "field": "banner_hex",
+            "op": "eq",
+            "value": "BF7CAB464EFB"
+        }))
+        .unwrap();
+        let test = raw.compile(Source::TcpBanner, "test").unwrap();
+        let banner = json!({"banner_hex": "bf7cab464efb", "banner_len": 6});
+        assert!(matches!(
+            test.evaluate(&Input::TcpBanner(&banner), &mut Vec::new()),
+            Truth::True
+        ));
+    }
 }

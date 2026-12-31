@@ -155,6 +155,8 @@ fn corroborate_with_c2_probes(evidence: &[Value], products: &mut [Product]) {
         let confirmation = result["confirmation"].as_str().unwrap_or_default();
         match (module, confirmation) {
             ("c2_cobalt_http", "nanohttpd_404_wire_profile") => {
+                let probe_sni = result["sni"].as_str().filter(|s| !s.is_empty());
+                let probe_host = result["http_host"].as_str().filter(|s| !s.is_empty());
                 for product in products.iter_mut() {
                     if product.id != service_fingerprint::COBALT_STRIKE
                         || product.evidence.len() >= MAX_EVIDENCE
@@ -163,6 +165,25 @@ fn corroborate_with_c2_probes(evidence: &[Value], products: &mut [Product]) {
                             .iter()
                             .any(|e| e.rule_id == "cobalt_strike_nanohttpd_wire_corroboration")
                     {
+                        continue;
+                    }
+                    let sni_compatible = match probe_sni {
+                        Some(sni) => product
+                            .evidence
+                            .iter()
+                            .filter_map(|e| e.sni.as_deref())
+                            .all(|existing| existing.eq_ignore_ascii_case(sni)),
+                        None => true,
+                    };
+                    let host_compatible = match probe_host {
+                        Some(host) => product
+                            .evidence
+                            .iter()
+                            .filter_map(|e| e.http_host.as_deref())
+                            .all(|existing| existing.eq_ignore_ascii_case(host)),
+                        None => true,
+                    };
+                    if !sni_compatible || !host_compatible {
                         continue;
                     }
                     product.evidence.push(Evidence {
@@ -177,8 +198,8 @@ fn corroborate_with_c2_probes(evidence: &[Value], products: &mut [Product]) {
                                 "date,content-type,content-length".into(),
                             ),
                         ],
-                        sni: result["sni"].as_str().map(bounded),
-                        http_host: result["http_host"].as_str().map(bounded),
+                        sni: probe_sni.map(bounded),
+                        http_host: probe_host.map(bounded),
                         source_url: Some(
                             "https://www.recordedfuture.com/research/cobalt-strike-servers".into(),
                         ),
@@ -439,10 +460,9 @@ fn evaluate(
             continue;
         }
         if module == "banner" {
-            inspected = true;
-            incomplete |= item["truncated"] == true
-                || item["status"].as_str().is_some_and(|s| s != "success");
+            incomplete |= item["truncated"] == true;
             if item["status"] == "success" && item["truncated"] != true {
+                inspected = true;
                 let field_path = format!("/evidence/{index}/result/banner");
                 let context = rules::Context {
                     probe: module,
@@ -457,10 +477,9 @@ fn evaluate(
             continue;
         }
         if item["role"] == "c2_active_probe" || module.starts_with("c2_") {
-            inspected = true;
-            incomplete |= item["truncated"] == true
-                || item["status"].as_str().is_some_and(|s| s != "success");
+            incomplete |= item["truncated"] == true;
             if item["status"] == "success" && item["truncated"] != true {
+                inspected = true;
                 let field_path = format!("/evidence/{index}/result");
                 let context = rules::Context {
                     probe: module,
@@ -1043,5 +1062,42 @@ mod tests {
         assert_eq!(result.products[0].id, "sliver");
         assert!(result.product_identification.stale);
         assert_eq!(result.product_identification.observed_at, 1000);
+    }
+
+    #[test]
+    fn failed_optional_banner_or_c2_probe_does_not_degrade_valid_http_coverage() {
+        let data = json!({
+            "schema_version": 2,
+            "evidence": [
+                {
+                    "module": "http",
+                    "status": "success",
+                    "result": {
+                        "response": {
+                            "status_code": 200,
+                            "headers": {"server": ["nginx/1.26.2"], "content_type": ["text/html"]},
+                            "body": "<html><title>Hello</title></html>"
+                        }
+                    }
+                },
+                {
+                    "module": "banner",
+                    "status": "io-timeout",
+                    "error": "timeout"
+                },
+                {
+                    "module": "c2_havoc_ws",
+                    "role": "c2_active_probe",
+                    "status": "timeout",
+                    "error": "probe_timeout"
+                }
+            ]
+        });
+        let result = infer(Some(&data), 1234, None);
+        assert_eq!(result.product_identification.coverage, "complete");
+        assert_ne!(
+            result.product_identification.status,
+            "insufficient_evidence"
+        );
     }
 }

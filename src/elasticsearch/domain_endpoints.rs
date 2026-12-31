@@ -1036,18 +1036,18 @@ impl ElasticsearchService {
     }
 
     /// Fetch current and historical DNS resource records for a canonical domain
-    /// from `dns_record_index`, bounded by `limit`.
+    /// from `dns_record_index`, bounded by `limit`, along with the exact hit total.
     pub(crate) async fn domain_dns_records(
         &self,
         domain: &str,
         limit: usize,
-    ) -> Result<Vec<Value>, String> {
+    ) -> Result<(Vec<Value>, i64), String> {
         if !self.enabled() {
             return Err("domain DNS lookup requires elasticsearch.enabled=true".into());
         }
         let query = json!({
             "size": limit.clamp(1, 500),
-            "track_total_hits": false,
+            "track_total_hits": true,
             "query": {
                 "bool": {
                     "filter": [
@@ -1073,13 +1073,18 @@ impl ElasticsearchService {
             )
             .await?;
         validate_scan_search_response(&response)?;
-        Ok(response
+        let items: Vec<Value> = response
             .pointer("/hits/hits")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|hit| hit.get("_source").cloned())
-            .collect())
+            .collect();
+        let total = response
+            .pointer("/hits/total/value")
+            .and_then(Value::as_i64)
+            .unwrap_or(items.len() as i64);
+        Ok((items, total))
     }
 }
 

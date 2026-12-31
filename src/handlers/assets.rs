@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::str::FromStr;
 
-use actix_web::{HttpRequest, HttpResponse, Responder, get, web};
+use actix_web::{HttpRequest, HttpResponse, Responder, get, post, web};
 use deadpool_postgres::Pool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,13 +24,18 @@ const MAX_DOMAIN_RESOLVED_IPS: usize = 32;
 #[derive(Deserialize)]
 pub(crate) struct AssetQuery {
     ip: String,
-    generate: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct DomainAssetQuery {
     domain: String,
-    generate: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssetAutoGenerateRequest {
+    target_kind: String,
+    target: String,
 }
 
 #[derive(Deserialize)]
@@ -140,7 +145,9 @@ struct AssetObservationHistoryItem {
 struct DomainAssetSummary {
     domain: String,
     endpoint_count: usize,
+    endpoints_truncated: bool,
     dns_record_count: usize,
+    dns_records_truncated: bool,
     active_dns_count: usize,
     resolved_ip_count: usize,
     scanner_count: usize,
@@ -251,11 +258,36 @@ fn bad_request(message: &'static str) -> HttpResponse {
     HttpResponse::BadRequest().json(serde_json::json!({"message": message}))
 }
 
-fn should_generate_on_detail(param: Option<&str>) -> bool {
-    !matches!(
-        param.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "false" | "no" | "off")
-    )
+async fn is_auto_generation_needed(
+    req: &HttpRequest,
+    target_kind: &str,
+    target_value: &str,
+    last_seen_at_ms: Option<i64>,
+) -> bool {
+    let may_generate = crate::access::Access::from_request(req)
+        .is_some_and(|access| access.allows_automatic_scan());
+    if !may_generate {
+        return false;
+    }
+    let Some(settings) = req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>() else {
+        return false;
+    };
+    let policy = settings.automatic_target.get().await;
+    if !policy.value.search_generation.enabled {
+        return false;
+    }
+    if target_kind == "domain" {
+        if !policy.value.search_generation.domain_enabled {
+            return false;
+        }
+        let dns_policy = settings.dns_follow_up.get().await.value;
+        if !dns_policy.enabled || !dns_policy.allows_domain(target_value) {
+            return false;
+        }
+    }
+    let stale_ms = i64::from(policy.value.search_generation.stale_after_days) * 86_400_000;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    !last_seen_at_ms.is_some_and(|seen| now_ms.saturating_sub(seen) <= stale_ms)
 }
 
 fn asset_generation_query(target_kind: &str, target_value: &str) -> Option<String> {
@@ -266,25 +298,56 @@ fn asset_generation_query(target_kind: &str, target_value: &str) -> Option<Strin
     Some(format!("{target_kind} = {quoted}"))
 }
 
+async fn has_other_user_inflight_domain_task(pool: &Pool, user_id: i32, domain: &str) -> bool {
+    let Ok(client) = pool.get().await else {
+        return false;
+    };
+    client
+        .query_opt(
+            "SELECT 1 FROM scan_task t \
+             JOIN scan_task_execution e ON e.task_id = t.id \
+             WHERE t.user_id <> $1 AND t.task_kind = 'dns' \
+               AND $2 = ANY(t.dns_targets) \
+               AND e.execution_status IN ('pending', 'running') \
+             LIMIT 1;",
+            &[&user_id, &domain],
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 async fn try_auto_generate_asset(
     req: &HttpRequest,
     pool: &Pool,
     elasticsearch: &ElasticsearchService,
     user: &UserBaseI,
-    generate_enabled: bool,
     target_kind: &str,
     target_value: &str,
-) -> Option<crate::target_generated::search::GenerationResult> {
-    if !generate_enabled {
-        return None;
-    }
+) -> crate::target_generated::search::GenerationResult {
     let may_generate = crate::access::Access::from_request(req)
         .is_some_and(|access| access.allows_automatic_scan());
     if !may_generate {
-        return None;
+        return crate::target_generated::search::GenerationResult::status("disabled");
     }
-    let settings = req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>()?;
-    let query = asset_generation_query(target_kind, target_value)?;
+    let Some(settings) = req.app_data::<web::Data<crate::runtime_config::RuntimeSettings>>() else {
+        return crate::target_generated::search::GenerationResult::status("unavailable");
+    };
+    let Some(query) = asset_generation_query(target_kind, target_value) else {
+        return crate::target_generated::search::GenerationResult::status("unsupported");
+    };
+    if target_kind == "domain"
+        && has_other_user_inflight_domain_task(pool, user.id, target_value).await
+    {
+        return crate::target_generated::search::GenerationResult {
+            status: "existing",
+            reason: None,
+            target: Some(target_value.to_owned()),
+            task_id: None,
+            next_eligible_at: None,
+        };
+    }
     let policy = settings.automatic_target.get().await;
     let dns_policy = settings.dns_follow_up.get().await.value;
     let audit = crate::audit::AuditContext::from_request(req);
@@ -303,7 +366,7 @@ async fn try_auto_generate_asset(
     )
     .await
     {
-        Ok(Ok(result)) => Some(result),
+        Ok(Ok(result)) => result,
         result => {
             tracing::warn!(
                 event = "AssetDetailGenerationUnavailable",
@@ -311,11 +374,48 @@ async fn try_auto_generate_asset(
                 target_value,
                 error = ?result
             );
-            Some(crate::target_generated::search::GenerationResult::status(
-                "unavailable",
-            ))
+            crate::target_generated::search::GenerationResult::status("unavailable")
         }
     }
+}
+
+#[post("/api/assets/auto-generate")]
+pub(crate) async fn post_asset_auto_generate(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    elasticsearch: web::Data<ElasticsearchService>,
+    payload: web::Json<AssetAutoGenerateRequest>,
+    user: UserBaseI,
+) -> impl Responder {
+    let target_kind = payload.target_kind.trim().to_ascii_lowercase();
+    let normalized = match target_kind.as_str() {
+        "ip" => match normalize_ip(&payload.target) {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        },
+        "domain" => match normalize_domain_query(&payload.target) {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        },
+        _ => return bad_request("不支持的目标类型"),
+    };
+    if !elasticsearch.enabled() {
+        return HttpResponse::ServiceUnavailable()
+            .json(json!({"message": "扫描结果索引暂时不可用"}));
+    }
+    let result = try_auto_generate_asset(
+        &req,
+        pool.get_ref(),
+        elasticsearch.get_ref(),
+        &user,
+        &target_kind,
+        &normalized,
+    )
+    .await;
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "auto_generation": result,
+    }))
 }
 
 #[get("/api/assets/summary")]
@@ -330,17 +430,9 @@ pub(crate) async fn get_asset_summary(
         Ok(value) => value,
         Err(message) => return bad_request(message),
     };
-    let generate_enabled = should_generate_on_detail(query.generate.as_deref());
 
-    return get_asset_summary_from_elasticsearch(
-        &req,
-        pool.get_ref(),
-        elasticsearch.get_ref(),
-        &ip,
-        &user,
-        generate_enabled,
-    )
-    .await;
+    get_asset_summary_from_elasticsearch(&req, pool.get_ref(), elasticsearch.get_ref(), &ip, &user)
+        .await
 }
 
 #[get("/api/assets/domain-summary")]
@@ -359,7 +451,6 @@ pub(crate) async fn get_domain_asset_summary(
         return HttpResponse::ServiceUnavailable()
             .json(json!({"message": "扫描结果索引暂时不可用"}));
     }
-    let generate_enabled = should_generate_on_detail(query.generate.as_deref());
 
     get_domain_asset_summary_from_elasticsearch(
         &req,
@@ -367,7 +458,6 @@ pub(crate) async fn get_domain_asset_summary(
         elasticsearch.get_ref(),
         &domain,
         &user,
-        generate_enabled,
     )
     .await
 }
@@ -730,7 +820,6 @@ async fn get_asset_summary_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     ip: &str,
     user: &UserBaseI,
-    generate_enabled: bool,
 ) -> HttpResponse {
     let mut current_filters = current_scope_filters(req, user);
     current_filters.push(json!({"term": {"ip": ip}}));
@@ -761,12 +850,11 @@ async fn get_asset_summary_from_elasticsearch(
         }
     };
     let observation_count = es_total(&observations);
-    let auto_generation =
-        try_auto_generate_asset(req, pool, elasticsearch, user, generate_enabled, "ip", ip).await;
     if observation_count == 0 {
+        let auto_generation_needed = is_auto_generation_needed(req, "ip", ip, None).await;
         return HttpResponse::NotFound().json(json!({
             "message": "没有可访问的资产观察记录",
-            "auto_generation": auto_generation,
+            "auto_generation_needed": auto_generation_needed,
         }));
     }
     let latest = current.pointer("/aggregations/latest/hits/hits/0/_source");
@@ -910,13 +998,16 @@ async fn get_asset_summary_from_elasticsearch(
             .and_then(Value::as_f64)
             .map(|v| v as i64),
         tags,
-        can_manage_tags: user.role == 1,
+        can_manage_tags: crate::access::Access::from_request(req)
+            .is_some_and(|access| access.role == crate::access::ADMIN),
     };
+    let auto_generation_needed =
+        is_auto_generation_needed(req, "ip", ip, summary.last_seen_at).await;
     HttpResponse::Ok().json(json!({
         "success": true,
         "data": {
             "summary": summary,
-            "auto_generation": auto_generation,
+            "auto_generation_needed": auto_generation_needed,
         }
     }))
 }
@@ -1459,7 +1550,6 @@ async fn get_domain_asset_summary_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     domain: &str,
     user: &UserBaseI,
-    generate_enabled: bool,
 ) -> HttpResponse {
     let (endpoints_result, dns_result) = tokio::join!(
         elasticsearch.search_domain_endpoints(
@@ -1473,8 +1563,8 @@ async fn get_domain_asset_summary_from_elasticsearch(
         elasticsearch.domain_dns_records(domain, MAX_DOMAIN_DNS_RECORDS),
     );
 
-    let (mut endpoints, raw_dns) = match (endpoints_result, dns_result) {
-        (Ok(ep), Ok(dns)) => (ep.items, dns),
+    let (mut endpoints, endpoint_total, raw_dns, dns_total) = match (endpoints_result, dns_result) {
+        (Ok(ep), Ok((dns, dns_total))) => (ep.items, ep.total, dns, dns_total),
         (Err(error), _) | (_, Err(error)) => {
             error_logs(req, "DomainAssetSummaryElasticsearchError", &error);
             return HttpResponse::ServiceUnavailable()
@@ -1496,21 +1586,11 @@ async fn get_domain_asset_summary_from_elasticsearch(
             .then_with(|| a.value.cmp(&b.value))
     });
 
-    let auto_generation = try_auto_generate_asset(
-        req,
-        pool,
-        elasticsearch,
-        user,
-        generate_enabled,
-        "domain",
-        domain,
-    )
-    .await;
-
     if endpoints.is_empty() && dns_records.is_empty() {
+        let auto_generation_needed = is_auto_generation_needed(req, "domain", domain, None).await;
         return HttpResponse::NotFound().json(json!({
             "message": "没有可访问的域名资产记录",
-            "auto_generation": auto_generation,
+            "auto_generation_needed": auto_generation_needed,
         }));
     }
 
@@ -1687,69 +1767,88 @@ async fn get_domain_asset_summary_from_elasticsearch(
         }
     }
 
-    // Batch-enrich resolved IPs from current_endpoint_index in one ES aggregation.
-    let lookup_ips: Vec<String> = ip_map
-        .keys()
+    // Batch-enrich resolved IPs from current_endpoint_index in one ES aggregation,
+    // prioritizing endpoint-observed IPs before truncating to MAX_DOMAIN_RESOLVED_IPS.
+    let mut ranked_ips: Vec<(&String, bool)> = ip_map
+        .iter()
+        .map(|(ip, entry)| (ip, entry.from_endpoint))
+        .collect();
+    ranked_ips.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let lookup_ips: Vec<String> = ranked_ips
+        .into_iter()
         .take(MAX_DOMAIN_RESOLVED_IPS)
-        .cloned()
+        .map(|(ip, _)| ip.clone())
         .collect();
     if !lookup_ips.is_empty() {
         let body = domain_resolved_ips_agg_body(current_scope_filters(req, user), &lookup_ips);
-        if let Ok(resp) = elasticsearch
+        match elasticsearch
             .scan_query(ScanQueryIndex::CurrentEndpoints, &body)
             .await
-            && let Some(buckets) = resp
-                .pointer("/aggregations/by_ip/buckets")
-                .and_then(Value::as_array)
         {
-            for bucket in buckets {
-                let Some(key) = bucket.get("key").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(entry) = ip_map.get_mut(key) else {
-                    continue;
-                };
-                entry.port_count = bucket.get("doc_count").and_then(Value::as_i64).unwrap_or(0);
-                if let Some(src) = bucket.pointer("/latest/hits/hits/0/_source") {
-                    let text = |field: &str| {
-                        src.get(field)
-                            .and_then(Value::as_str)
-                            .filter(|v| !v.is_empty())
-                            .map(str::to_owned)
-                    };
-                    if let Some(v) = text("asn") {
-                        entry.asn = Some(v);
-                    }
-                    if let Some(v) = text("isp") {
-                        entry.isp = Some(v);
-                    }
-                    if let Some(v) = text("as_org") {
-                        entry.as_org = Some(v);
-                    }
-                    if let Some(v) = text("country_code") {
-                        entry.country_code = Some(v);
-                    }
-                    if let Some(v) = text("country_name") {
-                        entry.country_name = Some(v);
-                    }
-                    if let Some(v) = text("region_name") {
-                        entry.region_name = Some(v);
-                    }
-                    if let Some(v) = text("city_name") {
-                        entry.city_name = Some(v);
-                    }
-                    if let Some(v) = src.get("latitude").and_then(Value::as_f64) {
-                        entry.latitude = Some(v);
-                    }
-                    if let Some(v) = src.get("longitude").and_then(Value::as_f64) {
-                        entry.longitude = Some(v);
-                    }
-                    if let Some(ts) = es_time_ms(src.get("observed_at_ms"))
-                        .or_else(|| es_time_ms(src.get("last_seen")))
-                    {
-                        entry.last_seen_at = Some(entry.last_seen_at.map_or(ts, |cur| cur.max(ts)));
+            Ok(resp) => {
+                if let Some(buckets) = resp
+                    .pointer("/aggregations/by_ip/buckets")
+                    .and_then(Value::as_array)
+                {
+                    for bucket in buckets {
+                        let Some(key) = bucket.get("key").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(entry) = ip_map.get_mut(key) else {
+                            continue;
+                        };
+                        entry.port_count =
+                            bucket.get("doc_count").and_then(Value::as_i64).unwrap_or(0);
+                        if let Some(src) = bucket.pointer("/latest/hits/hits/0/_source") {
+                            let text = |field: &str| {
+                                src.get(field)
+                                    .and_then(Value::as_str)
+                                    .filter(|v| !v.is_empty())
+                                    .map(str::to_owned)
+                            };
+                            if let Some(v) = text("asn") {
+                                entry.asn = Some(v);
+                            }
+                            if let Some(v) = text("isp") {
+                                entry.isp = Some(v);
+                            }
+                            if let Some(v) = text("as_org") {
+                                entry.as_org = Some(v);
+                            }
+                            if let Some(v) = text("country_code") {
+                                entry.country_code = Some(v);
+                            }
+                            if let Some(v) = text("country_name") {
+                                entry.country_name = Some(v);
+                            }
+                            if let Some(v) = text("region_name") {
+                                entry.region_name = Some(v);
+                            }
+                            if let Some(v) = text("city_name") {
+                                entry.city_name = Some(v);
+                            }
+                            if let Some(v) = src.get("latitude").and_then(Value::as_f64) {
+                                entry.latitude = Some(v);
+                            }
+                            if let Some(v) = src.get("longitude").and_then(Value::as_f64) {
+                                entry.longitude = Some(v);
+                            }
+                            if let Some(ts) = es_time_ms(src.get("observed_at_ms"))
+                                .or_else(|| es_time_ms(src.get("last_seen")))
+                            {
+                                entry.last_seen_at =
+                                    Some(entry.last_seen_at.map_or(ts, |cur| cur.max(ts)));
+                            }
+                        }
                     }
                 }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "DomainResolvedIpEnrichmentUnavailable",
+                    domain,
+                    %error
+                );
             }
         }
     }
@@ -1804,10 +1903,18 @@ async fn get_domain_asset_summary_from_elasticsearch(
     let mut intelligence = crate::threat_intel::annotate_assets(pool, &keys, &asns).await;
 
     let active_dns_count = dns_records.iter().filter(|r| r.state == "active").count();
+    let endpoint_count = usize::try_from(endpoint_total)
+        .unwrap_or(endpoints.len())
+        .max(endpoints.len());
+    let dns_record_count = usize::try_from(dns_total)
+        .unwrap_or(dns_records.len())
+        .max(dns_records.len());
     let summary = DomainAssetSummary {
         domain: domain.to_owned(),
-        endpoint_count: endpoints.len(),
-        dns_record_count: dns_records.len(),
+        endpoint_count,
+        endpoints_truncated: endpoint_count > endpoints.len(),
+        dns_record_count,
+        dns_records_truncated: dns_record_count > dns_records.len(),
         active_dns_count,
         resolved_ip_count: resolved_ips.len(),
         scanner_count: scanners.len(),
@@ -1827,8 +1934,11 @@ async fn get_domain_asset_summary_from_elasticsearch(
         latitude: primary_ip_info.and_then(|i| i.latitude),
         longitude: primary_ip_info.and_then(|i| i.longitude),
         intel: intelligence.remove(0),
-        can_view_discovery: user.role == 1,
+        can_view_discovery: crate::access::Access::from_request(req)
+            .is_some_and(|access| access.role == crate::access::ADMIN),
     };
+    let auto_generation_needed =
+        is_auto_generation_needed(req, "domain", domain, summary.last_seen_at).await;
 
     HttpResponse::Ok().json(json!({
         "success": true,
@@ -1837,7 +1947,7 @@ async fn get_domain_asset_summary_from_elasticsearch(
             "endpoints": endpoints,
             "dns_records": dns_records,
             "resolved_ips": resolved_ips,
-            "auto_generation": auto_generation,
+            "auto_generation_needed": auto_generation_needed,
         }
     }))
 }
@@ -2029,14 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_auto_generation_flag_and_query_builder_work() {
-        assert!(super::should_generate_on_detail(None));
-        assert!(super::should_generate_on_detail(Some("1")));
-        assert!(super::should_generate_on_detail(Some("true")));
-        assert!(!super::should_generate_on_detail(Some("0")));
-        assert!(!super::should_generate_on_detail(Some("false")));
-        assert!(!super::should_generate_on_detail(Some("OFF")));
-
+    fn detail_auto_generation_query_builder_works() {
         let domain_query =
             super::asset_generation_query("domain", "mxn.mxhichina.com").expect("domain query");
         assert_eq!(domain_query, "domain = \"mxn.mxhichina.com\"");
@@ -2051,5 +2154,6 @@ mod tests {
             crate::handlers::search_dsl::extract_search_target(&ip_query).expect("target");
         assert_eq!(parsed_ip.kind, "ip");
         assert_eq!(parsed_ip.key, "192.0.2.1");
+        assert!(super::asset_generation_query("other", "192.0.2.1").is_none());
     }
 }

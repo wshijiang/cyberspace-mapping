@@ -512,8 +512,10 @@ impl Access {
             if resource_route(path, "/api/task/", "/retry") {
                 return self.allows(RetryScan);
             }
-            return matches!(path, "/api/search/v2" | "/api/search/statistics")
-                && self.allows(ReadResults);
+            return matches!(
+                path,
+                "/api/search/v2" | "/api/search/statistics" | "/api/assets/auto-generate"
+            ) && self.allows(ReadResults);
         }
         read && ((path == "/api/scanner/list"
             && (self.allows(ReadResults)

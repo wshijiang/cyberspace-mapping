@@ -419,16 +419,30 @@ async fn set_configuration_all(
         println!("未找到任何未删除的扫描器");
         return Ok(());
     }
-    let mut updated_count = 0usize;
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
     for row in rows {
         let raw_id: String = row.get("scanner_id");
         let Ok(scanner_id) = Uuid::parse_str(&raw_id) else {
+            failed.push((raw_id, "scanner_id 不是有效的 UUID".into()));
             continue;
         };
-        set_configuration(pool, &scanner_id, update.clone(), change_reason).await?;
-        updated_count += 1;
+        match set_configuration(pool, &scanner_id, update.clone(), change_reason).await {
+            Ok(()) => succeeded.push(raw_id),
+            Err(error) => failed.push((raw_id, error.to_string())),
+        }
     }
-    println!("已完成批量下发，共更新 {updated_count} 台扫描器");
+    println!(
+        "批量下发完成：成功 {} 台，失败 {} 台",
+        succeeded.len(),
+        failed.len()
+    );
+    if !failed.is_empty() {
+        for (id, reason) in &failed {
+            eprintln!("  失败节点 {id}: {reason}");
+        }
+        return Err(format!("有 {} 台扫描器批量下发失败", failed.len()).into());
+    }
     Ok(())
 }
 
