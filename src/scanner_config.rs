@@ -72,7 +72,7 @@ pub const SUPPORTED_C2_PROBES: [&str; 3] =
     ["havoc_ws", "cobalt_strike_http_404", "sliver_mtls_probe"];
 
 /// Server-controlled, two-stage, read-only C2 active probe configuration.
-/// Defaults to disabled; synced to scanners centrally via runtime configuration.
+/// Defaults to enabled with unlimited concurrency/stage budget (0); synced centrally via runtime config.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct C2ProbeRuntimeConfig {
@@ -87,10 +87,10 @@ pub struct C2ProbeRuntimeConfig {
 impl Default for C2ProbeRuntimeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            concurrency: 2,
+            enabled: true,
+            concurrency: 0,
             probe_timeout_seconds: 3,
-            max_stage_seconds: 30,
+            max_stage_seconds: 0,
             probes: Vec::new(),
         }
     }
@@ -101,8 +101,8 @@ impl C2ProbeRuntimeConfig {
         check_range(
             "service_detection.c2_probe.concurrency",
             self.concurrency,
-            1,
-            8,
+            0,
+            1024,
         )?;
         check_range(
             "service_detection.c2_probe.probe_timeout_seconds",
@@ -113,8 +113,8 @@ impl C2ProbeRuntimeConfig {
         check_range(
             "service_detection.c2_probe.max_stage_seconds",
             self.max_stage_seconds,
-            1,
-            600,
+            0,
+            86_400,
         )?;
         if self.probes.len() > 16
             || self

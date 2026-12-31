@@ -53,16 +53,16 @@ pub enum ScannerConfigCommand {
         /// 批量更新所有未删除的扫描器节点
         #[arg(long, default_value_t = false)]
         all: bool,
-        /// 总开关（true/false，默认 false）
+        /// 总开关（true/false，默认 true）
         #[arg(long, value_parser = clap::value_parser!(bool))]
         enabled: Option<bool>,
-        /// 并发端点上限（1..=8）
+        /// 并发端点上限（0..=1024，0 表示不限制）
         #[arg(long)]
         concurrency: Option<usize>,
         /// 单次探测超时秒数（1..=15）
         #[arg(long)]
         probe_timeout_seconds: Option<u64>,
-        /// 每块 C2 探测总预算秒数（1..=600）
+        /// 每块 C2 探测总预算秒数（0..=86400，0 表示不限制）
         #[arg(long)]
         max_stage_seconds: Option<u64>,
         /// 允许的探针 ID（逗号分隔，空字符串表示全部支持探针）
@@ -700,10 +700,20 @@ mod tests {
             .is_err()
         );
 
+        assert!(
+            ConfigurationUpdate::C2Probe(C2ProbeOverride {
+                concurrency: Some(0),
+                max_stage_seconds: Some(0),
+                ..Default::default()
+            })
+            .validate("")
+            .is_ok()
+        );
+
         for invalid in [
             C2ProbeOverride::default(),
             C2ProbeOverride {
-                concurrency: Some(9),
+                concurrency: Some(1025),
                 ..Default::default()
             },
             C2ProbeOverride {
@@ -711,7 +721,7 @@ mod tests {
                 ..Default::default()
             },
             C2ProbeOverride {
-                max_stage_seconds: Some(601),
+                max_stage_seconds: Some(86_401),
                 ..Default::default()
             },
             C2ProbeOverride {
