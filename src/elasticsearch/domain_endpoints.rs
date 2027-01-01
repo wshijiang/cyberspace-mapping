@@ -59,6 +59,7 @@ pub(crate) struct DomainEndpointWrite {
     pub(crate) web: Value,
     pub(crate) products: Value,
     pub(crate) jarm: Option<String>,
+    pub(crate) ja3s: Option<String>,
     pub(crate) cdn: Value,
     pub(crate) cdn_flag: bool,
     pub(crate) cdn_fronting: String,
@@ -170,6 +171,7 @@ fn domain_endpoint_mapping() -> Value {
             "web": crate::web_detection::mapping(),
             "products": crate::service_products::mapping(),
             "jarm": {"type": "keyword", "ignore_above": 62},
+            "ja3s": {"type": "keyword", "ignore_above": 32},
             "cdn": crate::cdn::mapping(),
             "cdn_flag": {"type": "boolean"},
             "cdn_fronting": {"type": "keyword"},
@@ -542,6 +544,7 @@ impl ElasticsearchService {
                     "web": item.web,
                     "products": item.products,
                     "jarm": item.jarm,
+                    "ja3s": item.ja3s,
                     "cdn": item.cdn,
                     "cdn_flag": item.cdn_flag,
                     "cdn_fronting": item.cdn_fronting,
@@ -1031,6 +1034,58 @@ impl ElasticsearchService {
             "probe_recommended": !resolved_ips.is_empty(),
         })))
     }
+
+    /// Fetch current and historical DNS resource records for a canonical domain
+    /// from `dns_record_index`, bounded by `limit`, along with the exact hit total.
+    pub(crate) async fn domain_dns_records(
+        &self,
+        domain: &str,
+        limit: usize,
+    ) -> Result<(Vec<Value>, i64), String> {
+        if !self.enabled() {
+            return Err("domain DNS lookup requires elasticsearch.enabled=true".into());
+        }
+        let query = json!({
+            "size": limit.clamp(1, 500),
+            "track_total_hits": true,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"term": {"tenant_id": "default"}},
+                        {"term": {"domain": domain}}
+                    ]
+                }
+            },
+            "sort": [
+                {"last_seen_ms": {"order": "desc", "missing": "_last"}},
+                {"record_type": "asc"}
+            ]
+        });
+        let response = self
+            .send_json_request(
+                ElasticsearchOperation::DomainFilter,
+                Method::POST,
+                &format!(
+                    "/{}/_search?{SCAN_INDEX_OPTIONS}",
+                    self.inner.config.dns_record_index
+                ),
+                |r| r.json(&query),
+            )
+            .await?;
+        validate_scan_search_response(&response)?;
+        let items: Vec<Value> = response
+            .pointer("/hits/hits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| hit.get("_source").cloned())
+            .collect();
+        let total = response
+            .pointer("/hits/total/value")
+            .and_then(Value::as_i64)
+            .unwrap_or(items.len() as i64);
+        Ok((items, total))
+    }
 }
 
 #[cfg(test)]
@@ -1134,6 +1189,7 @@ mod tests {
             web: json!({}),
             products: json!([]),
             jarm: None,
+            ja3s: None,
             cdn: json!({}),
             cdn_flag: false,
             cdn_fronting: "none".into(),

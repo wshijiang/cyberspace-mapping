@@ -162,55 +162,71 @@ pub(super) fn candidate(
     rules: &RuleSet,
 ) -> (Vec<Product>, bool) {
     let item = &evidence[index];
-    let code = response["status_code"].as_u64();
-    let (page, probe, field_path, landing_index) = if item["truncated"] == true {
+    if item["truncated"] == true {
         return (Vec::new(), true);
-    } else if code.is_some_and(|code| (300..400).contains(&code)) {
-        let Some((index, landing)) = same_origin_landing(evidence, response, module) else {
-            return (Vec::new(), false);
-        };
-        (
-            landing,
-            "web_assets",
-            format!("/evidence/{index}/result/landing/body"),
-            Some(index),
-        )
+    }
+    let http_host = response
+        .pointer("/request/host")
+        .or_else(|| response.pointer("/request/url/host"))
+        .and_then(Value::as_str);
+    let tls_sni = if module == "https" {
+        sni(response)
     } else {
-        if code != Some(200) || item["status"] != "success" {
-            return (Vec::new(), false);
-        }
-        if !header(response, "content_type").is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
-        }) {
-            return (Vec::new(), false);
-        }
-        (
-            response,
-            module,
-            format!("/evidence/{index}/result{path}/body"),
-            None,
-        )
+        None
     };
+    let mut products = if item["status"] == "success" {
+        let header_path = format!("/evidence/{index}/result{path}/headers");
+        let response_context = Context {
+            probe: module,
+            field_path: &header_path,
+            http_host,
+            sni: tls_sni,
+        };
+        rules.http_response_products(response, &response_context)
+    } else {
+        Vec::new()
+    };
+    let code = response["status_code"].as_u64();
+    let (page, probe, field_path, landing_index) =
+        if code.is_some_and(|code| (300..400).contains(&code)) {
+            let Some((index, landing)) = same_origin_landing(evidence, response, module) else {
+                return (products, false);
+            };
+            (
+                landing,
+                "web_assets",
+                format!("/evidence/{index}/result/landing/body"),
+                Some(index),
+            )
+        } else {
+            if code != Some(200) || item["status"] != "success" {
+                return (products, false);
+            }
+            if !header(response, "content_type").is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+            }) {
+                return (products, false);
+            }
+            (
+                response,
+                module,
+                format!("/evidence/{index}/result{path}/body"),
+                None,
+            )
+        };
     let Some(body) = page["body"].as_str().filter(|body| {
         page["body_truncated"] != true && !body.trim().is_empty() && body.len() <= MAX_HTML_BYTES
     }) else {
-        return (Vec::new(), true);
+        return (products, true);
     };
     let context = Context {
         probe,
         field_path: &field_path,
-        http_host: response
-            .pointer("/request/host")
-            .or_else(|| response.pointer("/request/url/host"))
-            .and_then(Value::as_str),
-        sni: if module == "https" {
-            sni(response)
-        } else {
-            None
-        },
+        http_host,
+        sni: tls_sni,
     };
     let landing_url = if probe == "web_assets" {
         page["url"].as_str().and_then(parse_url)
@@ -234,15 +250,13 @@ pub(super) fn candidate(
     let favicon_md5 = page_url
         .as_ref()
         .and_then(|url| page_favicon(evidence, url, landing_index));
-    (
-        rules.http_products(
-            body,
-            landing_url.as_ref().map(Url::path),
-            favicon_md5.as_deref(),
-            &context,
-        ),
-        false,
-    )
+    products.extend(rules.http_products(
+        body,
+        landing_url.as_ref().map(Url::path),
+        favicon_md5.as_deref(),
+        &context,
+    ));
+    (products, false)
 }
 
 #[cfg(test)]
@@ -443,5 +457,76 @@ mod tests {
         assert!(port_only.products.is_empty());
         assert_eq!(port_only.product_identification.observed_at, 1200);
         assert!(port_only.product_identification.stale);
+    }
+
+    #[test]
+    fn gophish_and_havoc_rules_match_strong_signals_without_leaking_cookies() {
+        let gophish_html = r#"<!doctype html><html><head><title>Gophish - Login</title></head><body>
+            <form class="form-signin" method="POST">
+                <img id="logo" src="/images/logo_purple.png" />
+                <input type="text" name="username" />
+                <input type="password" name="password" />
+                <input type="hidden" name="csrf_token" value="SECRET" />
+            </form></body></html>"#;
+        let hit = infer(Some(&observation(gophish_html)), 1200, None);
+        assert_eq!(hit.products.len(), 1);
+        assert_eq!(hit.products[0].id, "gophish");
+        assert_eq!(hit.products[0].component.as_deref(), Some("Web UI"));
+        assert_eq!(
+            hit.products[0].evidence[0].rule_id,
+            "gophish_management_html"
+        );
+
+        // GoPhish redirect response (302) with Server: gophish + gophish cookie name only.
+        let gophish_resp = json!({"schema_version":2,"evidence":[{"module":"https","status":"success","result":{
+            "response":{"status_code":302,"headers":{
+                "server":["gophish"],
+                "set_cookie":["gophish=SECRET_SESSION_VALUE; Path=/; HttpOnly"],
+                "location":["/login"]
+            },"body":""}
+        }}]});
+        let hit_resp = infer(Some(&gophish_resp), 1200, None);
+        assert_eq!(hit_resp.products.len(), 1);
+        assert_eq!(hit_resp.products[0].id, "gophish");
+        assert_eq!(
+            hit_resp.products[0].evidence[0].rule_id,
+            "gophish_admin_http_response"
+        );
+        let serialized = serde_json::to_string(&hit_resp).unwrap();
+        assert!(!serialized.contains("SECRET_SESSION_VALUE"));
+
+        // Partial GoPhish header without cookie must not match.
+        let partial_gophish = json!({"schema_version":2,"evidence":[{"module":"https","status":"success","result":{
+            "response":{"status_code":302,"headers":{"server":["gophish"]},"body":""}
+        }}]});
+        assert!(
+            infer(Some(&partial_gophish), 1200, None)
+                .products
+                .is_empty()
+        );
+
+        // Havoc C2 default HTTP 404 listener response headers.
+        for header_name in ["x_havoc", "x_ishavocframework"] {
+            let havoc = json!({"schema_version":2,"evidence":[{"module":"https","status":"success","result":{
+                "response":{"status_code":404,"headers":{
+                    "content_type":["text/plain"],
+                    header_name:["true"]
+                },"body":"404 page not found\n"}
+            }}]});
+            let result = infer(Some(&havoc), 1200, None);
+            assert_eq!(result.products.len(), 1, "{header_name}");
+            assert_eq!(result.products[0].id, "havoc");
+            assert_eq!(result.products[0].component.as_deref(), Some("Listener"));
+            assert_eq!(
+                result.products[0].evidence[0].rule_id,
+                "havoc_default_http_headers"
+            );
+        }
+
+        // Havoc header with non-true value must not match.
+        let havoc_false = json!({"schema_version":2,"evidence":[{"module":"https","status":"success","result":{
+            "response":{"status_code":404,"headers":{"x_havoc":["false"]},"body":""}
+        }}]});
+        assert!(infer(Some(&havoc_false), 1200, None).products.is_empty());
     }
 }

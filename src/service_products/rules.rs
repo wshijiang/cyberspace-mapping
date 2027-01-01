@@ -104,6 +104,9 @@ pub(crate) struct RuleSet {
     pub stamp: Stamp,
     tls: Vec<Rule>,
     http: Vec<Rule>,
+    http_response: Vec<Rule>,
+    banner: Vec<Rule>,
+    c2_probe: Vec<Rule>,
     jarm_rules: jarm::JarmRules,
     native_rules: HashMap<String, native::NativeRule>,
 }
@@ -148,6 +151,9 @@ struct Identity {
 enum Source {
     TlsLeaf,
     HttpManagementPage,
+    HttpResponse,
+    TcpBanner,
+    C2Probe,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -156,6 +162,8 @@ enum Basis {
     CertificateTemplate,
     HistoricalCertificateHeuristic,
     HttpManagementFingerprint,
+    ProtocolBannerFingerprint,
+    ActiveProbeFingerprint,
 }
 
 impl Basis {
@@ -164,6 +172,8 @@ impl Basis {
             Self::CertificateTemplate => "certificate_template",
             Self::HistoricalCertificateHeuristic => "historical_certificate_heuristic",
             Self::HttpManagementFingerprint => "http_management_fingerprint",
+            Self::ProtocolBannerFingerprint => "protocol_banner_fingerprint",
+            Self::ActiveProbeFingerprint => "active_probe_fingerprint",
         }
     }
 }
@@ -247,6 +257,9 @@ impl RuleSet {
             },
             tls: Vec::new(),
             http: Vec::new(),
+            http_response: Vec::new(),
+            banner: Vec::new(),
+            c2_probe: Vec::new(),
             jarm_rules: jarm::JarmRules::default(),
             native_rules: native::compile(file.native_rules, &mut ids)?,
         };
@@ -277,6 +290,9 @@ impl RuleSet {
             match source {
                 Source::TlsLeaf => rules.tls.push(rule),
                 Source::HttpManagementPage => rules.http.push(rule),
+                Source::HttpResponse => rules.http_response.push(rule),
+                Source::TcpBanner => rules.banner.push(rule),
+                Source::C2Probe => rules.c2_probe.push(rule),
             }
         }
         let defaults = default_document();
@@ -310,13 +326,62 @@ impl RuleSet {
     }
 
     pub fn count(&self) -> usize {
-        self.tls.len() + self.http.len()
+        self.tls.len()
+            + self.http.len()
+            + self.http_response.len()
+            + self.banner.len()
+            + self.c2_probe.len()
     }
 
-    pub(super) fn tls_products(&self, leaf: &Value, context: &Context<'_>) -> Vec<Product> {
+    pub(super) fn http_response_products(
+        &self,
+        response: &Value,
+        context: &Context<'_>,
+    ) -> Vec<Product> {
+        self.http_response
+            .iter()
+            .filter_map(|rule| {
+                rule.evaluate(&Input::HttpResponse(response), context, "http_fingerprint")
+            })
+            .collect()
+    }
+
+    pub(super) fn banner_products(&self, result: &Value, context: &Context<'_>) -> Vec<Product> {
+        self.banner
+            .iter()
+            .filter_map(|rule| {
+                rule.evaluate(&Input::TcpBanner(result), context, "protocol_fingerprint")
+            })
+            .collect()
+    }
+
+    pub(super) fn c2_probe_products(
+        &self,
+        probe_id: &str,
+        result: &Value,
+        context: &Context<'_>,
+    ) -> Vec<Product> {
+        self.c2_probe
+            .iter()
+            .filter_map(|rule| {
+                rule.evaluate(
+                    &Input::C2Probe { probe_id, result },
+                    context,
+                    "c2_active_probe",
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn tls_products(
+        &self,
+        tls: &Value,
+        leaf: &Value,
+        context: &Context<'_>,
+    ) -> Vec<Product> {
         self.tls
             .iter()
-            .filter_map(|rule| rule.evaluate(&Input::Tls(leaf), context, "tls_certificate"))
+            .filter_map(|rule| rule.evaluate(&Input::Tls { tls, leaf }, context, "tls_certificate"))
             .collect()
     }
 
@@ -406,9 +471,18 @@ impl RawRule {
         {
             return Err(format!("{path}.product: 产品名或组件名无效"));
         }
-        if (self.source == Source::HttpManagementPage)
-            != (self.basis == Basis::HttpManagementFingerprint)
-        {
+        let basis_ok = match self.source {
+            Source::TlsLeaf => matches!(
+                self.basis,
+                Basis::CertificateTemplate | Basis::HistoricalCertificateHeuristic
+            ),
+            Source::HttpManagementPage | Source::HttpResponse => {
+                self.basis == Basis::HttpManagementFingerprint
+            }
+            Source::TcpBanner => self.basis == Basis::ProtocolBannerFingerprint,
+            Source::C2Probe => self.basis == Basis::ActiveProbeFingerprint,
+        };
+        if !basis_ok {
             return Err(format!("{path}.basis: 与 source 不兼容"));
         }
         if self.prefilter.as_ref().is_some_and(|value| {
@@ -593,6 +667,163 @@ mod tests {
                 .err()
                 .expect("duplicate JSON key was accepted")
                 .contains("重复的 JSON 键")
+        );
+    }
+
+    #[test]
+    fn extended_tls_http_banner_and_c2_probe_fields_evaluate_strictly() {
+        let pack = compile(&json!({
+            "schema_version": 2,
+            "ruleset_revision": 14,
+            "rules": [
+                {
+                    "id": "custom_tls_meta",
+                    "product": {"id": "custom_tls", "name": "Custom TLS"},
+                    "source": "tls_leaf",
+                    "basis": "certificate_template",
+                    "match": {"all": [
+                        {"field": "certificate_request", "op": "eq", "value": true},
+                        {"field": "validity_days", "op": "eq", "value": 730},
+                        {"field": "public_key_algorithm", "op": "eq", "value": "ecdsa"},
+                        {"field": "public_key_bits", "op": "eq", "value": 256},
+                        {"field": "serial_number", "op": "eq", "value": "12345"},
+                        {"field": "san_count", "op": "eq", "value": 2},
+                        {"field": "san_entry", "op": "eq", "value": "c2.example"},
+                        {"field": "ja3s", "op": "eq", "value": "ec74a5c51106f0419184d0dd08fb05bc"}
+                    ]},
+                    "references": ["https://example.invalid/tls"]
+                },
+                {
+                    "id": "custom_http_wire",
+                    "product": {"id": "custom_http", "name": "Custom HTTP"},
+                    "source": "http_response",
+                    "basis": "http_management_fingerprint",
+                    "match": {"all": [
+                        {"field": "status_code", "op": "eq", "value": 404},
+                        {"field": "status_line", "op": "eq", "value": "404 Not Found"},
+                        {"field": "content_length", "op": "eq", "value": 0},
+                        {"field": "header_order", "op": "eq", "value": "date,content-type,content-length"},
+                        {"field": "body_sha256", "op": "eq", "value": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+                        {"none": [{"field": "header_exists", "header": "server", "op": "exists"}]}
+                    ]},
+                    "references": ["https://example.invalid/http"]
+                },
+                {
+                    "id": "custom_binary_banner",
+                    "product": {"id": "custom_bin", "name": "Custom Binary"},
+                    "source": "tcp_banner",
+                    "basis": "protocol_banner_fingerprint",
+                    "match": {"all": [
+                        {"field": "banner_hex", "op": "eq", "value": "000102ff"},
+                        {"field": "banner_len", "op": "eq", "value": 4}
+                    ]},
+                    "references": ["https://example.invalid/bin"]
+                },
+                {
+                    "id": "custom_c2_probe_rule",
+                    "product": {"id": "custom_probe", "name": "Custom Probe"},
+                    "source": "c2_probe",
+                    "basis": "active_probe_fingerprint",
+                    "match": {"all": [
+                        {"field": "probe_id", "op": "eq", "value": "c2_custom"},
+                        {"field": "confirmation", "op": "eq", "value": "matched"},
+                        {"field": "status_code", "op": "eq", "value": 404},
+                        {"field": "detail", "attribute": "cert_authorities_count", "op": "eq", "value": "0"}
+                    ]},
+                    "references": ["https://example.invalid/probe"]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let tls_data = json!({"schema_version":2,"evidence":[{"module":"tls","status":"success","result":{
+            "ja3s": "ec74a5c51106f0419184d0dd08fb05bc",
+            "handshake_log": {
+                "certificate_request": {"certificate_types": [64]},
+                "server_certificates": {"certificate": {"parsed": {
+                    "fingerprint_sha256": "a".repeat(64),
+                    "subject_dn": "CN=c2.example",
+                    "issuer_dn": "CN=ca.example",
+                    "serial_number": "12345",
+                    "validity": {"start": "2024-01-01T00:00:00Z", "end": "2025-12-31T00:00:00Z"},
+                    "subject_key_info": {
+                        "key_algorithm": {"name": "ECDSA"},
+                        "ecdsa_public_key": {"length": 256}
+                    },
+                    "extensions": {
+                        "subject_alt_name": {
+                            "dns_names": ["c2.example"],
+                            "ip_addresses": ["192.0.2.1"]
+                        }
+                    }
+                }}}
+            }
+        }}]});
+        let tls_res = crate::service_products::infer_with_rules(Some(&tls_data), 100, None, &pack);
+        assert_eq!(tls_res.products.len(), 1);
+        assert_eq!(tls_res.products[0].id, "custom_tls");
+        assert_eq!(
+            tls_res.product_identification.ja3s.as_deref(),
+            Some("ec74a5c51106f0419184d0dd08fb05bc")
+        );
+
+        let http_data = json!({"schema_version":2,"evidence":[{"module":"http","status":"success","result":{
+            "response": {
+                "status_code": 404,
+                "status_line": "404 Not Found",
+                "content_length": 0,
+                "header_order": ["Date", "Content-Type", "Content-Length"],
+                "headers": {"date": ["Wed, 01 Jan 2025 00:00:00 GMT"], "content_type": ["text/plain"], "content_length": ["0"]},
+                "body": ""
+            }
+        }}]});
+        let http_res =
+            crate::service_products::infer_with_rules(Some(&http_data), 100, None, &pack);
+        assert_eq!(http_res.products.len(), 1);
+        assert_eq!(http_res.products[0].id, "custom_http");
+
+        // Adding Server header breaks `none: [header_exists: server]`.
+        let mut http_with_server = http_data.clone();
+        http_with_server["evidence"][0]["result"]["response"]["headers"]["server"] =
+            json!(["nginx"]);
+        assert!(
+            crate::service_products::infer_with_rules(Some(&http_with_server), 100, None, &pack)
+                .products
+                .is_empty()
+        );
+
+        // Banner hex must NOT be fabricated from NUL-stripped `banner` alone.
+        let banner_no_hex = json!({"schema_version":2,"evidence":[{"module":"banner","status":"success","result":{
+            "banner": "\u{0001}\u{0002}"
+        }}]});
+        assert!(
+            crate::service_products::infer_with_rules(Some(&banner_no_hex), 100, None, &pack)
+                .products
+                .is_empty()
+        );
+        let banner_with_hex = json!({"schema_version":2,"evidence":[{"module":"banner","status":"success","result":{
+            "banner": "", "banner_hex": "000102FF", "banner_len": 4
+        }}]});
+        let banner_res =
+            crate::service_products::infer_with_rules(Some(&banner_with_hex), 100, None, &pack);
+        assert_eq!(banner_res.products.len(), 1);
+        assert_eq!(banner_res.products[0].id, "custom_bin");
+
+        let probe_data = json!({"schema_version":2,"evidence":[{"module":"c2_custom","role":"c2_active_probe","status":"success","result":{
+            "confirmation": "matched",
+            "status_code": 404,
+            "cert_authorities_count": 0
+        }}]});
+        let probe_res =
+            crate::service_products::infer_with_rules(Some(&probe_data), 100, None, &pack);
+        assert_eq!(probe_res.products.len(), 1);
+        assert_eq!(probe_res.products[0].id, "custom_probe");
+        assert!(
+            probe_res
+                .product_identification
+                .detection_methods
+                .iter()
+                .any(|m| m.id == "c2_active_probe" && m.observed && m.additional_probe)
         );
     }
 }

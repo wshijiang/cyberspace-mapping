@@ -445,6 +445,8 @@ pub struct ScannerScanCapabilities {
     #[serde(default)]
     service_protocols: Vec<String>,
     #[serde(default)]
+    c2_active_probes: Vec<String>,
+    #[serde(default)]
     max_service_probes: u16,
     #[serde(default)]
     max_supported_service_probes: u16,
@@ -458,6 +460,7 @@ impl Default for ScannerScanCapabilities {
             stages: vec!["port_discovery".into()],
             explicit_dns_resolvers: false,
             service_protocols: vec![],
+            c2_active_probes: vec![],
             max_service_probes: 0,
             max_supported_service_probes: 0,
         }
@@ -468,7 +471,17 @@ impl ScannerScanCapabilities {
     fn validate(&self) -> Result<(), &'static str> {
         use crate::scan_control::creation::{TCP_INVENTORY_ONLY_SERVICES, UDP_INVENTORY_SERVICES};
 
+        let mut seen_c2 = std::collections::HashSet::with_capacity(self.c2_active_probes.len());
         if usize::from(self.max_service_probes) > crate::scanner_config::MAX_SERVICE_PROBES
+            || self.c2_active_probes.len() > 16
+            || self
+                .c2_active_probes
+                .iter()
+                .any(|p| !crate::scanner_config::SUPPORTED_C2_PROBES.contains(&p.as_str()))
+            || self
+                .c2_active_probes
+                .iter()
+                .any(|p| !seen_c2.insert(p.as_str()))
             || self.service_protocols.len()
                 > 12 + UDP_INVENTORY_SERVICES.len() + TCP_INVENTORY_ONLY_SERVICES.len()
             || self.service_protocols.iter().any(|s| {
@@ -4004,6 +4017,11 @@ mod tests {
             ]
             .map(String::from)
             .to_vec(),
+            c2_active_probes: vec![
+                "havoc_ws".into(),
+                "cobalt_strike_http_404".into(),
+                "sliver_mtls_probe".into(),
+            ],
             max_service_probes: 5,
             max_supported_service_probes: 38,
         };
@@ -4015,6 +4033,7 @@ mod tests {
             stages: vec!["port_discovery".into()],
             explicit_dns_resolvers: false,
             service_protocols: vec![],
+            c2_active_probes: vec![],
             max_service_probes: 0,
             max_supported_service_probes: 0,
         };

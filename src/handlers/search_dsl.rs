@@ -66,6 +66,7 @@ pub(crate) enum Field {
     Technology,
     Product,
     Jarm,
+    Ja3s,
     WebStatus,
     Cdn,
     CdnProvider,
@@ -180,7 +181,12 @@ pub(crate) fn expr_uses_service_identification(expr: &Expr) -> bool {
     expr_has_field(expr, |field| {
         matches!(
             field,
-            Field::Service | Field::Scheme | Field::Banner | Field::Product | Field::Jarm
+            Field::Service
+                | Field::Scheme
+                | Field::Banner
+                | Field::Product
+                | Field::Jarm
+                | Field::Ja3s
         )
     })
 }
@@ -832,7 +838,7 @@ impl ElasticsearchCompiler {
         ) {
             return Err(unsupported_operator(field));
         }
-        if field == Field::Jarm
+        if matches!(field, Field::Jarm | Field::Ja3s)
             && !matches!(
                 operator,
                 Operator::Eq | Operator::NotEq | Operator::In | Operator::NotIn
@@ -869,6 +875,7 @@ impl ElasticsearchCompiler {
                 | Field::TlsSerialNumber
                 | Field::TlsFingerprintSha256
                 | Field::Jarm
+                | Field::Ja3s
                 | Field::IconMd5
                 | Field::JsMd5
                 | Field::Sni
@@ -1162,6 +1169,7 @@ pub(crate) fn es_field(field: Field) -> &'static str {
         Field::Technology => "web.technologies.id",
         Field::Product => "products.id",
         Field::Jarm => "jarm",
+        Field::Ja3s => "ja3s",
         Field::WebStatus => "web.status",
         Field::Cdn => "cdn.is_cdn",
         Field::CdnProvider => "cdn.provider",
@@ -1264,6 +1272,7 @@ impl Field {
             "tech" | "web.tech" => Some(Self::Technology),
             "product" => Some(Self::Product),
             "jarm" => Some(Self::Jarm),
+            "ja3s" => Some(Self::Ja3s),
             "web.status" => Some(Self::WebStatus),
             "cdn" | "cdn.is_cdn" | "cdn_flag" => Some(Self::Cdn),
             "cdn.provider" => Some(Self::CdnProvider),
@@ -1330,6 +1339,7 @@ impl Field {
             Self::Technology => "tech",
             Self::Product => "product",
             Self::Jarm => "jarm",
+            Self::Ja3s => "ja3s",
             Self::WebStatus => "web.status",
             Self::Cdn => "cdn",
             Self::CdnProvider => "cdn.provider",
@@ -1382,6 +1392,7 @@ impl Field {
                 | Self::Technology
                 | Self::Product
                 | Self::Jarm
+                | Self::Ja3s
                 | Self::WebStatus
                 | Self::Cdn
                 | Self::CdnProvider
@@ -1442,6 +1453,7 @@ impl Field {
             | Self::Technology
             | Self::Product
             | Self::Jarm
+            | Self::Ja3s
             | Self::WebStatus
             | Self::Cdn
             | Self::CdnProvider
@@ -2021,6 +2033,17 @@ fn validate_text_value(field: Field, value: &str) -> Result<(), SearchSyntaxErro
             0,
         ));
     }
+    if field == Field::Ja3s
+        && (value.len() != 32
+            || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || value.bytes().all(|byte| byte == b'0'))
+    {
+        return Err(SearchSyntaxError::new(
+            "ja3s 必须是完整的 32 位十六进制指纹",
+            0,
+            0,
+        ));
+    }
     if field == Field::TagKind && !matches!(value, "info" | "malicious" | "benign") {
         return Err(SearchSyntaxError::new(
             "tag.kind 只支持 info、malicious、benign",
@@ -2287,6 +2310,33 @@ mod tests {
             "jarm = 0123".into(),
             format!("jarm ~ {sample}"),
             format!("jarm = {}", "0".repeat(62)),
+        ] {
+            assert!(
+                parse_and_compile_elasticsearch(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn ja3s_matches_full_32_hex_fingerprints_and_requires_service_permission() {
+        let sample = "ec74a5c51106f0419184d0dd08fb05bc";
+        let query = filter(&format!(
+            "has_endpoint(ja3s = {} AND product = sliver)",
+            sample.to_ascii_uppercase()
+        ));
+        assert!(query.to_string().contains(&format!(r#""ja3s":"{sample}""#)));
+        assert!(
+            filter("EXISTS(ja3s)")
+                .to_string()
+                .contains(r#""field":"ja3s""#)
+        );
+        let ast = super::parse_query_ast(&format!("ja3s = {sample}")).unwrap();
+        assert!(super::expr_uses_service_identification(&ast));
+        for invalid in [
+            "ja3s = 0123".into(),
+            format!("ja3s ~ {sample}"),
+            format!("ja3s = {}", "0".repeat(32)),
         ] {
             assert!(
                 parse_and_compile_elasticsearch(&invalid).is_err(),

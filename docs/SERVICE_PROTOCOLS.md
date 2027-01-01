@@ -21,9 +21,22 @@
 | `nbns` | UDP/137 | 默认候选；单播 NBSTAT 节点状态查询并校验事务 ID 与响应标志，不保留主机名或 MAC |
 | `sip` | UDP/5060 | 默认候选；最小 `OPTIONS` 请求（含 RFC 3581 `rport`）并关联随机 `Call-ID` 与 `CSeq`，记录状态码 |
 | `memcached_udp` → `service=memcached` | UDP/11211 | 默认候选；带随机 Request ID 的 UDP 帧头 `version` 查询，校验帧头并提取版本 |
+| `ike` | UDP/500 | 默认候选；最小 IKEv2 `IKE_SA_INIT` 携带随机 8 字节 Initiator SPI，校验 SPI、版本、交换类型与载荷链结构 |
+| `ipmi` | UDP/623 | 默认候选；无凭据 RMCP v6 / ASF Presence Ping（随机 Tag），校验 28 字节 Presence Pong 与 IPMI 支持位 |
+| `cldap` | UDP/389 | 默认候选；无凭据 UDP LDAPv3 Root DSE 搜索，校验随机 Message ID 与 BER 响应结构，不保留目录内容 |
+| `l2tp` | UDP/1701 | 默认候选；最小 L2TPv2 `SCCRQ`（随机 Assigned Tunnel ID），校验回传 Tunnel ID、`Nr=1` 与 AVP 帧结构 |
 | `nats` | TCP/4222 | 默认候选；校验服务端 `INFO` JSON 问候（`proto` 与 `version`），不保留 `server_id` |
 | `socks5` | TCP/1080 | 默认候选；仅发送 RFC 1928 方法协商 `[0x05, 0x01, 0x00]`，记录协商认证方式，不发起转发 |
 | `rtsp` | TCP/554 / 8554 | 默认候选；发送带随机 `CSeq` 的 `OPTIONS * RTSP/1.0` 请求并关联校验响应 |
+| `kafka` | TCP/9092 | 默认候选；发送 `ApiVersions` v0（随机 32-bit `CorrelationId`），校验长度分帧、回传 ID 与合法 API 版本数组 |
+| `cassandra` | TCP/9042 | 默认候选；发送 CQL v4 `OPTIONS`（随机 16-bit `stream` ID），校验 `SUPPORTED` 响应及 `CQL_VERSION` |
+| `clickhouse_native` | TCP/9000 | 默认候选；发送原生 `Client::Hello`，校验 `Server::Hello` 或结构化 `Server::Exception` 后立即关闭，不保留堆栈或执行查询 |
+| `rsync` | TCP/873 | 默认候选；只读校验服务端 `@RSYNCD:` 协议版本问候，不列举模块或传输文件 |
+| `zookeeper` | TCP/2181 | 默认候选；发送只读 `ConnectRequest`，校验 36/37 字节 `ConnectResponse` 结构后立即关闭，不保留会话 ID 或口令 |
+| `oracle_tns` | TCP/1521 | 默认候选；发送最小 TNS `Connect` 请求，校验 `Refuse`/`Accept`/`Redirect` 响应帧与描述符结构，不发起登录 |
+| `kerberos` | TCP/88 | 默认候选；发送带随机 Nonce 的最小 RFC 4120 `AS-REQ`，校验 `KRB-ERROR` ASN.1 结构，不保留域名或主体文本 |
+| `pptp` | TCP/1723 | 默认候选；发送 156 字节 `Start-Control-Connection-Request`，校验魔数、控制消息类型与结果码，不保留主机名/厂商名 |
+| `iec104` | TCP/2404 | 默认候选；单连接连续校验两次 `TESTFR act` → `TESTFR con`（反回显且排除静态 Banner），不发送 `STARTDT` 或读取过程数据 |
 | `mssql` | TCP/1433 | 默认候选；TDS PRELOGIN 协商记录加密模式，登录和 TLS-first 连接不在本项范围内 |
 | `elasticsearch_transport` | TCP/9300 等 | 默认候选。明文或验证证书的 TLS，按请求 ID 校验两种原生 Transport 握手。结果为 Elasticsearch 兼容 Transport |
 | `ldap` / `ldaps` | TCP/389 / TLS 636 | 默认候选；关联匿名 Root DSE 搜索结果，记录结果码 |
@@ -57,9 +70,9 @@
 
 节点必须声明所选协议和足够的探测预算。先升级服务端，再配套升级扫描节点和 IPC 3 Worker，最后升级控制台。显式盘点只执行所选协议的应用层确认。明文 LDAP 返回合法拒绝时仍可确认协议；LDAPS 和 AMQPS 需先完成证书校验。AMQP 范围为 0-9-1。
 
-节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送一个剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 38，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
+节点默认采用 `adaptive`。首轮依据端口线索执行应用握手及 Banner/TLS/HTTP(S)，之后每轮向每个待确认端点发送剩余候选，确认具体服务后停止，并保留 HTTPS 的 DoH 细分。默认预算为 50，单次探测超时为 10 秒。达到任务阶段期限后，已确认的结果仍可上传，受影响的端点显示「识别未完成」。`standard` 使用端口映射，`exhaustive` 批量尝试全部自动候选。
 
-先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算提高到 37 或 38。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
+先升级服务端，再升级扫描节点和配套 Worker。服务端按节点上报的最大探针数，将系统默认配置的预算自动提升至 50（旧节点按 38/41/45 兼容）。管理员保存过的配置按对应修订执行，可在控制台修改预算和目标超时。
 
 Elasticsearch 兼容 Transport 可在任意任务 TCP 端口参与自动回退。定向任务使用 `required_services: ["elasticsearch_transport"]`。可设置 `server_name` 和 `tls_ca_pem` 验证 TLS，任务未配置客户端证书时，需要双向 TLS 的服务可能无法确认。该识别只发起 Transport 握手，版本字段表示线协议版本。
 
@@ -77,7 +90,7 @@ TLS 的 `server_name` 仅控制 Host/SNI 与证书名校验，实际连接固定
 
 ## UDP 主动任务
 
-UDP 使用 plan v2 和上传协议 3，与 TCP 分开创建任务。服务端启动初始化更新任务 profile 约束，升级部署须同步程序随附的数据库初始化 SQL。`udp_inventory` 默认选择 DNS、EtherNet/IP、BACnet/IP、SNMPv3、CoAP、RPCbind v4、SQL Browser、HTTP/3、QUIC、DTLS 和 TFTP。经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
+UDP 使用 plan v2/v4 和上传协议 3，可独立创建 `udp_inventory` 任务或在服务识别／全量扫描中勾选 UDP 混合探测。`udp_inventory` 默认全选全部 20 种已实现 UDP 协议（DNS、EtherNet/IP、BACnet/IP、NTP、STUN、SNMPv3、CoAP、RPCbind v4、SQL Browser、HTTP/3、QUIC、DTLS、TFTP、NBNS、SIP、Memcached UDP、IKE、IPMI、CLDAP、L2TP）。经典 BACnet/IP 仅适用于 IPv4。控制台可调整协议勾选，通过 API 则使用 `required_services` 传入所需协议。预览、创建、调度与恢复共用保存的协议列表。目标限 256 个单播地址和 32 个明确端口。
 
 配套更新的扫描节点在每个 IP 与 UDP 端口上按协议列表顺序探测。收到首个有效且匹配的响应后记录该服务，跳过该端点的剩余协议。当前协议未确认时继续尝试下一适用协议。控制台按列表显示顺序提交，API 中 `required_services` 的顺序就是探测优先级。
 
@@ -107,7 +120,7 @@ HTTP/3、QUIC、DTLS 和 TFTP 同样支持任务内的自定义 UDP 端口。证
 }
 ```
 
-部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。新建默认 UDP 任务要求节点上报全部 11 个默认协议，并允许每端点至少 11 次探测。已有任务继续使用各自保存的列表。各协议可单独选择以缩小任务范围。新增协议沿用原有上传和存储格式。
+部署顺序为服务端、扫描节点和配套 IPC 3 Worker、控制台。新建默认 UDP 任务要求节点上报全部 20 个默认协议，并允许每端点至少 20 次探测。已有任务继续使用各自保存的列表。各协议可单独选择以缩小任务范围。新增协议沿用原有上传和存储格式。
 
 主动任务串行执行，受阶段累计期限、每目标超时、取消及速率限制。探测次数上限为节点配置与 5 次/秒中较小值。基于单个 UDP 请求的探针最多接收 32 个不匹配报文，每报文最多 8192 字节。HTTP/3 每次探测最多发送 32 个 QUIC 数据报。一个目标/端口完成后保存 ACK 检查点，恢复从下一端点继续。无有效响应时，端点保持未确认。
 
@@ -211,7 +224,7 @@ nginx 和 Apache HTTP Server 分别通过 `tech = nginx` 和 `tech = apache` 查
 
 ### 当前支持与判断范围
 
-内置规则覆盖 **24 个 C2 产品候选 ID**。AsyncRAT 与 DcRAT 共享一个候选 ID，JARM 参考线索独立展示。
+内置规则覆盖 **26 个 C2 / 钓鱼框架产品候选 ID**。AsyncRAT 与 DcRAT 共享一个候选 ID，JARM 参考线索独立展示。
 
 | 产品 ID | 展示名称 | 依据与结果 |
 | --- | --- | --- |
@@ -331,7 +344,7 @@ EXISTS(product)
 
 证据路径相对于该次服务观察，实际数组下标随观察排列变化。原始数据已清理时，详情仍可展示保存的规则依据。
 
-内置产品规则版本为 **12**，新增 Pupy RAT 历史叶证书与 WithSecure C3 Web Controller 管理页。判定器修订为 **7**。统一规则包使用格式 2，并兼容导入格式 1。管理员可在 Web 校验、发布规则，并按需从已有观察更新存量搜索结果。旧观察或旧规则产生的结果标记为 `stale`。[新增规则与命中条件](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
+内置产品规则版本为 **13**，新增 Gophish 管理页/响应头与 Havoc C2 默认监听响应头。判定器修订为 **8**。统一规则包使用格式 2，并兼容导入格式 1。管理员可在 Web 校验、发布规则，并按需从已有观察更新存量搜索结果。旧观察或旧规则产生的结果标记为 `stale`。[新增规则与命中条件](SERVICE_PRODUCT_RULES.md#本次扩充的内置规则) · [规则格式、校验与回放](SERVICE_PRODUCT_RULES.md)
 
 先升级服务端，再升级控制台。新版服务端立即在搜索与详情中过滤已退役的普通产品 ID。详情在原始数据确属该次服务观察时可即时重算。要从 Elasticsearch 的存量文档中清除旧条目，并统一更新产品状态和规则版本，按 [存储升级与回滚](#存储升级与回滚) 重建端点投影。重建使用原始观察，保留证据时间，无需重新探测。优先使用新索引模式，保留原索引以便回滚。
 

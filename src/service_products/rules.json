@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "ruleset_revision": 12,
+  "ruleset_revision": 15,
   "rules": [
     {
       "id": "sliver_multiplayer_certificate",
@@ -746,6 +746,262 @@
         "https://github.com/ReversecLabs/C3/blob/3add6eee3f503792cd58cac73b3f485a567c5353/Src/WebController/Backend/wwwroot/index.html"
       ],
       "prefilter": "c3"
+    },
+    {
+      "id": "gophish_management_html",
+      "product": {
+        "id": "gophish",
+        "name": "Gophish",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "prefilter": "Gophish",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "regex",
+            "value": "(?i)\\AGophish\\s*-\\s*Login\\z"
+          },
+          {
+            "field": "element_attribute",
+            "selector": "form.form-signin img#logo[src]",
+            "attribute": "src",
+            "op": "eq",
+            "value": "/images/logo_purple.png",
+            "evidence_key": "logo"
+          },
+          {
+            "field": "element",
+            "selector": "form.form-signin input[name=username]",
+            "op": "exists",
+            "evidence_key": "username_field"
+          },
+          {
+            "field": "element",
+            "selector": "form.form-signin input[type=password][name=password]",
+            "op": "exists",
+            "evidence_key": "password_field"
+          },
+          {
+            "field": "element",
+            "selector": "form.form-signin input[type=hidden][name=csrf_token]",
+            "op": "exists",
+            "evidence_key": "csrf_field"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/gophish/gophish/blob/master/templates/login.html"
+      ]
+    },
+    {
+      "id": "gophish_admin_http_response",
+      "product": {
+        "id": "gophish",
+        "name": "Gophish",
+        "component": "Web UI"
+      },
+      "source": "http_response",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "header",
+            "header": "server",
+            "op": "eq_ignore_ascii_case",
+            "value": "gophish",
+            "evidence_key": "server_header"
+          },
+          {
+            "field": "cookie_name",
+            "op": "eq",
+            "value": "gophish",
+            "evidence_key": "session_cookie"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/gophish/gophish/blob/master/controllers/route.go"
+      ]
+    },
+    {
+      "id": "havoc_default_http_headers",
+      "product": {
+        "id": "havoc",
+        "name": "Havoc",
+        "component": "Listener"
+      },
+      "source": "http_response",
+      "basis": "http_management_fingerprint",
+      "match": {
+        "any": [
+          {
+            "field": "header",
+            "header": "x-havoc",
+            "op": "eq_ignore_ascii_case",
+            "value": "true",
+            "evidence_key": "x_havoc_header"
+          },
+          {
+            "field": "header",
+            "header": "x-ishavocframework",
+            "op": "eq_ignore_ascii_case",
+            "value": "true",
+            "evidence_key": "x_ishavocframework_header"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/HavocFramework/Havoc/blob/main/profiles/havoc.yaotl"
+      ]
+    },
+    {
+      "id": "darkcomet_default_v51_banner",
+      "product": {
+        "id": "darkcomet",
+        "name": "DarkComet"
+      },
+      "source": "tcp_banner",
+      "basis": "protocol_banner_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "banner",
+            "op": "eq",
+            "value": "BF7CAB464EFB",
+            "evidence_key": "rc4_idtype_banner"
+          },
+          {
+            "field": "banner_len",
+            "op": "eq",
+            "value": 12,
+            "evidence_key": "banner_len"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/nccgroup/Cyber-Defence/blob/master/Signatures/yara/darkcomet.yar"
+      ]
+    },
+    {
+      "id": "viper_management_html",
+      "product": {
+        "id": "viper",
+        "name": "Viper",
+        "component": "Web UI"
+      },
+      "source": "http_management_page",
+      "basis": "http_management_fingerprint",
+      "prefilter": "VIPER",
+      "match": {
+        "all": [
+          {
+            "field": "title",
+            "op": "eq",
+            "value": "VIPER"
+          },
+          {
+            "field": "element",
+            "op": "exists",
+            "selector": "body > div#root",
+            "evidence_key": "mount"
+          },
+          {
+            "field": "element_attribute",
+            "selector": "script[src]",
+            "attribute": "src",
+            "op": "regex",
+            "value": "\\A/?umi(?:\\.[0-9a-f]+)?\\.js\\z",
+            "evidence_key": "umi_script"
+          },
+          {
+            "field": "element_attribute",
+            "selector": "link[rel=\"stylesheet\"][href]",
+            "attribute": "href",
+            "op": "regex",
+            "value": "\\A/?umi(?:\\.[0-9a-f]+)?\\.css\\z",
+            "evidence_key": "umi_stylesheet"
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/FunnyWolf/Viper"
+      ]
+    },
+    {
+      "id": "havoc_ws_active_probe",
+      "product": {
+        "id": "havoc",
+        "name": "Havoc",
+        "component": "Listener"
+      },
+      "source": "c2_probe",
+      "basis": "active_probe_fingerprint",
+      "match": {
+        "all": [
+          {
+            "field": "probe_id",
+            "op": "eq",
+            "value": "c2_havoc_ws"
+          },
+          {
+            "any": [
+              {
+                "field": "header",
+                "header": "x-havoc",
+                "op": "eq_ignore_ascii_case",
+                "value": "true",
+                "evidence_key": "x_havoc_header"
+              },
+              {
+                "field": "header",
+                "header": "x-ishavocframework",
+                "op": "eq_ignore_ascii_case",
+                "value": "true",
+                "evidence_key": "x_ishavocframework_header"
+              }
+            ]
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/HavocFramework/Havoc/blob/main/profiles/havoc.yaotl"
+      ]
+    },
+    {
+      "id": "metasploit_default_self_signed_leaf",
+      "product": {
+        "id": "metasploit",
+        "name": "Metasploit"
+      },
+      "source": "tls_leaf",
+      "basis": "certificate_template",
+      "match": {
+        "all": [
+          {
+            "field": "issuer_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=MetasploitSelfSignedCA(?:\\z|,)",
+            "evidence_key": "issuer_dn"
+          },
+          {
+            "field": "subject_dn",
+            "op": "regex",
+            "value": "(?i)(?:\\A|,\\s*)CN=MetasploitSelfSignedCA(?:\\z|,)",
+            "evidence_key": "subject_dn"
+          },
+          {
+            "field": "self_signed",
+            "op": "eq",
+            "value": true
+          }
+        ]
+      },
+      "references": [
+        "https://github.com/rapid7/metasploit-framework"
+      ]
     }
   ],
   "native_rules": [
@@ -840,9 +1096,12 @@
         "07d14d16d21d21d00042d43d000000aa99ce74e2c6d013c745aa52b5cc042d"
       ],
       "source_url": "https://github.com/salesforce/jarm#how-jarm-can-be-used-to-identify-malicious-servers",
-      "corroborates": [],
+      "corroborates": [
+        "metasploit"
+      ],
       "origin": "builtin",
       "enabled": true,
+      "evidence_id": "metasploit_historical_jarm_profile",
       "overlap": 0
     },
     {

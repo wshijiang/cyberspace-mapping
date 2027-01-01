@@ -283,6 +283,10 @@ pub(super) fn qdrant_root_feature(body: &str) -> Option<String> {
     Some(format!("Qdrant {version}"))
 }
 
+pub(super) fn ollama_root_feature(body: &str) -> Option<&'static str> {
+    (body == "Ollama is running").then_some("Ollama is running")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

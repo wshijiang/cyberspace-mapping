@@ -1156,5 +1156,154 @@
     "expected": {
       "clickhouse": null
     }
+  },
+  {
+    "id": "ollama",
+    "headers": {
+      "content-type": "text/plain; charset=utf-8"
+    },
+    "body": "Ollama is running",
+    "expected": {
+      "ollama": null
+    }
+  },
+  {
+    "id": "open-webui",
+    "headers": {},
+    "body": "<!doctype html><html><head><title>Open WebUI</title><link rel=\"search\" type=\"application/opensearchdescription+xml\" href=\"/opensearch.xml\" title=\"Open WebUI\" /></head><body><div id=\"splash-screen\"><img id=\"logo\" src=\"/static/splash.png\" /></div></body></html>",
+    "expected": {
+      "open-webui": null
+    }
+  },
+  {
+    "id": "mlflow",
+    "headers": {},
+    "body": "<!doctype html><html><head><title>MLflow</title><link rel=\"icon\" href=\"static-files/favicon.ico\" /></head><body><div id=\"root\"></div></body></html>",
+    "expected": {
+      "mlflow": null
+    }
+  },
+  {
+    "id": "comfyui",
+    "headers": {},
+    "body": "<!doctype html><html><head><title>ComfyUI</title><link rel=\"stylesheet\" type=\"text/css\" href=\"user.css\" /><script type=\"module\" src=\"./scripts/app.js\"></script></head><body><div id=\"vue-app\"></div></body></html>",
+    "expected": {
+      "comfyui": null
+    }
+  },
+  {
+    "id": "argocd",
+    "headers": {},
+    "body": "<!doctype html><html><head><title>Argo CD</title><link rel=\"icon\" type=\"image/png\" href=\"assets/favicon/favicon-32x32.png\" /></head><body><div id=\"app\"></div></body></html>",
+    "expected": {
+      "argocd": null
+    }
+  },
+  {
+    "id": "harbor",
+    "headers": {},
+    "body": "<!doctype html><html><head><title>Harbor</title></head><body><harbor-app></harbor-app></body></html>",
+    "expected": {
+      "harbor": null
+    }
+  },
+  {
+    "id": "nexus",
+    "headers": {
+      "server": "Nexus/3.70.1-02 (OSS)"
+    },
+    "body": "<!doctype html><html><head><title>Nexus Repository Manager</title><link rel=\"stylesheet\" href=\"static/rapture/nexus-rapture-prod.css\" /></head><body></body></html>",
+    "expected": {
+      "nexus": "3.70.1-02"
+    }
+  },
+  {
+    "id": "rancher",
+    "headers": {
+      "x-api-cattle-auth": "true"
+    },
+    "body": "<!doctype html><html><head><base href=\"/dashboard/\" /><title>Rancher</title></head><body><div id=\"app\"></div></body></html>",
+    "expected": {
+      "rancher": null
+    }
+  },
+  {
+    "id": "proxmox-ve",
+    "headers": {
+      "server": "pve-api-daemon/3.0"
+    },
+    "body": "<!doctype html><html><head><title>node1 - Proxmox Virtual Environment</title><script type=\"text/javascript\" src=\"/pve2/js/pvemanagerlib.js?ver=8.3.0\"></script></head><body></body></html>",
+    "expected": {
+      "proxmox-ve": "8.3.0"
+    }
+  },
+  {
+    "id": "uptime-kuma",
+    "headers": {},
+    "body": "<!doctype html><html><head><title>Uptime Kuma</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/icon.svg\" /></head><body><div id=\"app\"></div></body></html>",
+    "expected": {
+      "uptime-kuma": null
+    }
+  },
+  {
+    "id": "nginx-proxy-manager",
+    "headers": {},
+    "body": "<!doctype html><html><head><title>Nginx Proxy Manager</title></head><body><div id=\"app\"></div><script src=\"/js/main.bundle.js?v=2.12.1\"></script></body></html>",
+    "expected": {
+      "nginx-proxy-manager": "2.12.1"
+    }
+  },
+  {
+    "id": "emqx",
+    "headers": {
+      "server": "Cowboy"
+    },
+    "body": "<!doctype html><html><head><title>EMQX Dashboard</title><link rel=\"icon\" href=\"/static/favicon.ico\" /></head><body><div id=\"app\"></div></body></html>",
+    "expected": {
+      "emqx": null,
+      "cowboy": null
+    }
+  },
+  {
+    "id": "tengine",
+    "headers": {
+      "server": "Tengine/3.1.0"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "tengine": "3.1.0"
+    }
+  },
+  {
+    "id": "traffic-server",
+    "headers": {
+      "server": "ATS/9.2.5",
+      "via": "http/1.1 edge (ApacheTrafficServer/9.2.5)"
+    },
+    "body": "<html><body>ok</body></html>",
+    "expected": {
+      "traffic-server": "9.2.5"
+    }
+  },
+  {
+    "id": "authentik",
+    "headers": {},
+    "body": "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/static/dist/authentik.css\" /></head><body><ak-flow-executor></ak-flow-executor></body></html>",
+    "expected": {
+      "authentik": null
+    }
+  },
+  {
+    "id": "nextcloud",
+    "headers": {
+      "set-cookie": [
+        "oc_sessionPassphrase=PRIVATE; path=/; HttpOnly",
+        "nc_sameSiteCookielax=true; path=/; HttpOnly"
+      ]
+    },
+    "body": "<!doctype html><html><head data-requesttoken=\"PRIVATE\"><title>Nextcloud</title><link rel=\"icon\" href=\"/apps/theming/favicon\" /></head><body></body></html>",
+    "expected": {
+      "nextcloud": null
+    }
   }
 ]

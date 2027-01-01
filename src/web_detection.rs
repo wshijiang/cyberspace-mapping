@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-pub(crate) const RULESET_REVISION: i64 = 12;
-pub(crate) const RULESET_VERSION: &str = "2026-12-25.12";
+pub(crate) const RULESET_REVISION: i64 = 13;
+pub(crate) const RULESET_VERSION: &str = "2026-12-30.13";
 const MAX_BODY: usize = 256 * 1024;
 const MAX_FEATURES: usize = 512;
 const MAX_TEXT: usize = 4096;
@@ -153,6 +153,7 @@ fn compile_condition(condition: Condition, usage: &str) -> Result<CompiledCondit
             | "elasticsearch_json"
             | "opensearch_json"
             | "qdrant_json"
+            | "ollama_root"
             | "actuator_links"
     ) {
         return Err("unsupported condition source".into());
@@ -198,7 +199,7 @@ fn compile_condition(condition: Condition, usage: &str) -> Result<CompiledCondit
     }
     if matches!(
         condition.source.as_str(),
-        "header_name" | "s3_xml" | "git_advertisement" | "actuator_links"
+        "header_name" | "s3_xml" | "git_advertisement" | "ollama_root" | "actuator_links"
     ) && condition.version_group.is_some()
     {
         return Err("protocol markers do not establish software versions".into());
@@ -279,6 +280,7 @@ fn compile_rules(input: &str) -> Result<Vec<CompiledRule>, String> {
                         | "elasticsearch_json"
                         | "opensearch_json"
                         | "qdrant_json"
+                        | "ollama_root"
                         | "actuator_links"
                 )
             }) {
@@ -504,6 +506,7 @@ struct ResponseView<'a> {
     elasticsearch_json: Option<String>,
     opensearch_json: Option<String>,
     qdrant_json: Option<String>,
+    ollama_root: Option<&'static str>,
     actuator_links: Option<&'static str>,
     explicitly_opensearch: bool,
     complete: bool,
@@ -651,6 +654,14 @@ impl<'a> ResponseView<'a> {
         } else {
             None
         };
+        let ollama_root = if complete
+            && response.get("status_code").and_then(Value::as_u64) == Some(200)
+            && media_type.is_some_and(|t| t == "text/plain")
+        {
+            body.and_then(protocol::ollama_root_feature)
+        } else {
+            None
+        };
         let actuator_links = if complete
             && media_type.is_some_and(|t| {
                 matches!(
@@ -671,6 +682,7 @@ impl<'a> ResponseView<'a> {
             elasticsearch_json,
             opensearch_json,
             qdrant_json,
+            ollama_root,
             actuator_links,
             explicitly_opensearch,
             complete,
@@ -825,12 +837,13 @@ fn find_matches(compiled: &CompiledCondition, view: &ResponseView<'_>, prefix: &
             }
         }
         "s3_xml" | "git_advertisement" | "elasticsearch_json" | "opensearch_json"
-        | "qdrant_json" | "actuator_links" => {
+        | "qdrant_json" | "ollama_root" | "actuator_links" => {
             let feature = match condition.source.as_str() {
                 "s3_xml" => view.s3_xml.as_deref(),
                 "elasticsearch_json" => view.elasticsearch_json.as_deref(),
                 "opensearch_json" => view.opensearch_json.as_deref(),
                 "qdrant_json" => view.qdrant_json.as_deref(),
+                "ollama_root" => view.ollama_root,
                 "actuator_links" => view.actuator_links,
                 _ => view.git_advertisement,
             };

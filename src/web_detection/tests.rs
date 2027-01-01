@@ -907,6 +907,86 @@ fn infrastructure_and_database_rules_reject_spoofed_or_incomplete_inputs() {
 }
 
 #[test]
+fn ai_cloud_native_and_ops_rules_reject_spoofed_or_incomplete_inputs() {
+    // Ollama requires exact HTTP 200 text/plain "Ollama is running".
+    let ollama_ok = infer(
+        Some("http"),
+        None,
+        Some(
+            &json!({"schema_version":2,"evidence":[{"module":"http","result":{"response":{
+                "status_code":200,
+                "headers":{"content-type":"text/plain; charset=utf-8"},
+                "body":"Ollama is running"
+            }}}]}),
+        ),
+        11434,
+        1000,
+        None,
+    );
+    assert_eq!(ollama_ok.technologies.len(), 1);
+    assert_eq!(ollama_ok.technologies[0].id, "ollama");
+
+    for (status, ctype, body) in [
+        (404, "text/plain", "Ollama is running"),
+        (200, "text/html", "Ollama is running"),
+        (200, "text/plain", "Ollama is running\nextra"),
+        (200, "text/plain", "not ollama"),
+    ] {
+        let web = infer(
+            Some("http"),
+            None,
+            Some(
+                &json!({"schema_version":2,"evidence":[{"module":"http","result":{"response":{
+                    "status_code":status,"headers":{"content-type":ctype},"body":body
+                }}}]}),
+            ),
+            11434,
+            1000,
+            None,
+        );
+        assert!(web.technologies.is_empty(), "{status} {ctype} {body}");
+    }
+
+    // Bare titles or partial markers without companion DOM elements must not match.
+    for body in [
+        "<title>Open WebUI</title>",
+        "<title>MLflow</title><div id=\"root\"></div>",
+        "<title>ComfyUI</title>",
+        "<title>Argo CD</title><div id=\"app\"></div>",
+        "<title>Harbor</title>",
+        "<title>Nexus Repository Manager</title>",
+        "<title>Rancher</title><div id=\"app\"></div>",
+        "<title>node1 - Proxmox Virtual Environment</title>",
+        "<title>Uptime Kuma</title><div id=\"app\"></div>",
+        "<title>Nginx Proxy Manager</title><div id=\"app\"></div>",
+        "<title>EMQX Dashboard</title><div id=\"app\"></div>",
+        "<ak-flow-executor></ak-flow-executor>",
+        "<head data-requesttoken=\"x\"><title>Nextcloud</title></head>",
+    ] {
+        let web = identify(json!({}), body);
+        assert!(web.technologies.is_empty(), "{body}");
+    }
+
+    // ownCloud-only oc_sessionPassphrase without Nextcloud cookie must not match Nextcloud.
+    let partial_nc = identify(
+        json!({"set-cookie": "oc_sessionPassphrase=PRIVATE; path=/"}),
+        "<html><head><title>Login</title></head><body></body></html>",
+    );
+    assert!(partial_nc.technologies.is_empty());
+
+    // Unrelated Server/Via headers must not match Tengine, ATS, Nexus, or Proxmox VE.
+    for headers in [
+        json!({"server": "MyTengineProxy/1.0"}),
+        json!({"server": "ATSProxy/1.0"}),
+        json!({"server": "NotNexus/3.0"}),
+        json!({"server": "pve-api-daemon-fake/3.0"}),
+    ] {
+        let web = identify(headers.clone(), "");
+        assert!(web.technologies.is_empty(), "{headers}");
+    }
+}
+
+#[test]
 #[ignore = "requires live Docker captures file in NM_LIVE_WEB_CAPTURES"]
 fn live_docker_captures_identify_all_new_technologies() {
     let path = std::env::var("NM_LIVE_WEB_CAPTURES").expect("NM_LIVE_WEB_CAPTURES must be set");

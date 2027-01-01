@@ -24,8 +24,9 @@ pub fn default_service_runtime() -> u64 {
     1800
 }
 
-pub(crate) const MAX_SERVICE_PROBES: usize = 41;
-const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 38;
+pub(crate) const MAX_SERVICE_PROBES: usize = 50;
+const PREVIOUS_SERVICE_PROBE_BUDGET: i32 = 45;
+const LEGACY_SERVICE_PROBE_BUDGETS: [i32; 2] = [41, 38];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScannerRuntimeConfig {
@@ -63,6 +64,72 @@ pub struct ServiceDetectionRuntimeConfig {
     pub web_content: WebContentRuntimeConfig,
     #[serde(default)]
     pub jarm: JarmRuntimeConfig,
+    #[serde(default)]
+    pub c2_probe: C2ProbeRuntimeConfig,
+}
+
+pub const SUPPORTED_C2_PROBES: [&str; 3] =
+    ["havoc_ws", "cobalt_strike_http_404", "sliver_mtls_probe"];
+
+/// Server-controlled, two-stage, read-only C2 active probe configuration.
+/// Defaults to enabled with unlimited concurrency/stage budget (0); synced centrally via runtime config.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct C2ProbeRuntimeConfig {
+    pub enabled: bool,
+    pub concurrency: usize,
+    pub probe_timeout_seconds: u64,
+    pub max_stage_seconds: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<String>,
+}
+
+impl Default for C2ProbeRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            concurrency: 0,
+            probe_timeout_seconds: 3,
+            max_stage_seconds: 0,
+            probes: Vec::new(),
+        }
+    }
+}
+
+impl C2ProbeRuntimeConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        check_range(
+            "service_detection.c2_probe.concurrency",
+            self.concurrency,
+            0,
+            1024,
+        )?;
+        check_range(
+            "service_detection.c2_probe.probe_timeout_seconds",
+            self.probe_timeout_seconds,
+            1,
+            15,
+        )?;
+        check_range(
+            "service_detection.c2_probe.max_stage_seconds",
+            self.max_stage_seconds,
+            0,
+            86_400,
+        )?;
+        if self.probes.len() > 16
+            || self
+                .probes
+                .iter()
+                .any(|p| !SUPPORTED_C2_PROBES.contains(&p.as_str()))
+        {
+            return Err("service_detection.c2_probe.probes contains an unsupported probe".into());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.probes.len());
+        if self.probes.iter().any(|p| !seen.insert(p.as_str())) {
+            return Err("service_detection.c2_probe.probes contains duplicate entries".into());
+        }
+        Ok(())
+    }
 }
 
 /// Optional, bounded Salesforce JARM collection. Ten connections per TLS endpoint.
@@ -232,6 +299,7 @@ impl Default for ScannerRuntimeConfig {
                 max_result_bytes: 65_536,
                 web_content: WebContentRuntimeConfig::default(),
                 jarm: JarmRuntimeConfig::default(),
+                c2_probe: C2ProbeRuntimeConfig::default(),
             },
             dns: DnsRuntimeConfig {
                 enabled: true,
@@ -331,6 +399,7 @@ impl ScannerRuntimeConfig {
         )?;
         self.service_detection.web_content.validate()?;
         self.service_detection.jarm.validate()?;
+        self.service_detection.c2_probe.validate()?;
         check_range(
             "dns.query_timeout_seconds",
             self.dns.query_timeout_seconds,
@@ -449,9 +518,16 @@ pub fn required_stage_engine_gate(scanner_alias: &str, plan_expr: &str) -> Strin
          SELECT 1 FROM jsonb_array_elements_text(COALESCE(({plan_expr})::jsonb->'tcp_services','[]'::jsonb)) AS nm_tcp_service \
          WHERE nm_tcp_service = ANY(ARRAY[\
             'dns','vnc','dot','doh','modbus','enip','s7','opcua','mqtt','mqtts',\
-            'ldap','ldaps','amqp','amqps','mssql','rpcbind','elasticsearch_transport','nats','socks5','rtsp'\
+            'ldap','ldaps','amqp','amqps','mssql','rpcbind','elasticsearch_transport','nats','socks5','rtsp',\
+            'kafka','cassandra','clickhouse_native','rsync','zookeeper','oracle_tns','kerberos','pptp','iec104'\
          ]) \
          AND NOT (COALESCE({scanner_alias}.scan_capabilities->'service_protocols','[]'::jsonb) ? nm_tcp_service)) \
+         AND (NOT COALESCE((({plan_expr})::jsonb->'service_probe_options'->>'c2_active_probe')::BOOLEAN, FALSE) \
+         OR (CASE WHEN jsonb_typeof({scanner_alias}.scan_capabilities->'c2_active_probes') = 'array' \
+                  THEN jsonb_array_length({scanner_alias}.scan_capabilities->'c2_active_probes') \
+                  ELSE 0 END > 0 \
+             AND COALESCE((SELECT (c.document #>> '{{service_detection,c2_probe,enabled}}')::BOOLEAN \
+                  FROM scanner_runtime_configuration c WHERE c.scanner_id = {scanner_alias}.scanner_id), TRUE))) \
          AND NOT EXISTS ( \
          SELECT 1 FROM jsonb_array_elements(COALESCE(({plan_expr})::jsonb->'stages','[]'::jsonb)) AS nm_required_stage \
          WHERE COALESCE((nm_required_stage->>'required')::BOOLEAN, FALSE) AND ( \
@@ -481,10 +557,19 @@ where
                     to_jsonb(CASE \
                         WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int \
                         WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $4 THEN $4::int \
+                        WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $5 THEN $5::int \
+                        WHEN COALESCE((scan_capabilities->>'max_supported_service_probes')::int, 0) >= $6 THEN $6::int \
                         ELSE 8 END)) \
          FROM scanner_info WHERE scanner_id = $1 AND deleted_at IS NULL \
          ON CONFLICT (scanner_id) DO NOTHING;",
-            &[&scanner_id, &document, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
+            &[
+                &scanner_id,
+                &document,
+                &supported_budget,
+                &PREVIOUS_SERVICE_PROBE_BUDGET,
+                &LEGACY_SERVICE_PROBE_BUDGETS[0],
+                &LEGACY_SERVICE_PROBE_BUDGETS[1],
+            ],
         )
         .await?;
     client.execute(
@@ -525,6 +610,8 @@ where
                     CASE
                         WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $2 THEN $2::int
                         WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $3 THEN $3::int
+                        WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $4 THEN $4::int
+                        WHEN COALESCE((s.scan_capabilities->>'max_supported_service_probes')::int, 0) >= $5 THEN $5::int
                         ELSE 8 END AS supported_budget,
                     (c.document #>> '{service_detection,max_probes_per_endpoint}')::int AS current_budget,
                     c.document #> '{service_detection,target_timeout_seconds}' = '15'::jsonb AS shorten_timeout
@@ -535,7 +622,7 @@ where
                AND r.document = c.document
                AND r.change_reason IN ('initial defaults', 'enable JARM for initial defaults', 'update service detection defaults')
          ), defaults AS (
-             SELECT *, current_budget IN (8, $3) AND current_budget < supported_budget AS raise_budget FROM budgets
+             SELECT *, current_budget IN (8, $3, $4, $5) AND current_budget < supported_budget AS raise_budget FROM budgets
          ), upgraded AS (
              UPDATE scanner_runtime_configuration c SET
                document = jsonb_set(jsonb_set(c.document, '{service_detection,max_probes_per_endpoint}',
@@ -549,8 +636,27 @@ where
          ) INSERT INTO scanner_runtime_configuration_revision
            (scanner_id, revision, schema_version, document, change_reason)
          SELECT scanner_id, revision, schema_version, document, 'update service detection defaults' FROM upgraded;",
-        &[&scanner_id, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET],
+        &[&scanner_id, &supported_budget, &PREVIOUS_SERVICE_PROBE_BUDGET, &LEGACY_SERVICE_PROBE_BUDGETS[0], &LEGACY_SERVICE_PROBE_BUDGETS[1]],
     ).await?;
+    let default_c2_probe = serde_json::to_value(C2ProbeRuntimeConfig::default())
+        .expect("default c2_probe configuration must serialize");
+    client
+        .execute(
+            "WITH upgraded AS (
+                 UPDATE scanner_runtime_configuration c
+                 SET document = jsonb_set(c.document, '{service_detection,c2_probe}', $2::jsonb, TRUE),
+                     revision = c.revision + 1, updated_at = NOW()
+                 WHERE c.scanner_id = $1
+                   AND c.document #> '{service_detection,c2_probe}' IS NULL
+                 RETURNING c.scanner_id, c.revision, c.schema_version, c.document
+             )
+             INSERT INTO scanner_runtime_configuration_revision
+                 (scanner_id, revision, schema_version, document, change_reason)
+             SELECT scanner_id, revision, schema_version, document, 'backfill c2_probe defaults'
+             FROM upgraded;",
+            &[&scanner_id, &default_c2_probe],
+        )
+        .await?;
     Ok(())
 }
 
@@ -560,6 +666,11 @@ fn supported_service_probe_budget(max_supported_service_probes: u16) -> i32 {
         MAX_SERVICE_PROBES as i32
     } else if probes >= PREVIOUS_SERVICE_PROBE_BUDGET {
         PREVIOUS_SERVICE_PROBE_BUDGET
+    } else if let Some(&legacy) = LEGACY_SERVICE_PROBE_BUDGETS
+        .iter()
+        .find(|&&budget| probes >= budget)
+    {
+        legacy
     } else {
         8
     }
@@ -571,8 +682,12 @@ fn needs_configuration_upgrade(
     current_budget: Option<i32>,
     jarm_off: bool,
     shorten_timeout: bool,
+    missing_c2_probe: bool,
     max_supported_service_probes: u16,
 ) -> bool {
+    if missing_c2_probe {
+        return true;
+    }
     if updated_by_user_id.is_some() {
         return false;
     }
@@ -584,7 +699,10 @@ fn needs_configuration_upgrade(
     }
     let supported_budget = supported_service_probe_budget(max_supported_service_probes);
     current_budget.is_some_and(|budget| {
-        (budget == 8 || budget == PREVIOUS_SERVICE_PROBE_BUDGET) && budget < supported_budget
+        (budget == 8
+            || budget == PREVIOUS_SERVICE_PROBE_BUDGET
+            || LEGACY_SERVICE_PROBE_BUDGETS.contains(&budget))
+            && budget < supported_budget
     })
 }
 
@@ -605,7 +723,8 @@ where
             "SELECT revision, schema_version, updated_by_user_id, \
                     (document #>> '{service_detection,max_probes_per_endpoint}')::int AS current_budget, \
                     (document #> '{service_detection,jarm,enabled}' = 'false'::jsonb) AS jarm_off, \
-                    (document #> '{service_detection,target_timeout_seconds}' = '15'::jsonb) AS shorten_timeout \
+                    (document #> '{service_detection,target_timeout_seconds}' = '15'::jsonb) AS shorten_timeout, \
+                    (document #> '{service_detection,c2_probe}' IS NULL) AS missing_c2_probe \
              FROM scanner_runtime_configuration WHERE scanner_id = $1;",
             &[&scanner_id],
         )
@@ -619,6 +738,8 @@ where
                 row.get("current_budget"),
                 row.get::<_, Option<bool>>("jarm_off").unwrap_or(false),
                 row.get::<_, Option<bool>>("shorten_timeout")
+                    .unwrap_or(false),
+                row.get::<_, Option<bool>>("missing_c2_probe")
                     .unwrap_or(false),
                 max_supported_service_probes,
             ) =>
@@ -1155,14 +1276,26 @@ mod jarm_tests {
             Some(max_probes),
             false,
             false,
+            false,
             max_probes_u16
         ));
-        // User-edited config: never auto-upgraded even with old values.
+        // User-edited config with c2_probe already present: never auto-upgraded even with old values.
         assert!(!needs_configuration_upgrade(
             1,
             Some(1),
             Some(8),
             true,
+            true,
+            false,
+            max_probes_u16
+        ));
+        // Any legacy row missing c2_probe triggers safe backfill upgrade.
+        assert!(needs_configuration_upgrade(
+            3,
+            Some(1),
+            Some(max_probes),
+            false,
+            false,
             true,
             max_probes_u16
         ));
@@ -1173,6 +1306,7 @@ mod jarm_tests {
             Some(max_probes),
             true,
             false,
+            false,
             max_probes_u16
         ));
         // Old target timeout 15s: needs upgrade.
@@ -1182,6 +1316,7 @@ mod jarm_tests {
             Some(max_probes),
             false,
             true,
+            false,
             max_probes_u16
         ));
         // Legacy probe budget when scanner supports higher budget: needs upgrade.
@@ -1191,12 +1326,14 @@ mod jarm_tests {
             Some(8),
             false,
             false,
+            false,
             max_probes_u16
         ));
         assert!(needs_configuration_upgrade(
             2,
             None,
             Some(PREVIOUS_SERVICE_PROBE_BUDGET),
+            false,
             false,
             false,
             max_probes_u16
@@ -1208,7 +1345,19 @@ mod jarm_tests {
             Some(8),
             false,
             false,
+            false,
             8
         ));
+    }
+
+    #[test]
+    fn c2_probe_validation_rejects_duplicates_and_gate_guards_null_and_disabled() {
+        let mut cfg = C2ProbeRuntimeConfig::default();
+        cfg.probes = vec!["havoc_ws".into(), "havoc_ws".into()];
+        assert!(cfg.validate().is_err());
+
+        let gate = required_stage_engine_gate("s", "$1::jsonb");
+        assert!(gate.contains("jsonb_typeof(s.scan_capabilities->'c2_active_probes') = 'array'"));
+        assert!(gate.contains("'{service_detection,c2_probe,enabled}'"));
     }
 }

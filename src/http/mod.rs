@@ -231,6 +231,8 @@ fn assets(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::search::search_statistics);
     cfg.service(handlers::search::search_values);
     cfg.service(handlers::assets::get_asset_summary);
+    cfg.service(handlers::assets::get_domain_asset_summary);
+    cfg.service(handlers::assets::post_asset_auto_generate);
     cfg.service(handlers::assets::get_asset_ports);
     cfg.service(handlers::assets::get_asset_port_history);
     cfg.service(handlers::assets::get_asset_favicon);

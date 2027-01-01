@@ -870,3 +870,13 @@ has_endpoint(product = sliver AND jarm = "28d28d28d00028d00043d28d28d43d47390d98
 ```
 
 单独命中表示 TLS 指纹相同。端点投影从该次产品观察取得指纹，更新的服务观测没有有效指纹时当前搜索不返回旧值。存量有效指纹可通过[重建端点投影](SERVICE_PROTOCOLS.md#存储升级与回滚)进入搜索。
+
+### JA3S 指纹
+
+`ja3s` 匹配端点投影中成功提取的完整 32 位十六进制被动 TLS `ServerHello` 指纹（BSD-3-Clause JA3S），接受大小写输入。支持 `=`、`!=`、`IN`、`NOT IN` 和 `EXISTS(ja3s)`，且需要服务识别查看权限。
+
+```text
+ja3s = "ec74a5c51106f0419184d0dd08fb05bc"
+EXISTS(ja3s)
+has_endpoint(product = sliver AND ja3s = "ec74a5c51106f0419184d0dd08fb05bc")
+```

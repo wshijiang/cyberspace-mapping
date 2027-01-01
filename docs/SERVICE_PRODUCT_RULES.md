@@ -70,10 +70,17 @@ Web/系统内置识别队列同样停止自动历史补录，详见 [技术栈�
 
 ## 本次扩充的内置规则
 
-规则包修订为 **12**。默认包包含 23 条证书／HTTP 条件规则、14 条 JARM 参考规则和 5 条受控专用判定配置。其中 Sliver mTLS 要求同 SNI 证书与 JARM。已经使用数据库发布规则包的实例可合并、发布新版规则，并按需处理历史观察。
+规则包修订为 **15**（判定器修订为 **9**）。默认包包含 30 条声明式条件规则（覆盖 TLS 叶证书、HTTP 管理页、HTTP 响应、TCP Banner 与 C2 专项探测）、14 条 JARM 参考规则和 5 条受控专用判定配置。其中 Sliver mTLS 要求同 SNI 证书与 JARM；已命中的 Cobalt Strike 与 Sliver 候选还可由 `c2_cobalt_http`（NanoHTTPD 404 线序轮廓）和 `c2_sliver_mtls`（空 CA `CertificateRequest`）只读专项探测附加佐证。已经使用数据库发布规则包的实例可合并、发布新版规则，并按需处理历史观察。
 
 | 产品 ID | 规则 ID | 适用证据 |
 | --- | --- | --- |
+| `metasploit` | `metasploit_default_self_signed_leaf` | Metasploit 默认自签名叶证书（`CN=MetasploitSelfSignedCA`，同时可由历史 Metasploit JARM 样本佐证） |
+| `darkcomet` | `darkcomet_default_v51_banner` | DarkComet v5.1 默认服务端首包 TCP Banner（RC4 加密 `IDTYPE` 对应的 12 字节 ASCII 十六进制 `BF7CAB464EFB`） |
+| `viper` | `viper_management_html` | Viper Web UI 标题 `VIPER`、`body > div#root` 与同源 UmiJS 脚本／样式资源组合 |
+| `havoc` | `havoc_ws_active_probe` | 授权启用的 `c2_havoc_ws` 只读 WebSocket 探测返回的 `X-Havoc: true` 或 `X-IsHavocFramework: true` 响应头 |
+| `gophish` | `gophish_management_html` | GoPhish 管理登录页标题、`/images/logo_purple.png`、用户名/密码与 `csrf_token` 表单组合 |
+| `gophish` | `gophish_admin_http_response` | 同一 HTTP 响应中同时存在 `Server: gophish` 与 `gophish` Cookie 名称（不保留 Cookie 值） |
+| `havoc` | `havoc_default_http_headers` | Havoc C2 默认监听配置响应头 `X-Havoc: true` 或 `X-IsHavocFramework: true` |
 | `pupy` | `pupy_observed_leaf` | Infoblox 研究确认的历史 Pupy RAT TLS 叶证书 SHA-256 |
 | `withsecure_c3` | `withsecure_c3_management_html` | 已发布的 C3 Web Controller 页面构建。标题、脚本禁用提示、挂载节点及构建入口来自同一份完整 HTML |
 | `poshc2` | `poshc2_default_leaf` | 默认自签名叶证书，两侧 DN 含上游的完整字段组合 |
@@ -149,7 +156,7 @@ file = "product-rules.json"
 
 Web 可直接新增 JARM，或导入合并后的完整包，校验、保存并发布即可。默认历史样本同样允许编辑、停用和下载。`origin` 为 `builtin` 或 `custom`，决定参考线索的展示标签；`overlap` 可保存研究中的指纹重合数，`evidence_id` 可保留既有佐证证据 ID。修改这些字段不会把 JARM 单独提升为 C2 归属结论。
 
-版本 1 旧包首次导入时自动升级为版本 2，补齐默认历史 JARM 和专用判定器；原 `rules` 和自定义 JARM 保留。版本 2 是完整包，缺失或空的列表不会自动补回默认规则。内置包内容修订为 12，判定器修订为 7。存量结果按摘要和判定器修订识别过期。
+版本 1 旧包首次导入时自动升级为版本 2，补齐默认历史 JARM 和专用判定器；原 `rules` 和自定义 JARM 保留。版本 2 是完整包，缺失或空的列表不会自动补回默认规则。内置包内容修订为 15，判定器修订为 9。存量结果按摘要和判定器修订识别过期。C2 专项只读探测默认开启，并发上限与块级预算默认不限制（`0`），可通过服务端 CLI `scanner-config set-c2-probe <scanner_id>|--all --enabled true|false` 统一下发，无需手工修改各扫描节点本地配置文件。
 
 ## 字段和条件
 
@@ -161,8 +168,8 @@ Web 可直接新增 JARM，或导入合并后的完整包，校验、保存并�
 | `native_rules` | 专用判定器列表，包含稳定 `id`、说明 `name`、`enabled` 和 `references`；不能添加未知执行器 |
 | `rules[].id` | 稳定的规则 ID，在包内唯一，直接进入候选证据 |
 | `product` | 包含 `id`、`name` 和可选的 `component`，同一产品 ID 的名称和组件须一致 |
-| `source` | `tls_leaf` 或 `http_management_page` |
-| `basis` | 证书使用 `certificate_template` 或 `historical_certificate_heuristic`，管理页使用 `http_management_fingerprint` |
+| `source` | `tls_leaf`、`http_management_page`、`http_response`、`tcp_banner` 或 `c2_probe` |
+| `basis` | 证书使用 `certificate_template` 或 `historical_certificate_heuristic`，HTTP 使用 `http_management_fingerprint`，TCP Banner 使用 `protocol_banner_fingerprint`，C2 专项探测使用 `active_probe_fingerprint` |
 | `match` | 匹配条件树 |
 | `references` | HTTPS 参考链接数组，第一项随证据展示 |
 | `prefilter` | 可选的 HTTP 正文原始子串，区分大小写，用于跳过无关页面 |
@@ -198,9 +205,12 @@ Web 可直接新增 JARM，或导入合并后的完整包，校验、保存并�
 
 普通条件用 `field` 和 `op`。等值 `eq` 使用 `value`，集合 `in` 使用 `values`。文本支持 `eq_ignore_ascii_case`、`contains` 和 `regex`。可选 `evidence_key` 用于设置证据摘要中的字段名称。
 
-- `tls_leaf` 支持 `subject_dn`、`issuer_dn`、`self_signed`、`signature_algorithm`、`fingerprint_sha1`、`fingerprint_sha256` 和 `validity_end`。布尔字段使用 JSON 布尔值。证书摘要使用小写十六进制。ECDSA 别名规范为 `ecdsa_sha256`、`ecdsa_sha384` 或 `ecdsa_sha512`。
+- `tls_leaf` 支持 `subject_dn`、`issuer_dn`、`self_signed`、`signature_algorithm`、`fingerprint_sha1`、`fingerprint_sha256`、`validity_end`、`certificate_request`（布尔值，是否要求客户端证书）、`validity_days`（整型）、`public_key_algorithm`（规范小写如 `rsa`/`ecdsa`/`ed25519`）、`public_key_bits`（整型）、`serial_number`、`san_count`（整型）、`san_entry`（多值匹配 DNS/IP SAN）与被动 `ja3s`（BSD-3-Clause 32 位小写 MD5，仅在扫描器提供或具备有序扩展 ID 时计算）。布尔与整型字段分别使用 JSON 布尔值与整数。证书摘要使用小写十六进制。ECDSA 别名规范为 `ecdsa_sha256`、`ecdsa_sha384` 或 `ecdsa_sha512`。
 - `http_management_page` 支持 `title`、`landing_path`、`direct_response`、`favicon_md5`、`element`、`element_text` 和 `element_attribute`。元素相关字段需要 `selector`，属性条件还需要 `attribute`。`element` 只使用 `exists`。元素文本合并空白，多个符合选择器的元素中任意一个命中即可。元素存在性可由完整 DOM 判定。文本或属性取值缺失时按未知处理。`landing_path` 读取同源校验通过的最终落地 URL 的路径部分，直接响应和无落地证据的情况按未知处理。 `direct_response` 为布尔值，直接的 200 HTML 响应为真，已核对的跳转落地页为假。`favicon_md5` 仅从同源并能关联到该响应的网页富化字节计算。
-- 条件组始终在单一叶证书或单一管理页内求值。HTTP 响应完整性与同源检查由取证层执行。规则中的链接与标记只用于本地比对和解释。
+- `http_response` 支持 `header`（需指定规范化后的响应头名称 `header`，禁止直接匹配 `set-cookie` 值）、`header_exists`（`op: "exists"`，可配合 `none` 判断缺失响应头）、`header_order`（按线序逗号拼接的小写头名列表）、`cookie_name`（仅提取 `Set-Cookie` 名称部分，不保存 Cookie 值）、`status_code`（整型）、`status_line`、`content_length`（整型）与 `body_sha256`（完整未截断且 ≤ 64 KiB 正文的 SHA-256），适用于任意状态码的完整 HTTP/HTTPS 响应。
+- `tcp_banner` 支持 `banner`、`banner_hex`（仅读取扫描器在剔除 NUL 字节前保留的原始前 64 字节小写十六进制，不从截断/清洗后的文本反推）与 `banner_len`（整型）。
+- `c2_probe` 支持 `probe_id`、`confirmation`、`status_code`、`header`、`header_exists`、`header_order`、`ja3s` 与 `detail`（需通过 `attribute` 指定结果字段名），用于匹配服务端授权启用的二阶段只读 C2 专项探测（`havoc_ws`、`cobalt_strike_http_404`、`sliver_mtls_probe`）返回的证据。
+- 条件组始终在单一证据条目内求值。HTTP 响应完整性与同源检查由取证层执行。规则中的链接与标记只用于本地比对和解释。
 
 ## 回放和搜索验证
 

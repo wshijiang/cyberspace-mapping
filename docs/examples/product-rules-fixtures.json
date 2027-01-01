@@ -3933,5 +3933,461 @@
       ]
     },
     "expected_status": "not_matched"
+  },
+  {
+    "name": "gophish-management-html",
+    "expected_rule_ids": [
+      "gophish_management_html"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>Gophish - Login</title></head><body><form class=\"form-signin\" method=\"POST\"><img id=\"logo\" src=\"/images/logo_purple.png\" /><input type=\"text\" name=\"username\" /><input type=\"password\" name=\"password\" /><input type=\"hidden\" name=\"csrf_token\" value=\"token\" /></form></body></html>"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "gophish-admin-response-headers",
+    "expected_rule_ids": [
+      "gophish_admin_http_response"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 302,
+              "headers": {
+                "server": [
+                  "gophish"
+                ],
+                "set_cookie": [
+                  "gophish=PRIVATE; Path=/; HttpOnly"
+                ],
+                "location": [
+                  "/login"
+                ]
+              },
+              "body": ""
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "gophish-title-only-rejected",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>Gophish - Login</title></head><body>Generic page</body></html>"
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
+  },
+  {
+    "name": "havoc-default-http-header",
+    "expected_rule_ids": [
+      "havoc_default_http_headers"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "https",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 404,
+              "headers": {
+                "content_type": [
+                  "text/plain"
+                ],
+                "x_havoc": [
+                  "true"
+                ]
+              },
+              "body": "404 page not found\n"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "havoc-false-header-rejected",
+    "expected_rule_ids": [],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 404,
+              "headers": {
+                "content_type": [
+                  "text/plain"
+                ],
+                "x_havoc": [
+                  "false"
+                ]
+              },
+              "body": "404 page not found\n"
+            }
+          }
+        }
+      ]
+    },
+    "expected_status": "not_matched"
+  },
+  {
+    "name": "darkcomet-v51-default-banner",
+    "expected_rule_ids": [
+      "darkcomet_default_v51_banner"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result/banner"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "banner",
+          "status": "success",
+          "result": {
+            "banner": "BF7CAB464EFB",
+            "banner_hex": "424637434142343634454642",
+            "banner_len": 12
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "darkcomet-banner-extra-bytes-rejected",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "banner",
+          "status": "success",
+          "result": {
+            "banner": "BF7CAB464EFB\r\n",
+            "banner_len": 14
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "viper-management-umi-html",
+    "expected_rule_ids": [
+      "viper_management_html"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<!doctype html><html><head><title>VIPER</title><link rel=\"stylesheet\" href=\"/umi.a1b2c3d4.css\" /></head><body><div id=\"root\"></div><script src=\"/umi.e5f60708.js\"></script></body></html>"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "viper-title-only-rejected",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "http",
+          "status": "success",
+          "result": {
+            "response": {
+              "status_code": 200,
+              "headers": {
+                "content_type": [
+                  "text/html; charset=utf-8"
+                ]
+              },
+              "body": "<html><head><title>VIPER</title></head><body><div id=\"root\"></div></body></html>"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "havoc-ws-active-probe-header",
+    "expected_rule_ids": [
+      "havoc_ws_active_probe"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "expected_paths": [
+      "/evidence/0/result"
+    ],
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "c2_havoc_ws",
+          "role": "c2_active_probe",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "status_code": 404,
+            "headers": {
+              "x-ishavocframework": [
+                "true"
+              ]
+            },
+            "confirmation": "havoc_header_observed"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "havoc-ws-active-probe-generic-ws-rejected",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "c2_havoc_ws",
+          "role": "c2_active_probe",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "status_code": 101,
+            "headers": {
+              "upgrade": [
+                "websocket"
+              ]
+            },
+            "confirmation": "generic_websocket"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "metasploit-default-self-signed-leaf",
+    "expected_rule_ids": [
+      "metasploit_default_self_signed_leaf"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "issuer_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "signature": {
+                      "self_signed": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "metasploit-non-self-signed-rejected",
+    "expected_rule_ids": [],
+    "expected_status": "not_matched",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "issuer_dn": "O=Rapid7, CN=MetasploitSelfSignedCA",
+                    "signature": {
+                      "self_signed": false
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "cobalt-strike-corroborated-by-c2-http-wire-probe",
+    "expected_rule_ids": [
+      "cobalt_strike_default_certificate",
+      "cobalt_strike_nanohttpd_wire_corroboration"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "87f2085c32b6a2cc709b365f55873e207a9caa10bffecf2fd16d3cf9d94d390c",
+                    "subject_dn": "CN=Major Cobalt Strike",
+                    "issuer_dn": "CN=Major Cobalt Strike"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "c2_cobalt_http",
+          "role": "c2_active_probe",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "status_code": 404,
+            "content_length": 0,
+            "content_type": "text/plain",
+            "header_order": [
+              "date",
+              "content-type",
+              "content-length"
+            ],
+            "confirmation": "nanohttpd_404_wire_profile"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "sliver-multiplayer-corroborated-by-c2-mtls-probe",
+    "expected_rule_ids": [
+      "sliver_multiplayer_certificate",
+      "sliver_mtls_empty_ca_corroboration"
+    ],
+    "expected_status": "suspected",
+    "expected_coverage": "complete",
+    "data": {
+      "schema_version": 2,
+      "evidence": [
+        {
+          "module": "tls",
+          "status": "success",
+          "result": {
+            "handshake_log": {
+              "client_hello": {
+                "server_name": "sliver.example"
+              },
+              "server_certificates": {
+                "certificate": {
+                  "parsed": {
+                    "fingerprint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "subject_dn": "CN=multiplayer",
+                    "issuer_dn": "CN=operators",
+                    "signature": {
+                      "self_signed": false,
+                      "signature_algorithm": {
+                        "name": "ECDSA-SHA256"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "module": "c2_sliver_mtls",
+          "role": "c2_active_probe",
+          "status": "success",
+          "result": {
+            "active_probe": true,
+            "sni": "sliver.example",
+            "certificate_request": true,
+            "cert_authorities_count": 0,
+            "ja3s": "ec74a5c51106f0419184d0dd08fb05bc",
+            "confirmation": "mtls_empty_ca_request"
+          }
+        }
+      ]
+    }
   }
 ]

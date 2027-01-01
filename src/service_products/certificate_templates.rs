@@ -122,7 +122,7 @@ pub(super) fn candidates(
                 .and_then(Value::as_str)
         }),
     };
-    let mut products = rules.tls_products(leaf, &context);
+    let mut products = rules.tls_products(tls, leaf, &context);
     if let Some(native) = rules.native_rule("sliver_mtls_listener_profile")
         && let Some(mut product) = jarm.and_then(|jarm| sliver_mtls(leaf, &context, jarm))
     {

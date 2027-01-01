@@ -72,6 +72,7 @@ const UPDATE_PRODUCTS: &str = r#"
     ctx._source.product_identification = identification;
     ctx._source.product_rules_stamp = params.stamp;
     ctx._source.jarm = identification.jarm == null ? null : identification.jarm.fingerprint;
+    ctx._source.ja3s = identification.ja3s;
 "#;
 
 fn build_product_backfill_query(job: &Job, stamp: &str) -> Value {
