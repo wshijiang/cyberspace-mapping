@@ -199,6 +199,9 @@ pub struct Candidate {
     pub reasons: Vec<String>,
     pub history_samples: i32,
     pub target_connect_ms: Option<f64>,
+    pub measured_pps_ewma: Option<f64>,
+    pub capacity_tier: String,
+    pub throttled: bool,
     #[serde(skip)]
     feedback: Feedback,
 }
@@ -222,6 +225,11 @@ fn rank(candidates: &mut [Candidate], target: &Geo) {
         .filter_map(|c| c.feedback.elapsed_ms)
         .filter(|n| n.is_finite() && *n > 0.0)
         .reduce(f64::min);
+    let max_pps = candidates
+        .iter()
+        .filter_map(|c| c.measured_pps_ewma)
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .reduce(f64::max);
     for c in candidates.iter_mut() {
         let mut affinity = 0.5;
         c.reasons.clear();
@@ -268,8 +276,24 @@ fn rank(candidates: &mut [Candidate], target: &Geo) {
             quality = 0.5 * quality + 0.5 / (1.0 + ms.max(0.0) / 100.0);
             c.reasons.push("measured_target_quality".into());
         }
+        let throughput = match (c.measured_pps_ewma, max_pps) {
+            (Some(pps), Some(max)) if pps.is_finite() && pps > 0.0 && max > 0.0 => {
+                c.reasons.push(format!("tier_{}", c.capacity_tier));
+                (pps / max).clamp(0.0, 1.0)
+            }
+            _ => 0.5,
+        };
         let route_penalty = (f64::from(c.feedback.route_failures) * 0.25).min(0.75);
-        c.score = (0.45 * affinity + 0.25 * load + 0.30 * quality - route_penalty).clamp(0.0, 1.0);
+        let throttle_penalty = if c.throttled {
+            c.reasons.push("throttled".into());
+            0.40
+        } else {
+            0.0
+        };
+        c.score = (0.35 * affinity + 0.20 * load + 0.20 * quality + 0.25 * throughput
+            - route_penalty
+            - throttle_penalty)
+            .clamp(0.0, 1.0);
         if c.feedback.route_failures > 0 {
             c.reasons.push("recent_route_failure".into());
         }
@@ -280,6 +304,7 @@ fn rank(candidates: &mut [Candidate], target: &Geo) {
     candidates.sort_by(|a, b| {
         a.busy
             .cmp(&b.busy)
+            .then_with(|| a.throttled.cmp(&b.throttled))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.scanner_id.cmp(&b.scanner_id))
     });
@@ -323,6 +348,7 @@ pub async fn candidates<C: GenericClient + Sync>(
     });
     let sql = format!(
         "SELECT s.scanner_id, s.name, CASE WHEN $1='ipv6' THEN host(s.public_ipv6) ELSE host(s.public_ipv4) END AS public_ip, \
+        s.measured_pps_ewma, s.capacity_tier, (s.throttle_until IS NOT NULL AND s.throttle_until > NOW()) AS throttled, \
         EXISTS(SELECT 1 FROM scan_task_execution e WHERE e.assigned_scanner_id=s.scanner_id AND e.execution_status='running') AS busy, \
         (SELECT COUNT(*) FROM scan_task_routing r JOIN scan_task t ON t.id=r.task_id WHERE r.preferred_scanner_id=s.scanner_id \
          AND r.prefer_until>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT AND t.task_status='pending') AS reservations \
@@ -393,6 +419,9 @@ pub async fn candidates<C: GenericClient + Sync>(
                 reasons: Vec::new(),
                 history_samples: 0,
                 target_connect_ms: None,
+                measured_pps_ewma: r.get("measured_pps_ewma"),
+                capacity_tier: r.get("capacity_tier"),
+                throttled: r.get("throttled"),
                 feedback: history.remove(&id).unwrap_or_default(),
                 scanner_id: id,
             }
@@ -555,6 +584,12 @@ pub struct Performance {
     pub connections: Vec<ConnectionSample>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_targets: Vec<ResolvedTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_discovery_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_pps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_packets: Option<u64>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -712,6 +747,37 @@ pub async fn record_outcome(
         connect_ms=CASE WHEN scanner_target_feedback.updated_at<NOW()-$9::BIGINT*INTERVAL '1 hour' THEN EXCLUDED.connect_ms WHEN EXCLUDED.connect_ms IS NULL THEN scanner_target_feedback.connect_ms WHEN scanner_target_feedback.connect_ms IS NULL THEN EXCLUDED.connect_ms ELSE 0.7*scanner_target_feedback.connect_ms+0.3*EXCLUDED.connect_ms END, \
         connect_samples=CASE WHEN scanner_target_feedback.updated_at<NOW()-$9::BIGINT*INTERVAL '1 hour' THEN EXCLUDED.connect_samples ELSE LEAST(scanner_target_feedback.connect_samples+EXCLUDED.connect_samples,1000000) END,updated_at=NOW()",
         &[&scanner,&row.get::<_,i32>("user_id"),&key,&success,&i32::from(route_failure),&elapsed,&connect,&(samples.len() as i32),&max_age]).await?;
+    if !route_failure
+        && let Some(perf) = &performance
+        && let Some(pps) = perf.measured_pps.filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let meaningful_sample = perf.estimated_packets.unwrap_or(0) >= 500_000
+            || perf.port_discovery_ms.unwrap_or(0) >= 1_000;
+        tx.execute(
+            "UPDATE scan_task_execution SET measured_pps = $2 WHERE id = $1",
+            &[&execution, &pps],
+        )
+        .await?;
+        if meaningful_sample {
+            let sharding_cfg = super::sharding::load_config_tx(tx)
+                .await
+                .unwrap_or_default();
+            let high_min = sharding_cfg.high_tier_min_pps;
+            let std_min = sharding_cfg.standard_tier_min_pps;
+            tx.execute(
+                "UPDATE scanner_info SET \
+                 measured_pps_ewma = CASE WHEN measured_pps_ewma IS NULL THEN $2 ELSE 0.7 * measured_pps_ewma + 0.3 * $2 END, \
+                 capacity_tier = CASE \
+                     WHEN throttle_until IS NOT NULL AND throttle_until > NOW() THEN 'throttled' \
+                     WHEN (CASE WHEN measured_pps_ewma IS NULL THEN $2 ELSE 0.7 * measured_pps_ewma + 0.3 * $2 END) >= $3 THEN 'high' \
+                     WHEN (CASE WHEN measured_pps_ewma IS NULL THEN $2 ELSE 0.7 * measured_pps_ewma + 0.3 * $2 END) >= $4 THEN 'standard' \
+                     ELSE 'low' END \
+                 WHERE scanner_id = $1",
+                &[&scanner, &pps, &high_min, &std_min],
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -740,6 +806,9 @@ mod tests {
             reasons: Vec::new(),
             history_samples: 0,
             target_connect_ms: None,
+            measured_pps_ewma: None,
+            capacity_tier: "standard".into(),
+            throttled: false,
             feedback,
         }
     }
@@ -819,6 +888,9 @@ mod tests {
         let p = Performance {
             elapsed_ms: 100,
             resolved_targets: vec![],
+            port_discovery_ms: None,
+            measured_pps: None,
+            estimated_packets: None,
             connections: vec![ConnectionSample {
                 ip: "192.0.2.1".into(),
                 port: 443,

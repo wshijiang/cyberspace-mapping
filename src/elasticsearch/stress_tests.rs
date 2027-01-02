@@ -251,7 +251,7 @@ async fn scan_write_large_data_stress() {
                             },
                         })).unwrap()
                     }).collect();
-                    let upload = ScannerResultUpload { protocol_version:3, scanner_id, task_id, upload_id:Some(upload_id),
+                    let upload = ScannerResultUpload { protocol_version:3, scanner_id, task_id, execution_id:None, upload_id:Some(upload_id),
                         batch_index:Some(batch as u32), is_final:Some(limit==end && !empty_final), observations, results:Vec::new() };
                     let tick = Instant::now();
                     let result = save_scanner_results(&pool,&maxmind,&service,&follow_up,&upload,token,pepper).await;

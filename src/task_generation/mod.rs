@@ -48,6 +48,10 @@ pub struct Policy {
     pub failure_backoff_seconds: i64,
     pub change_refresh_seconds: i64,
     pub max_data_age_days: u32,
+    /// When true, generated tasks use automatic dispatch (shared pool) instead
+    /// of statically pinning each task to the generating scanner.
+    #[serde(default)]
+    pub shared_pool: bool,
 }
 
 impl Default for Policy {
@@ -74,6 +78,7 @@ impl Default for Policy {
             failure_backoff_seconds: 300,
             change_refresh_seconds: 3600,
             max_data_age_days: 240,
+            shared_pool: false,
         }
     }
 }

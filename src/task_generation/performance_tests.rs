@@ -354,6 +354,7 @@ async fn scanner_refill_performance() {
         include_str!("../../source/database/init.sql"),
         include_str!("../../source/database/migrate_scanner_diagnostics.sql"),
         include_str!("../../source/database/migrate_smart_scanning.sql"),
+        include_str!("../../source/database/migrate_distributed_sharding.sql"),
         include_str!("../../source/database/migrate_open_api.sql"),
     ] {
         c.batch_execute(sql).await.unwrap();

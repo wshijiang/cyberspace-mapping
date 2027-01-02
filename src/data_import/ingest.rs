@@ -229,6 +229,7 @@ pub async fn write_es_batch(
             .parse()
             .expect("reserved scanner id is a valid UUID"),
         task_id: link.public_task_id,
+        execution_id: None,
         upload_id: Some(link.upload_id),
         batch_index: Some(batch_index as u32),
         is_final: Some(is_final),

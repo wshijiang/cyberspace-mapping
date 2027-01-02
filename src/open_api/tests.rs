@@ -233,6 +233,11 @@ async fn database() -> (Pool, String) {
     ))
     .await
     .unwrap();
+    c.batch_execute(include_str!(
+        "../../source/database/migrate_distributed_sharding.sql"
+    ))
+    .await
+    .unwrap();
     for _ in 0..2 {
         c.batch_execute(include_str!("../../source/database/migrate_open_api.sql"))
             .await

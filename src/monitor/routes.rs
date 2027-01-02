@@ -448,6 +448,10 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("POST /api/task/create-dns", "创建 DNS 任务"),
     ("POST /api/task/{task_id}/cancel", "提交扫描任务取消"),
     ("POST /api/task/{task_id}/retry", "提交扫描任务重试"),
+    (
+        "POST /api/task/{task_id}/retry-failed-shards",
+        "重跑失败分片",
+    ),
     ("POST /api/totp/bind", "发起双因素认证绑定"),
     ("POST /api/totp/unbind", "提交双因素认证解绑"),
     ("POST /api/totp/verify", "提交双因素认证验证"),

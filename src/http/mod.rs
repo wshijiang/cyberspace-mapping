@@ -272,6 +272,7 @@ fn scanning(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::task::upload_scanner_result_handler);
     cfg.service(handlers::task::get_all_task_handler);
     cfg.service(handlers::task::get_task);
+    cfg.service(handlers::task::retry_failed_shards);
     cfg.service(handlers::task::get_dns_comparison);
     cfg.service(handlers::operations::cancel_task);
     cfg.service(handlers::operations::retry_task);
