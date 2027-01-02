@@ -435,7 +435,8 @@ impl Access {
         if self.legacy_user() {
             return !(*method == Method::POST
                 && (matches!(path, "/api/task/create" | "/api/task/create-dns")
-                    || resource_route(path, "/api/task/", "/retry")));
+                    || resource_route(path, "/api/task/", "/retry")
+                    || resource_route(path, "/api/task/", "/retry-failed-shards")));
         }
         if read
             && matches!(
@@ -511,7 +512,9 @@ impl Access {
             if resource_route(path, "/api/task/", "/cancel") {
                 return self.allows(CancelScan);
             }
-            if resource_route(path, "/api/task/", "/retry") {
+            if resource_route(path, "/api/task/", "/retry")
+                || resource_route(path, "/api/task/", "/retry-failed-shards")
+            {
                 return self.allows(RetryScan);
             }
             return matches!(
@@ -1032,9 +1035,17 @@ mod tests {
         assert!(legacy.allows(Permission::ReadResults));
         assert!(legacy.allows_automatic_scan());
         let retry = format!("/api/task/{}/retry", Uuid::new_v4());
-        for path in ["/api/task/create", "/api/task/create-dns", retry.as_str()] {
+        let retry_shards = format!("/api/task/{}/retry-failed-shards", Uuid::new_v4());
+        let reader_only = self::scoped(USER, vec![Permission::ReadResults]);
+        for path in [
+            "/api/task/create",
+            "/api/task/create-dns",
+            retry.as_str(),
+            retry_shards.as_str(),
+        ] {
             assert!(!legacy.allows_route(&Method::POST, path));
             assert!(scoped.allows_route(&Method::POST, path));
+            assert!(!reader_only.allows_route(&Method::POST, path));
         }
         assert!(scoped.allows_route(&Method::GET, "/api/config/scan"));
         assert!(!scoped.allows_route(&Method::POST, "/api/config/scan"));

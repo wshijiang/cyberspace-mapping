@@ -169,8 +169,25 @@ pub struct ShardChunk {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LazyShardEntryKind {
+    Uniform { block: String, count: u64 },
+    Packed { targets: Vec<String> },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LazyShardEntry {
+    pub cumulative_end: u64,
+    #[serde(flatten)]
+    pub kind: LazyShardEntryKind,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LazyShardPlan {
+    #[serde(default)]
     pub blocks: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<LazyShardEntry>,
     pub target_prefix: u8,
     pub port_chunks: Vec<String>,
     pub port_counts: Vec<u64>,
@@ -304,10 +321,44 @@ pub fn plan_shards(
         };
     }
 
-    // Lazy mode: store compact sorted blocks and expand incrementally by watermark.
-    let total_shards_i32 = i32::try_from(raw_total_shards).unwrap_or(i32::MAX);
+    // Lazy mode: bin-pack adjacent small CIDRs and store cumulative index entries
+    // so incremental expansion runs in O(log M) per shard without tiny shards.
+    let max_port_count = port_counts.iter().copied().max().unwrap_or(1);
+    let entries = build_lazy_entries(
+        &roots,
+        target_prefix,
+        max_port_count,
+        cfg.target_packets_per_shard,
+    );
+    let packed_addr_shards = u128::from(entries.last().map_or(0, |e| e.cumulative_end));
+    let packed_total_shards = packed_addr_shards.saturating_mul(port_chunk_count);
+    if packed_total_shards <= 1 {
+        return ShardPlanOutcome::Single {
+            estimated_packets: total_packets,
+        };
+    }
+    if packed_total_shards <= u128::from(cfg.eager_max_shards) {
+        let shards = build_eager_shards(
+            &roots,
+            target_prefix,
+            &port_chunks,
+            &port_counts,
+            cfg.target_packets_per_shard,
+        );
+        if shards.len() <= 1 {
+            return ShardPlanOutcome::Single {
+                estimated_packets: total_packets,
+            };
+        }
+        return ShardPlanOutcome::Eager {
+            shards,
+            estimated_packets: total_packets,
+        };
+    }
+    let total_shards_i32 = i32::try_from(packed_total_shards).unwrap_or(i32::MAX);
     let mut plan = LazyShardPlan {
-        blocks: roots.iter().map(ToString::to_string).collect(),
+        blocks: Vec::new(),
+        entries,
         target_prefix,
         port_chunks,
         port_counts,
@@ -326,21 +377,104 @@ pub fn plan_shards(
     }
 }
 
+fn build_lazy_entries(
+    roots: &[IpNet],
+    target_prefix: u8,
+    max_port_count: u64,
+    target_packets: u64,
+) -> Vec<LazyShardEntry> {
+    let mut entries = Vec::new();
+    let mut cumulative: u64 = 0;
+    let mut packed_targets: Vec<String> = Vec::new();
+    let mut packed_packets: u128 = 0;
+
+    let flush_packed = |entries: &mut Vec<LazyShardEntry>,
+                        cumulative: &mut u64,
+                        packed_targets: &mut Vec<String>,
+                        packed_packets: &mut u128| {
+        if !packed_targets.is_empty() {
+            *cumulative = cumulative.saturating_add(1);
+            entries.push(LazyShardEntry {
+                cumulative_end: *cumulative,
+                kind: LazyShardEntryKind::Packed {
+                    targets: std::mem::take(packed_targets),
+                },
+            });
+            *packed_packets = 0;
+        }
+    };
+
+    for net in roots {
+        if net.prefix_len() < target_prefix {
+            flush_packed(
+                &mut entries,
+                &mut cumulative,
+                &mut packed_targets,
+                &mut packed_packets,
+            );
+            let count = u64::try_from(subnet_count(*net, target_prefix)).unwrap_or(u64::MAX);
+            cumulative = cumulative.saturating_add(count);
+            entries.push(LazyShardEntry {
+                cumulative_end: cumulative,
+                kind: LazyShardEntryKind::Uniform {
+                    block: net.to_string(),
+                    count,
+                },
+            });
+        } else {
+            let net_packets = network_size(*net).saturating_mul(u128::from(max_port_count));
+            let would_overflow = !packed_targets.is_empty()
+                && (packed_targets.len() >= MAX_CIDRS_PER_PACKED_SHARD
+                    || packed_packets.saturating_add(net_packets) > u128::from(target_packets));
+            if would_overflow {
+                flush_packed(
+                    &mut entries,
+                    &mut cumulative,
+                    &mut packed_targets,
+                    &mut packed_packets,
+                );
+            }
+            packed_targets.push(net.to_string());
+            packed_packets = packed_packets.saturating_add(net_packets);
+        }
+    }
+    flush_packed(
+        &mut entries,
+        &mut cumulative,
+        &mut packed_targets,
+        &mut packed_packets,
+    );
+    entries
+}
+
 impl LazyShardPlan {
+    fn ensure_entries(&mut self) {
+        if !self.entries.is_empty() || self.blocks.is_empty() {
+            return;
+        }
+        let mut cumulative: u64 = 0;
+        for block in &self.blocks {
+            if let Ok(net) = block.parse::<IpNet>() {
+                let count =
+                    u64::try_from(subnet_count(net, self.target_prefix)).unwrap_or(u64::MAX);
+                cumulative = cumulative.saturating_add(count);
+                self.entries.push(LazyShardEntry {
+                    cumulative_end: cumulative,
+                    kind: LazyShardEntryKind::Uniform {
+                        block: block.clone(),
+                        count,
+                    },
+                });
+            }
+        }
+    }
+
     pub fn expand_next(&mut self, count: usize) -> Vec<ShardChunk> {
-        let parsed_blocks: Vec<IpNet> = self
-            .blocks
-            .iter()
-            .filter_map(|s| s.parse::<IpNet>().ok())
-            .collect();
-        if parsed_blocks.is_empty() || self.port_chunks.is_empty() {
+        self.ensure_entries();
+        if self.entries.is_empty() || self.port_chunks.is_empty() {
             return Vec::new();
         }
-        let port_chunk_count = self.port_chunks.len() as u128;
-        let block_counts: Vec<u128> = parsed_blocks
-            .iter()
-            .map(|net| subnet_count(*net, self.target_prefix))
-            .collect();
+        let port_chunk_count = self.port_chunks.len() as u64;
 
         let mut out = Vec::with_capacity(count.min(256));
         for _ in 0..count {
@@ -348,22 +482,50 @@ impl LazyShardPlan {
                 break;
             }
             let shard_idx = self.next_shard_index;
-            let addr_idx = (shard_idx as u128) / port_chunk_count;
-            let port_idx = ((shard_idx as u128) % port_chunk_count) as usize;
-            let Some(net) = nth_subnet(&parsed_blocks, &block_counts, self.target_prefix, addr_idx)
-            else {
+            let addr_idx = (shard_idx as u64) / port_chunk_count;
+            let port_idx = ((shard_idx as u64) % port_chunk_count) as usize;
+            let entry_pos = self
+                .entries
+                .partition_point(|entry| entry.cumulative_end <= addr_idx);
+            let Some(entry) = self.entries.get(entry_pos) else {
                 self.total_shards = shard_idx;
                 break;
             };
+            let prev_end = if entry_pos == 0 {
+                0
+            } else {
+                self.entries[entry_pos - 1].cumulative_end
+            };
+            let offset = addr_idx.saturating_sub(prev_end);
+            let (targets, total_ips): (Vec<String>, u128) = match &entry.kind {
+                LazyShardEntryKind::Uniform { block, .. } => {
+                    let Some(root) = block.parse::<IpNet>().ok() else {
+                        self.total_shards = shard_idx;
+                        break;
+                    };
+                    let Some(net) = offset_subnet(root, self.target_prefix, u128::from(offset))
+                    else {
+                        self.total_shards = shard_idx;
+                        break;
+                    };
+                    (vec![net.to_string()], network_size(net))
+                }
+                LazyShardEntryKind::Packed { targets } => {
+                    let ips = targets.iter().fold(0u128, |acc, t| {
+                        t.parse::<IpNet>()
+                            .map_or(acc, |net| acc.saturating_add(network_size(net)))
+                    });
+                    (targets.clone(), ips)
+                }
+            };
             let port_override = (!self.port_chunks[port_idx].is_empty())
                 .then(|| self.port_chunks[port_idx].clone());
-            let packets = i64::try_from(
-                network_size(net).saturating_mul(u128::from(self.port_counts[port_idx])),
-            )
-            .unwrap_or(i64::MAX);
+            let packets =
+                i64::try_from(total_ips.saturating_mul(u128::from(self.port_counts[port_idx])))
+                    .unwrap_or(i64::MAX);
             out.push(ShardChunk {
                 index: shard_idx,
-                targets: vec![net.to_string()],
+                targets,
                 ports: port_override,
                 estimated_packets: packets,
             });
@@ -581,21 +743,6 @@ fn offset_subnet(net: IpNet, target_prefix: u8, offset_index: u128) -> Option<Ip
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6).checked_add(delta)?)),
     };
     IpNet::new(addr, prefix).ok()
-}
-
-fn nth_subnet(
-    blocks: &[IpNet],
-    counts: &[u128],
-    target_prefix: u8,
-    mut index: u128,
-) -> Option<IpNet> {
-    for (net, &count) in blocks.iter().zip(counts.iter()) {
-        if index < count {
-            return offset_subnet(*net, target_prefix, index);
-        }
-        index -= count;
-    }
-    None
 }
 
 fn floor_log2_u64(v: u64) -> u32 {
@@ -819,5 +966,41 @@ mod tests {
             }
         }
         assert_eq!(covered.len(), 65535);
+    }
+
+    #[test]
+    fn lazy_plan_bin_packs_fragmented_small_cidrs_with_indexed_lookup() {
+        let cfg = ShardingConfig {
+            target_packets_per_shard: 1_000_000,
+            min_packets_to_shard: 500_000,
+            eager_max_shards: 4,
+            lazy_pending_high_watermark: 3,
+            ipv4_min_prefix: 16,
+            ipv4_max_prefix: 24,
+            ..Default::default()
+        };
+        // 30 x /24 (256 IPs * 1000 ports = 256k packets each) -> 3 per packed shard -> 10 shards (> eager_max_shards=4 -> Lazy)
+        let nets: Vec<IpNet> = (0..30)
+            .map(|i| format!("198.18.{i}.0/24").parse().unwrap())
+            .collect();
+        let ShardPlanOutcome::Lazy {
+            mut plan,
+            initial_shards,
+            ..
+        } = plan_shards(&nets, "1-1000", &cfg)
+        else {
+            panic!("expected lazy packed sharding");
+        };
+        assert_eq!(plan.total_shards, 10);
+        assert_eq!(initial_shards.len(), 3);
+        let mut all = initial_shards;
+        while plan.next_shard_index < plan.total_shards {
+            let more = plan.expand_next(4);
+            assert!(!more.is_empty());
+            all.extend(more);
+        }
+        assert_eq!(all.len(), 10);
+        let total_cidrs: usize = all.iter().map(|s| s.targets.len()).sum();
+        assert_eq!(total_cidrs, 30);
     }
 }

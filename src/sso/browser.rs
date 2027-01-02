@@ -73,12 +73,24 @@ fn valid_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+const REAUTH_CTX_COOKIE: &str = "oidc_reauth_ctx";
+
 fn cookie_name(state: &str) -> String {
     format!("{COOKIE_PREFIX}{}", &state[..16])
 }
 
 fn transaction_cookie(state: &str, proof: String, age: i64) -> Cookie<'static> {
     Cookie::build(cookie_name(state), proof)
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .path(CALLBACK_PATH)
+        .max_age(Duration::seconds(age))
+        .finish()
+}
+
+fn reauth_ctx_cookie(reauth_id: String, age: i64) -> Cookie<'static> {
+    Cookie::build(REAUTH_CTX_COOKIE, reauth_id)
         .secure(true)
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -483,6 +495,7 @@ async fn reauth_start(
         Ok((url, reauth_id, cookie)) => HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "no-store"))
             .cookie(cookie)
+            .cookie(reauth_ctx_cookie(reauth_id.clone(), 300))
             .json(json!({"data":{"url":url,"reauth_id":reauth_id}})),
         Err(error) => crate::open_api::response(&req, Err(error)),
     }
@@ -623,6 +636,12 @@ async fn callback(
 ) -> HttpResponse {
     let state = query.state.as_deref().filter(|value| valid_token(value));
     let expired = state.map(|state| transaction_cookie(state, String::new(), 0));
+    let reauth_ctx = req
+        .cookie(REAUTH_CTX_COOKIE)
+        .map(|cookie| cookie.value().to_owned());
+    let expired_reauth_ctx = reauth_ctx
+        .as_ref()
+        .map(|_| reauth_ctx_cookie(String::new(), 0));
     let context = AuditContext::from_request(&req);
     let mut local_return = None;
     let mut reauth_error_prefix: Option<(String, String)> = None;
@@ -719,6 +738,9 @@ async fn callback(
             if let Some(cookie) = expired {
                 response.cookie(cookie);
             }
+            if let Some(cookie) = expired_reauth_ctx {
+                response.cookie(cookie);
+            }
             if let Some(session) = session {
                 let (session, csrf) = crate::handlers::user::session_cookies(
                     &req,
@@ -734,14 +756,32 @@ async fn callback(
             let mut event = AuditEvent::anonymous("authentication", "auth.oidc", "denied");
             event.reason_code = Some(error.code.to_owned());
             audit::write_standalone(&pool, &context, &event).await;
+            let finish_redirect = |location: &str| {
+                let mut response = redirect_builder(location);
+                if let Some(cookie) = expired {
+                    response.cookie(cookie);
+                }
+                if let Some(cookie) = expired_reauth_ctx {
+                    response.cookie(cookie);
+                }
+                response.finish()
+            };
             if let Some((origin, id)) = reauth_error_prefix {
-                return redirect(
-                    &format!(
-                        "{origin}{REAUTH_COMPLETE_PATH}?status=error&code={}&id={id}",
-                        error.code
-                    ),
-                    expired,
-                );
+                return finish_redirect(&format!(
+                    "{origin}{REAUTH_COMPLETE_PATH}?status=error&code={}&id={id}",
+                    error.code
+                ));
+            }
+            if let Some(ctx_id) = reauth_ctx {
+                let id_param = if valid_token(&ctx_id) {
+                    format!("&id={ctx_id}")
+                } else {
+                    String::new()
+                };
+                return finish_redirect(&provider.completion_url(&format!(
+                    "{REAUTH_COMPLETE_PATH}?status=error&code={}{id_param}",
+                    error.code
+                )));
             }
             let path = local_return.unwrap_or(match error.code {
                 "oidc_invitation_invalid" => "/login?oidc=invitation_invalid",
@@ -750,7 +790,7 @@ async fn callback(
                 "oidc_account_conflict" => "/login?oidc=account_conflict",
                 _ => "/login?oidc=failed",
             });
-            redirect(&provider.completion_url(path), expired)
+            finish_redirect(&provider.completion_url(path))
         }
     }
 }

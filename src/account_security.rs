@@ -168,10 +168,10 @@ impl VerificationMethods {
         smtp_ready: bool,
         sso_reauth_ready: bool,
     ) -> Self {
-        let password = !sso_only;
         let totp =
             !(sso_only && purpose == Some(Purpose::TotpBinding)) && enable_2fa && has_totp_secret;
         let email = smtp_ready && has_email;
+        let password = !sso_only && (sso_session || (!totp && !email));
         let sso = sso_session && sso_reauth_ready;
         let ordered = if sso_session {
             [
@@ -1374,11 +1374,22 @@ mod tests {
         assert!(local_no_smtp.password && !local_no_smtp.email);
         assert_eq!(local_no_smtp.default_method, Some("password"));
 
-        // Local password + 2FA prefers totp and keeps password as fallback.
+        // Local password + 2FA enforces TOTP/email step-up without password downgrade.
         let local_2fa =
             VerificationMethods::compute(false, false, None, true, true, true, true, false);
-        assert!(local_2fa.password && local_2fa.totp && local_2fa.email && !local_2fa.sso);
+        assert!(!local_2fa.password && local_2fa.totp && local_2fa.email && !local_2fa.sso);
         assert_eq!(local_2fa.default_method, Some("totp"));
+
+        // Local password + verified email (with SMTP) without 2FA uses email without password downgrade.
+        let local_email_only =
+            VerificationMethods::compute(false, false, None, false, false, true, true, false);
+        assert!(
+            !local_email_only.password
+                && !local_email_only.totp
+                && local_email_only.email
+                && !local_email_only.sso
+        );
+        assert_eq!(local_email_only.default_method, Some("email"));
 
         // SSO-only account without 2FA and without email uses SSO re-authentication.
         let sso_bare = VerificationMethods::compute(

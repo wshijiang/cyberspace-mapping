@@ -3592,6 +3592,7 @@ async fn recovery_failure_reports_are_idempotent_and_stop_after_three_failures()
             scanner,
             None,
             None,
+            None,
             Some(crate::scan_control::dispatch::RecoveryFailureReport {
                 task_id: task,
                 count,
@@ -3609,6 +3610,7 @@ async fn recovery_failure_reports_are_idempotent_and_stop_after_three_failures()
     let outcome = crate::scan_control::dispatch::recover_scanner_task_with_failure(
         &pool,
         scanner,
+        None,
         None,
         None,
         Some(crate::scan_control::dispatch::RecoveryFailureReport {

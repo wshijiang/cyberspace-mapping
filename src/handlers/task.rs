@@ -21,7 +21,7 @@ use crate::{
     scan_control::creation::CreateTask, scan_control::creation::STask,
     scan_control::creation::build_scan_plan, scan_control::dispatch::ApplyTaskError,
     scan_control::dispatch::ApplyTaskQuery, scan_control::dispatch::CurrentTaskQuery,
-    scan_control::dispatch::apply_task, scan_control::dispatch::validate_scanner_credentials,
+    scan_control::dispatch::validate_scanner_credentials,
     scan_control::query::ReceiveTaskItemQueryInfo, scan_control::query::TaskItemJson,
     scan_control::query::TaskListFilters, scan_control::query::get_filtered_task_page,
     scan_control::target::TargetIP,
@@ -372,7 +372,6 @@ pub struct ScannerSystemInfo {
 
 #[derive(Deserialize)]
 pub struct ScannerLiveProgress {
-    #[allow(dead_code)]
     #[serde(default)]
     stage: String,
     #[serde(default)]
@@ -813,18 +812,35 @@ fn should_load_vulnerabilities(task_kind: &str, scan_profile: &str, result_count
         && result_count > 0
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_execution_results_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     filter_field: &str,
     filter_value: &str,
+    excluded_execution_ids: &[String],
+    include_execution_tiebreaker: bool,
     after: Option<Value>,
     page_size: i64,
     allow_web: bool,
     allow_service: bool,
 ) -> Result<(Vec<TaskResultIp>, Option<Value>), String> {
     let mut results: Vec<TaskResultIp> = Vec::new();
-    let mut body = json!({"size": page_size, "query":{"term":{filter_field: filter_value}},
-        "sort":[{"ip":"asc"},{"port":"asc"},{"protocol":"asc"}]});
+    let query = if excluded_execution_ids.is_empty() {
+        json!({"term": {filter_field: filter_value}})
+    } else {
+        json!({
+            "bool": {
+                "filter": [{"term": {filter_field: filter_value}}],
+                "must_not": [{"terms": {"execution_id": excluded_execution_ids}}]
+            }
+        })
+    };
+    let sort = if include_execution_tiebreaker {
+        json!([{"ip":"asc"},{"port":"asc"},{"protocol":"asc"},{"execution_id":"asc"}])
+    } else {
+        json!([{"ip":"asc"},{"port":"asc"},{"protocol":"asc"}])
+    };
+    let mut body = json!({"size": page_size, "query": query, "sort": sort});
     if let Some(after) = after {
         body["search_after"] = after;
     }
@@ -943,9 +959,16 @@ async fn load_vulnerabilities_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
     filter_field: &str,
     filter_value: &str,
+    excluded_execution_ids: &[String],
+    include_execution_tiebreaker: bool,
     after: Option<Value>,
 ) -> Result<(Vec<Value>, i64, Option<Value>), String> {
-    let mut body = vulnerability_search_body_for(filter_field, filter_value);
+    let mut body = vulnerability_search_body_for(
+        filter_field,
+        filter_value,
+        excluded_execution_ids,
+        include_execution_tiebreaker,
+    );
     body["size"] = json!(20);
     if let Some(after) = after {
         body["search_after"] = after;
@@ -976,21 +999,41 @@ async fn load_vulnerabilities_from_elasticsearch(
 
 #[cfg(test)]
 fn vulnerability_search_body(execution_id: &str) -> Value {
-    vulnerability_search_body_for("execution_id", execution_id)
+    vulnerability_search_body_for("execution_id", execution_id, &[], false)
 }
 
-fn vulnerability_search_body_for(filter_field: &str, filter_value: &str) -> Value {
+fn vulnerability_search_body_for(
+    filter_field: &str,
+    filter_value: &str,
+    excluded_execution_ids: &[String],
+    include_execution_tiebreaker: bool,
+) -> Value {
+    let mut bool_query = json!({
+        "filter": [
+            {"term": {filter_field: filter_value}},
+            {"term": {"kind": "vulnerability"}}
+        ]
+    });
+    if !excluded_execution_ids.is_empty() {
+        bool_query["must_not"] = json!([{"terms": {"execution_id": excluded_execution_ids}}]);
+    }
+    let sort = if include_execution_tiebreaker {
+        json!([
+            {"observed_at": {"order": "desc", "format": "epoch_millis"}},
+            {"observation_key": "asc"},
+            {"execution_id": "asc"}
+        ])
+    } else {
+        json!([
+            {"observed_at": {"order": "desc", "format": "epoch_millis"}},
+            {"observation_key": "asc"}
+        ])
+    };
     json!({
         "size": 500,
         "track_total_hits": true,
-        "query": {"bool": {"filter": [
-            {"term": {filter_field: filter_value}},
-            {"term": {"kind": "vulnerability"}}
-        ]}},
-        "sort": [
-            {"observed_at": {"order": "desc", "format": "epoch_millis"}},
-            {"observation_key": "asc"}
-        ]
+        "query": {"bool": bool_query},
+        "sort": sort
     })
 }
 
@@ -1051,12 +1094,14 @@ fn scanner_heartbeat_database_failure(error: &(dyn std::error::Error + 'static))
 }
 
 #[post("/api/scanner/heartbeat")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn scanner_heartbeat_handler(
     req: HttpRequest,
     pool: web::Data<Pool>,
     security: web::Data<SecurityConfig>,
     latency_history: web::Data<ScannerLatencyHistory>,
     maintenance: web::Data<SystemMaintenanceState>,
+    runtime_settings: Option<web::Data<crate::runtime_config::RuntimeSettings>>,
     heartbeat: web::Json<ScannerHeartbeat>,
     diagnostics: Option<web::Data<std::sync::Arc<crate::scanner_diagnostics::Diagnostics>>>,
 ) -> impl Responder {
@@ -1259,6 +1304,10 @@ pub(crate) async fn scanner_heartbeat_handler(
         .system
         .mem_usage_pct
         .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+    let sharding_cfg = match runtime_settings.as_ref() {
+        Some(rs) => rs.scan_sharding.get().await.value,
+        None => crate::scan_control::sharding::ShardingConfig::default(),
+    };
     let configured_rate = heartbeat.configured_rate.filter(|&v| v > 0);
     let active_pps = heartbeat
         .scan_progress
@@ -1302,7 +1351,7 @@ pub(crate) async fn scanner_heartbeat_handler(
              configured_rate = COALESCE($35, configured_rate), \
              active_pps = CASE WHEN $7 = 'scanning' THEN COALESCE($36, active_pps) ELSE NULL END, \
              capacity_tier = CASE WHEN capacity_tier = 'throttled' AND (throttle_until IS NULL OR throttle_until <= NOW()) \
-                 THEN CASE WHEN measured_pps_ewma >= 80000 THEN 'high' WHEN measured_pps_ewma IS NULL OR measured_pps_ewma >= 15000 THEN 'standard' ELSE 'low' END \
+                 THEN CASE WHEN measured_pps_ewma >= $37 THEN 'high' WHEN measured_pps_ewma IS NULL OR measured_pps_ewma >= $38 THEN 'standard' ELSE 'low' END \
                  ELSE capacity_tier END \
              WHERE scanner_id = $22 AND runtime_token_hash = $23 AND is_enable = TRUE \
              RETURNING id, measured_pps_ewma;",
@@ -1343,6 +1392,8 @@ pub(crate) async fn scanner_heartbeat_handler(
                 &mem_usage_pct,
                 &configured_rate,
                 &active_pps,
+                &sharding_cfg.high_tier_min_pps,
+                &sharding_cfg.standard_tier_min_pps,
             ],
         )
         .await;
@@ -1496,14 +1547,16 @@ pub(crate) async fn scanner_heartbeat_handler(
             let exec_kind: String = renewed.get("execution_kind");
             let maintenance_hold: bool = renewed.get("maintenance_hold");
 
-            // Slow-node shedding / shard rebalance check for running shard executions.
+            // Slow-node shedding / shard rebalance check for running shard executions
+            // during active masscan port discovery (never during --wait tail, zgrab2, or nuclei).
             if !is_cancel_requested
                 && !maintenance_hold
                 && exec_kind == "shard"
-                && let Some(pps) = active_pps
-                && let Ok(sharding_cfg) =
-                    crate::scan_control::sharding::load_config(&transaction).await
                 && sharding_cfg.rebalance_enabled
+                && let Some(progress) = heartbeat.scan_progress.as_ref()
+                && progress.stage == "port_discovery"
+                && progress.done_pct < 98.0
+                && let Some(pps) = active_pps
             {
                 let start_ms = renewed
                     .get::<_, Option<i64>>("task_start_time")
@@ -2292,6 +2345,7 @@ async fn get_task(
         "summary": {"ip_count": row.get::<_, i64>("ip_count"), "port_count": row.get::<_, i64>("port_count"), "result_count": row.get::<_, i64>("result_count")}
     })).collect();
     let (page, page_size, _) = task_result_pagination(query.page, query.page_size);
+    let expected_endpoint_after_len = if merged_shard_view { 4 } else { 3 };
     let after = match query
         .after
         .as_deref()
@@ -2299,9 +2353,10 @@ async fn get_task(
         .transpose()
     {
         Ok(value)
-            if value
-                .as_ref()
-                .is_none_or(|v| v.as_array().is_some_and(|a| a.len() == 3)) =>
+            if value.as_ref().is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|a| a.len() == expected_endpoint_after_len)
+            }) =>
         {
             value
         }
@@ -2327,6 +2382,20 @@ async fn get_task(
     let generation_metadata = task.get::<_, Option<Value>>("generation_metadata");
     let stored_scan_profile = task.get::<_, String>("scan_profile");
 
+    let superseded_execution_ids: Vec<String> = if merged_shard_view {
+        connection
+            .query(
+                "SELECT execution_id FROM scan_task_execution \
+                 WHERE task_id = $1 AND execution_status = 'superseded';",
+                &[&task_pk],
+            )
+            .await
+            .map(|rows| rows.into_iter().map(|r| r.get("execution_id")).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     // Load detailed execution lifecycle timestamps for the task detail timeline.
     // All lookups use primary/foreign key indexes and degrade gracefully on error.
     let routing_updated_at: Option<i64> = connection
@@ -2340,106 +2409,211 @@ async fn get_task(
         .flatten()
         .and_then(|row| row.get("ts"));
 
-    let upload_timeline = connection
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS batch_count, \
-             COALESCE(SUM(observation_count), 0)::BIGINT AS observation_count, \
-             (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::BIGINT AS first_batch_at, \
-             (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::BIGINT AS last_batch_at, \
-             COALESCE(BOOL_OR(is_final), FALSE) AS has_final_batch, \
-             MAX(protocol_version)::INT AS protocol_version, \
-             COUNT(*) FILTER (WHERE last_write_error IS NOT NULL)::BIGINT AS failed_batches \
-             FROM scan_result_batch WHERE execution_id = $1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .map(|row| {
-            json!({
-                "batch_count": row.get::<_, i64>("batch_count"),
-                "observation_count": row.get::<_, i64>("observation_count"),
-                "first_batch_at": row.get::<_, Option<i64>>("first_batch_at"),
-                "last_batch_at": row.get::<_, Option<i64>>("last_batch_at"),
-                "has_final_batch": row.get::<_, bool>("has_final_batch"),
-                "protocol_version": row.get::<_, Option<i32>>("protocol_version"),
-                "failed_batches": row.get::<_, i64>("failed_batches"),
-            })
-        });
+    let upload_timeline = if merged_shard_view {
+        connection
+            .query_one(
+                "SELECT COUNT(*)::BIGINT AS batch_count, \
+                 COALESCE(SUM(b.observation_count), 0)::BIGINT AS observation_count, \
+                 (EXTRACT(EPOCH FROM MIN(b.created_at)) * 1000)::BIGINT AS first_batch_at, \
+                 (EXTRACT(EPOCH FROM MAX(b.created_at)) * 1000)::BIGINT AS last_batch_at, \
+                 COALESCE(BOOL_OR(b.is_final), FALSE) AS has_final_batch, \
+                 MAX(b.protocol_version)::INT AS protocol_version, \
+                 COUNT(*) FILTER (WHERE b.last_write_error IS NOT NULL)::BIGINT AS failed_batches \
+                 FROM scan_result_batch b \
+                 JOIN scan_task_execution e ON e.id = b.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded';",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_one(
+                "SELECT COUNT(*)::BIGINT AS batch_count, \
+                 COALESCE(SUM(observation_count), 0)::BIGINT AS observation_count, \
+                 (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::BIGINT AS first_batch_at, \
+                 (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::BIGINT AS last_batch_at, \
+                 COALESCE(BOOL_OR(is_final), FALSE) AS has_final_batch, \
+                 MAX(protocol_version)::INT AS protocol_version, \
+                 COUNT(*) FILTER (WHERE last_write_error IS NOT NULL)::BIGINT AS failed_batches \
+                 FROM scan_result_batch WHERE execution_id = $1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .map(|row| {
+        json!({
+            "batch_count": row.get::<_, i64>("batch_count"),
+            "observation_count": row.get::<_, i64>("observation_count"),
+            "first_batch_at": row.get::<_, Option<i64>>("first_batch_at"),
+            "last_batch_at": row.get::<_, Option<i64>>("last_batch_at"),
+            "has_final_batch": row.get::<_, bool>("has_final_batch"),
+            "protocol_version": row.get::<_, Option<i32>>("protocol_version"),
+            "failed_batches": row.get::<_, i64>("failed_batches"),
+        })
+    });
 
-    let projection_timeline = connection
-        .query_opt(
-            "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS created_at, \
-             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
-             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
-             phase, processed_endpoints, attempts, last_error \
-             FROM scan_projection_outbox WHERE execution_id = $1 LIMIT 1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|row| {
-            json!({
-                "created_at": row.get::<_, Option<i64>>("created_at"),
-                "processed_at": row.get::<_, Option<i64>>("processed_at"),
-                "updated_at": row.get::<_, Option<i64>>("updated_at"),
-                "phase": row.get::<_, String>("phase"),
-                "processed_endpoints": row.get::<_, i64>("processed_endpoints"),
-                "attempts": row.get::<_, i32>("attempts"),
-                "last_error": row.get::<_, Option<String>>("last_error"),
-            })
-        });
+    let projection_timeline = if merged_shard_view {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM MIN(p.created_at)) * 1000)::BIGINT AS created_at, \
+                 CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(p.processed_at) THEN (EXTRACT(EPOCH FROM MAX(p.processed_at)) * 1000)::BIGINT ELSE NULL END AS processed_at, \
+                 (EXTRACT(EPOCH FROM MAX(p.updated_at)) * 1000)::BIGINT AS updated_at, \
+                 CASE WHEN COUNT(*) = 0 THEN NULL WHEN COUNT(*) = COUNT(p.processed_at) THEN 'completed' ELSE 'running' END AS phase, \
+                 COALESCE(SUM(p.processed_endpoints), 0)::BIGINT AS processed_endpoints, \
+                 COALESCE(MAX(p.attempts), 0)::INT AS attempts, \
+                 MAX(p.last_error) AS last_error \
+                 FROM scan_projection_outbox p \
+                 JOIN scan_task_execution e ON e.id = p.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded' \
+                 HAVING COUNT(*) > 0;",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS created_at, \
+                 (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+                 (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+                 phase, processed_endpoints, attempts, last_error \
+                 FROM scan_projection_outbox WHERE execution_id = $1 LIMIT 1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .flatten()
+    .map(|row| {
+        json!({
+            "created_at": row.get::<_, Option<i64>>("created_at"),
+            "processed_at": row.get::<_, Option<i64>>("processed_at"),
+            "updated_at": row.get::<_, Option<i64>>("updated_at"),
+            "phase": row.get::<_, Option<String>>("phase").unwrap_or_default(),
+            "processed_endpoints": row.get::<_, i64>("processed_endpoints"),
+            "attempts": row.get::<_, i32>("attempts"),
+            "last_error": row.get::<_, Option<String>>("last_error"),
+        })
+    });
 
-    let os_detection_timeline = connection
-        .query_opt(
-            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
-             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
-             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
-             attempts, last_error \
-             FROM os_detection_outbox WHERE execution_id = $1 \
-             ORDER BY ruleset_revision DESC LIMIT 1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|row| {
-            json!({
-                "available_at": row.get::<_, Option<i64>>("available_at"),
-                "processed_at": row.get::<_, Option<i64>>("processed_at"),
-                "updated_at": row.get::<_, Option<i64>>("updated_at"),
-                "attempts": row.get::<_, i32>("attempts"),
-                "last_error": row.get::<_, Option<String>>("last_error"),
-            })
-        });
+    let os_detection_timeline = if merged_shard_view {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM MIN(o.available_at)) * 1000)::BIGINT AS available_at, \
+                 CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(o.processed_at) THEN (EXTRACT(EPOCH FROM MAX(o.processed_at)) * 1000)::BIGINT ELSE NULL END AS processed_at, \
+                 (EXTRACT(EPOCH FROM MAX(o.updated_at)) * 1000)::BIGINT AS updated_at, \
+                 COALESCE(MAX(o.attempts), 0)::INT AS attempts, \
+                 MAX(o.last_error) AS last_error \
+                 FROM os_detection_outbox o \
+                 JOIN scan_task_execution e ON e.id = o.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded' \
+                 HAVING COUNT(*) > 0;",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+                 (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+                 (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+                 attempts, last_error \
+                 FROM os_detection_outbox WHERE execution_id = $1 \
+                 ORDER BY ruleset_revision DESC LIMIT 1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .flatten()
+    .map(|row| {
+        json!({
+            "available_at": row.get::<_, Option<i64>>("available_at"),
+            "processed_at": row.get::<_, Option<i64>>("processed_at"),
+            "updated_at": row.get::<_, Option<i64>>("updated_at"),
+            "attempts": row.get::<_, i32>("attempts"),
+            "last_error": row.get::<_, Option<String>>("last_error"),
+        })
+    });
 
-    let web_detection_timeline = connection
-        .query_opt(
-            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
-             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
-             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
-             attempts, last_error \
-             FROM web_detection_outbox WHERE execution_id = $1 \
-             ORDER BY ruleset_revision DESC LIMIT 1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|row| {
-            json!({
-                "available_at": row.get::<_, Option<i64>>("available_at"),
-                "processed_at": row.get::<_, Option<i64>>("processed_at"),
-                "updated_at": row.get::<_, Option<i64>>("updated_at"),
-                "attempts": row.get::<_, i32>("attempts"),
-                "last_error": row.get::<_, Option<String>>("last_error"),
-            })
-        });
+    let web_detection_timeline = if merged_shard_view {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM MIN(w.available_at)) * 1000)::BIGINT AS available_at, \
+                 CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(w.processed_at) THEN (EXTRACT(EPOCH FROM MAX(w.processed_at)) * 1000)::BIGINT ELSE NULL END AS processed_at, \
+                 (EXTRACT(EPOCH FROM MAX(w.updated_at)) * 1000)::BIGINT AS updated_at, \
+                 COALESCE(MAX(w.attempts), 0)::INT AS attempts, \
+                 MAX(w.last_error) AS last_error \
+                 FROM web_detection_outbox w \
+                 JOIN scan_task_execution e ON e.id = w.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded' \
+                 HAVING COUNT(*) > 0;",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+                 (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+                 (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+                 attempts, last_error \
+                 FROM web_detection_outbox WHERE execution_id = $1 \
+                 ORDER BY ruleset_revision DESC LIMIT 1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .flatten()
+    .map(|row| {
+        json!({
+            "available_at": row.get::<_, Option<i64>>("available_at"),
+            "processed_at": row.get::<_, Option<i64>>("processed_at"),
+            "updated_at": row.get::<_, Option<i64>>("updated_at"),
+            "attempts": row.get::<_, i32>("attempts"),
+            "last_error": row.get::<_, Option<String>>("last_error"),
+        })
+    });
+
+    let aggregated_projection_status = if merged_shard_view {
+        let statuses: Vec<&str> = execution_rows
+            .iter()
+            .map(|row| row.get::<_, &str>("projection_status"))
+            .collect();
+        if statuses.iter().all(|&s| s == "not_applicable") {
+            "not_applicable".to_owned()
+        } else if statuses.contains(&"retrying") {
+            "retrying".to_owned()
+        } else if statuses.contains(&"running") {
+            "running".to_owned()
+        } else if statuses.contains(&"pending") {
+            "pending".to_owned()
+        } else if !statuses.is_empty()
+            && statuses.iter().all(|&s| s == "ready")
+            && completed_shards >= i64::from(shard_total)
+        {
+            "ready".to_owned()
+        } else if statuses.contains(&"ready") {
+            "running".to_owned()
+        } else {
+            "not_started".to_owned()
+        }
+    } else {
+        selected_execution.get::<_, String>("projection_status")
+    };
+    let merged_maintenance_hold = execution_rows
+        .iter()
+        .any(|row| row.get::<_, bool>("maintenance_hold"));
+    let merged_maintenance_hold_until = execution_rows
+        .iter()
+        .filter_map(|row| row.get::<_, Option<i64>>("maintenance_hold_until_ms"))
+        .max();
 
     let execution_timeline = json!({
         "routing_updated_at": routing_updated_at,
-        "maintenance_hold": selected_execution.get::<_, bool>("maintenance_hold"),
-        "maintenance_hold_until": selected_execution.get::<_, Option<i64>>("maintenance_hold_until_ms"),
+        "maintenance_hold": if merged_shard_view { merged_maintenance_hold } else { selected_execution.get::<_, bool>("maintenance_hold") },
+        "maintenance_hold_until": if merged_shard_view { merged_maintenance_hold_until } else { selected_execution.get::<_, Option<i64>>("maintenance_hold_until_ms") },
         "upload": upload_timeline,
         "projection": projection_timeline,
         "os_detection": os_detection_timeline,
@@ -2467,6 +2641,8 @@ async fn get_task(
                 elasticsearch.get_ref(),
                 es_filter_field,
                 es_filter_value,
+                &superseded_execution_ids,
+                merged_shard_view,
                 after,
                 page_size,
                 allow_web,
@@ -2483,6 +2659,7 @@ async fn get_task(
         } else {
             (Vec::new(), None, true)
         };
+    let expected_vuln_after_len = if merged_shard_view { 3 } else { 2 };
     let vulnerability_after = match query
         .vulnerability_after
         .as_deref()
@@ -2490,9 +2667,10 @@ async fn get_task(
         .transpose()
     {
         Ok(value)
-            if value
-                .as_ref()
-                .is_none_or(|v| v.as_array().is_some_and(|a| a.len() == 2)) =>
+            if value.as_ref().is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|a| a.len() == expected_vuln_after_len)
+            }) =>
         {
             value
         }
@@ -2504,6 +2682,8 @@ async fn get_task(
                 elasticsearch.get_ref(),
                 es_filter_field,
                 es_filter_value,
+                &superseded_execution_ids,
+                merged_shard_view,
                 vulnerability_after,
             )
             .await
@@ -2533,6 +2713,46 @@ async fn get_task(
                     || access.legacy_user()
                     || task.get::<_, Option<i64>>("user_access_version") == Some(access.version))
         });
+    let response_start_time = if merged_shard_view {
+        task.get::<_, Option<i64>>("task_start_time")
+    } else {
+        selected_execution.get::<_, Option<i64>>("task_start_time")
+    };
+    let response_end_time = if merged_shard_view {
+        task.get::<_, Option<i64>>("task_end_time")
+    } else {
+        selected_execution.get::<_, Option<i64>>("task_end_time")
+    };
+    let response_scanner_id = if merged_shard_view {
+        None
+    } else {
+        selected_execution.get::<_, Option<String>>("assigned_scanner_id")
+    };
+    let response_scanner_name = if merged_shard_view {
+        None
+    } else {
+        selected_execution.get::<_, Option<String>>("scanner_name")
+    };
+    let response_lease_expires_at = if merged_shard_view {
+        None
+    } else {
+        selected_execution.get::<_, Option<i64>>("lease_expires_at")
+    };
+    let response_attempt_count = if merged_shard_view {
+        task.get::<_, i32>("attempt_count")
+    } else {
+        selected_execution.get::<_, i32>("attempt_count")
+    };
+    let response_failure_reason = if merged_shard_view {
+        task.get::<_, Option<String>>("failure_reason")
+    } else {
+        selected_execution.get::<_, Option<String>>("failure_reason")
+    };
+    let response_cancel_requested = if merged_shard_view {
+        task.get::<_, bool>("cancel_requested")
+    } else {
+        selected_execution.get::<_, bool>("cancel_requested")
+    };
     HttpResponse::Ok().json(serde_json::json!({
         "success": true,
         "data": {
@@ -2544,8 +2764,8 @@ async fn get_task(
             "task_initiator": task.get::<_, String>("task_initiator"),
             "task_level": task.get::<_, i32>("task_level"),
             "task_create_time": task.get::<_, i64>("task_create_time"),
-            "task_start_time": selected_execution.get::<_, Option<i64>>("task_start_time"),
-            "task_end_time": selected_execution.get::<_, Option<i64>>("task_end_time"),
+            "task_start_time": response_start_time,
+            "task_end_time": response_end_time,
             "task_status": task.get::<_, String>("task_status"),
             "dispatch_mode": task.get::<_, String>("dispatch_mode"),
             "routing": routing,
@@ -2561,15 +2781,15 @@ async fn get_task(
             "dns_resolvers": task.get::<_, Value>("dns_resolvers"),
             "selected_execution_id": if merged_shard_view { Value::Null } else { json!(selected_execution.get::<_, String>("execution_id")) },
             "sharding": sharding_summary,
-            "projection_status": selected_execution.get::<_, String>("projection_status"),
+            "projection_status": aggregated_projection_status,
             "execution_timeline": execution_timeline,
             "executions": executions,
-            "scanner_id": selected_execution.get::<_, Option<String>>("assigned_scanner_id"),
-            "scanner_name": selected_execution.get::<_, Option<String>>("scanner_name"),
-            "lease_expires_at": selected_execution.get::<_, Option<i64>>("lease_expires_at"),
-            "attempt_count": selected_execution.get::<_, i32>("attempt_count"),
-            "failure_reason": selected_execution.get::<_, Option<String>>("failure_reason"),
-            "cancel_requested": selected_execution.get::<_, bool>("cancel_requested"),
+            "scanner_id": response_scanner_id,
+            "scanner_name": response_scanner_name,
+            "lease_expires_at": response_lease_expires_at,
+            "attempt_count": response_attempt_count,
+            "failure_reason": response_failure_reason,
+            "cancel_requested": response_cancel_requested,
             "retry_of_task_id": task.get::<_, Option<String>>("retry_of_task_id"),
             "remarks": task.get::<_, Option<String>>("remarks"),
             "summary": {
@@ -2632,7 +2852,7 @@ pub(crate) async fn retry_failed_shards(
     };
     let task_row = match tx
         .query_opt(
-            "SELECT id, user_id, sharding_mode, user_access_version, api_client_id \
+            "SELECT id, user_id, sharding_mode, user_access_version, api_client_id, generation_metadata \
              FROM scan_task WHERE task_id = $1 AND ($2 = 1 OR user_id = $3) FOR UPDATE",
             &[&public_task_id, &user.role, &user.id],
         )
@@ -2648,17 +2868,64 @@ pub(crate) async fn retry_failed_shards(
             return HttpResponse::InternalServerError().finish();
         }
     };
-    let allowed = task_row.get::<_, Option<i32>>("api_client_id").is_none()
-        && crate::access::Access::from_request(&req).is_some_and(|access| {
-            access.allows(crate::access::Permission::RetryScan)
-                && (access.role == 1
-                    || access.legacy_user()
-                    || task_row.get::<_, Option<i64>>("user_access_version")
-                        == Some(access.version))
-        });
-    if !allowed {
+    if task_row.get::<_, Option<i32>>("api_client_id").is_some() {
         return HttpResponse::Forbidden()
-            .json(json!({"success": false, "message": "无权重新调度该任务的分片"}));
+            .json(json!({"success": false, "message": "开放平台任务须通过原应用重试"}));
+    }
+    let owner_id: i32 = task_row.get("user_id");
+    let user_access_version: Option<i64> = task_row.get("user_access_version");
+    let current_access = crate::access::Access::from_request(&req);
+    if current_access.as_ref().is_some_and(|access| {
+        access.role != 1
+            && (access.legacy_user()
+                || !access.allows(crate::access::Permission::RetryScan)
+                || user_access_version != Some(access.version))
+    }) {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "任务与当前授权不一致，请重新创建"}));
+    }
+    if let Err(error) =
+        crate::access::ensure_scan_authorized(&tx, owner_id, user_access_version).await
+    {
+        return crate::handlers::access::update_error(error);
+    }
+    let owner_is_legacy: bool = match tx
+        .query_one(
+            "SELECT role=2 AND access_policy IS NULL FROM users WHERE id=$1",
+            &[&owner_id],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(error) => {
+            error_logs_error(
+                &req,
+                "RetryFailedShardsOwnerCheckError",
+                "check_task_owner",
+                &error,
+            );
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+    if owner_is_legacy {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "任务属主必须配置显式扫描授权"}));
+    }
+    let generation_metadata: Option<Value> = task_row.get("generation_metadata");
+    if generation_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.get("automatic_domain").is_some())
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "旧版自动域名发现任务已下线"}));
+    }
+    if generation_metadata
+        .as_ref()
+        .and_then(|m| m.get("target_monitor"))
+        .is_some()
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "请从原监控规则重新运行此任务"}));
     }
     let sharding_mode: String = task_row.get("sharding_mode");
     if sharding_mode == "none" {
@@ -2765,6 +3032,21 @@ pub(crate) async fn retry_failed_shards(
             "refresh_task_aggregate",
             &error,
         );
+        return HttpResponse::InternalServerError().finish();
+    }
+    let mut audit_event =
+        crate::audit::AuditEvent::user("task", "task.retry_failed_shards", "success", &user)
+            .resource("task", &public_task_id);
+    audit_event.changes = Some(json!({"retried_shards": retried_count}));
+    audit_event.response_status = Some(200);
+    if let Err(error) = crate::audit::write(
+        &tx,
+        &crate::audit::AuditContext::from_request(&req),
+        &audit_event,
+    )
+    .await
+    {
+        error_logs_error(&req, "RetryFailedShardsAuditError", "write_audit", &error);
         return HttpResponse::InternalServerError().finish();
     }
     if let Err(error) = tx.commit().await {
@@ -3887,6 +4169,7 @@ async fn current_task_handler(
         pool.get_ref(),
         query.scannerid,
         query.taskid,
+        query.executionid,
         query.uploadid,
         recovery_failure,
         token,
@@ -3921,6 +4204,7 @@ async fn apply_task_handler(
     pool: web::Data<Pool>,
     security: web::Data<SecurityConfig>,
     maintenance: web::Data<SystemMaintenanceState>,
+    runtime_settings: Option<web::Data<crate::runtime_config::RuntimeSettings>>,
 ) -> impl Responder {
     let database_conn = pool.get_ref();
     let token = req
@@ -4001,11 +4285,16 @@ async fn apply_task_handler(
             ),
         }
     }
-    match apply_task(
+    let sharding_cfg = match runtime_settings.as_ref() {
+        Some(rs) => Some(rs.scan_sharding.get().await.value),
+        None => None,
+    };
+    match crate::scan_control::dispatch::apply_task_with_sharding_config(
         database_conn,
         scanner_id.scannerid,
         token,
         &security.scanner_token_pepper,
+        sharding_cfg.as_ref(),
     )
     .await
     {
@@ -4369,6 +4658,26 @@ mod tests {
             ])
         );
         assert!(!body.to_string().contains("\"_id\""));
+
+        let excluded = vec!["exec-superseded-1".to_owned()];
+        let merged = super::vulnerability_search_body_for(
+            "task_id",
+            "019c0000-0000-7000-8000-000000000001",
+            &excluded,
+            true,
+        );
+        assert_eq!(
+            merged["query"]["bool"]["must_not"],
+            json!([{"terms": {"execution_id": ["exec-superseded-1"]}}])
+        );
+        assert_eq!(
+            merged["sort"],
+            json!([
+                {"observed_at": {"order": "desc", "format": "epoch_millis"}},
+                {"observation_key": "asc"},
+                {"execution_id": "asc"}
+            ])
+        );
     }
 
     #[test]
