@@ -12,6 +12,26 @@ pub(super) fn address(account: &Row) -> Option<&str> {
         .filter(|email| email.len() <= 320 && email.parse::<lettre::Address>().is_ok())
 }
 
+const SMTP_READY_SQL: &str = "SELECT (
+    EXISTS (
+        SELECT 1 FROM notification_channel
+        WHERE provider = 'email'
+          AND deleted_at IS NULL
+          AND NULLIF(btrim(settings->>'smtp_host'), '') IS NOT NULL
+          AND NULLIF(btrim(settings->>'smtp_sender'), '') IS NOT NULL
+          AND secret_ciphertext IS NOT NULL
+    )
+    OR (
+        EXISTS (SELECT 1 FROM setting WHERE item_type = 'smtp' AND key = 'host' AND NULLIF(btrim(value), '') IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM setting WHERE item_type = 'smtp' AND key = 'sender' AND NULLIF(btrim(value), '') IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM setting WHERE item_type = 'smtp' AND key = 'sender_key' AND NULLIF(btrim(value), '') IS NOT NULL)
+    )
+) AS smtp_ready";
+
+pub(super) async fn smtp_ready(client: &impl deadpool_postgres::GenericClient) -> Result<bool> {
+    Ok(client.query_one(SMTP_READY_SQL, &[]).await?.get(0))
+}
+
 fn digest(key: &str, session: i32, purpose: &str, email: &str, code: &str) -> Result<Vec<u8>> {
     let mac = || {
         let secret = openssl::base64::decode_block(key)?;
@@ -125,6 +145,9 @@ pub(super) async fn reserve_code(
     let tx = client.transaction().await?;
     let account = lock_account(&tx, user_id).await?;
     let email = address(&account).ok_or_else(|| ApiError::bad("此账户没有可用的验证邮箱"))?;
+    if !smtp_ready(&tx).await? {
+        return Err(ApiError::bad("系统尚未配置发件 SMTP，无法发送邮件验证码"));
+    }
     let session_id: i32 = lock_session(&tx, user_id, session_token, true)
         .await?
         .get("id");

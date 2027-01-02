@@ -482,11 +482,36 @@ async fn verification_methods(
     session: UserSession,
     input: web::Query<EmailVerificationRequest>,
 ) -> HttpResponse {
+    let sso_provider = req
+        .app_data::<web::Data<crate::sso::provider::Provider>>()
+        .map(web::Data::get_ref);
     crate::open_api::response(
         &req,
-        account_security::verification_methods(&pool, user.id, &session.session, input.purpose)
+        account_security::verification_methods_with_sso(
+            &pool,
+            user.id,
+            &session.session,
+            input.purpose,
+            sso_provider,
+        )
+        .await
+        .map(|methods| json!(methods)),
+    )
+}
+
+#[get("/api/user/security/verification-status")]
+async fn verification_status(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Query<EmailVerificationRequest>,
+) -> HttpResponse {
+    crate::open_api::response(
+        &req,
+        account_security::is_verified(&pool, user.id, &session.session, input.purpose)
             .await
-            .map(|methods| json!(methods)),
+            .map(|verified| json!({"verified": verified})),
     )
 }
 
@@ -817,6 +842,14 @@ async fn verify_totp_h(
                 crate::client_device::request_user_agent(&req),
             );
             HttpResponse::Ok().finish()
+        }
+        Ok(TotpCheck::Reused) => {
+            set_reason(&req, "totp_code_reused");
+            HttpResponse::Conflict().json(json!({
+                "success": false,
+                "code": "totp_code_reused",
+                "message": "该 2FA 验证码刚已使用，请等待认证器刷新下一组 6 位验证码"
+            }))
         }
         Ok(TotpCheck::RateLimited) => {
             set_reason(&req, "totp_login_rate_limited");

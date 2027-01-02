@@ -298,6 +298,10 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
         "读取账户身份验证方式",
     ),
     (
+        "GET /api/user/security/verification-status",
+        "读取账户二次验证状态",
+    ),
+    (
         "GET /api/user/security/login-ip-allowlist",
         "读取个人登录白名单",
     ),
@@ -457,6 +461,10 @@ pub const WEB_OPERATIONS: &[(&str, &str)] = &[
     ("POST /api/totp/verify", "提交双因素认证验证"),
     ("POST /api/user/password/update", "提交账户密码"),
     ("POST /api/user/security/oidc", "发起个人企业身份绑定"),
+    (
+        "POST /api/user/security/oidc-reauth",
+        "发起企业单点登录二次验证",
+    ),
     (
         "POST /api/user/security/verification-email",
         "发送账户身份验证码",

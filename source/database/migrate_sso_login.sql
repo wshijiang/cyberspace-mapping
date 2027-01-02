@@ -101,13 +101,42 @@ CREATE TABLE IF NOT EXISTS oidc_login_transaction (
     return_path TEXT NOT NULL,
     invitation_id UUID REFERENCES oidc_invitation(id),
     local_session_id INT REFERENCES session(id) ON DELETE CASCADE,
-    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '5 minutes'),
-    CHECK ((invitation_id IS NULL AND local_session_id IS NULL AND generation IS NOT NULL)
-        OR (invitation_id IS NOT NULL AND local_session_id IS NOT NULL AND generation IS NULL))
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '5 minutes')
 );
 ALTER TABLE oidc_login_transaction ADD COLUMN IF NOT EXISTS registration_invitation_id UUID
     REFERENCES oidc_registration_invitation(id) ON DELETE CASCADE
     CHECK (registration_invitation_id IS NULL OR (generation IS NOT NULL AND invitation_id IS NULL));
+ALTER TABLE oidc_login_transaction ADD COLUMN IF NOT EXISTS reauth_purpose TEXT;
+ALTER TABLE oidc_login_transaction ADD COLUMN IF NOT EXISTS reauth_nonce TEXT;
+ALTER TABLE oidc_login_transaction ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+DO $$
+DECLARE
+    cname TEXT;
+BEGIN
+    FOR cname IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'oidc_login_transaction'::regclass
+          AND contype = 'c'
+          AND conname <> 'oidc_login_transaction_mode_check'
+          AND pg_get_constraintdef(oid) LIKE '%local_session_id%'
+    LOOP
+        EXECUTE format('ALTER TABLE oidc_login_transaction DROP CONSTRAINT %I', cname);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'oidc_login_transaction'::regclass
+          AND conname = 'oidc_login_transaction_mode_check'
+    ) THEN
+        ALTER TABLE oidc_login_transaction
+            ADD CONSTRAINT oidc_login_transaction_mode_check CHECK (
+                (invitation_id IS NULL AND local_session_id IS NULL AND reauth_purpose IS NULL AND generation IS NOT NULL)
+                OR (invitation_id IS NOT NULL AND local_session_id IS NOT NULL AND reauth_purpose IS NULL AND generation IS NULL)
+                OR (reauth_purpose IS NOT NULL AND local_session_id IS NOT NULL AND invitation_id IS NULL AND registration_invitation_id IS NULL AND generation IS NOT NULL)
+            );
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS oidc_transaction_expiry ON oidc_login_transaction(expires_at);
 CREATE INDEX IF NOT EXISTS oidc_transaction_invitation ON oidc_login_transaction(invitation_id)
     WHERE invitation_id IS NOT NULL;

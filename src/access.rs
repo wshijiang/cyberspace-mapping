@@ -446,6 +446,7 @@ impl Access {
                     | "/api/totp/get"
                     | "/api/user/security/login-ip-allowlist"
                     | "/api/user/security/verification-methods"
+                    | "/api/user/security/verification-status"
                     | crate::sso::browser::INVITATION_START
                     | "/api/version"
                     | "/api/user/login-records"
@@ -463,6 +464,7 @@ impl Access {
                     | "/api/totp/bind"
                     | crate::frontend_deployment::SESSION_KEEPALIVE_PATH
                     | crate::sso::browser::INVITATION_START
+                    | crate::sso::browser::REAUTH_START
                     | crate::sso::browser::LOGOUT
                     | "/api/user/password/update"
                     | "/api/userinfo/update"
