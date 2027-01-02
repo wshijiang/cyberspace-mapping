@@ -818,6 +818,13 @@ pub async fn run(args: Clis) -> io::Result<()> {
             system_maintenance_state.clone(),
         ),
     );
+    background.spawn(
+        "scan-shard-refill",
+        crate::scan_control::sharding::run_refill_worker(
+            db_pool.clone(),
+            system_maintenance_state.clone(),
+        ),
+    );
     let runtime_settings = web::Data::new(runtime_settings);
     let automatic_target_service = web::Data::new(runtime_settings.automatic_target.clone());
     let dns_follow_up = web::Data::new(runtime_settings.dns_follow_up.clone());

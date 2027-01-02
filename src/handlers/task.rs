@@ -21,7 +21,7 @@ use crate::{
     scan_control::creation::CreateTask, scan_control::creation::STask,
     scan_control::creation::build_scan_plan, scan_control::dispatch::ApplyTaskError,
     scan_control::dispatch::ApplyTaskQuery, scan_control::dispatch::CurrentTaskQuery,
-    scan_control::dispatch::apply_task, scan_control::dispatch::validate_scanner_credentials,
+    scan_control::dispatch::validate_scanner_credentials,
     scan_control::query::ReceiveTaskItemQueryInfo, scan_control::query::TaskItemJson,
     scan_control::query::TaskListFilters, scan_control::query::get_filtered_task_page,
     scan_control::target::TargetIP,
@@ -118,6 +118,8 @@ fn log_scanner_result_error(
 #[derive(Serialize)]
 struct ScannerHeartbeatLease {
     task_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_id: Option<Uuid>,
     status: &'static str,
     expires_at_ms: Option<i64>,
     ttl_ms: i64,
@@ -326,6 +328,10 @@ struct ScannerHeartbeatCommand {
     #[serde(rename = "type")]
     command_type: &'static str,
     task_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -358,6 +364,28 @@ pub struct ScannerSystemInfo {
     cpu_cores: u32,
     ram_total_mb: u64,
     uptime_seconds: u64,
+    #[serde(default)]
+    cpu_usage_pct: Option<f32>,
+    #[serde(default)]
+    mem_usage_pct: Option<f32>,
+}
+
+#[derive(Deserialize)]
+pub struct ScannerLiveProgress {
+    #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    measured_pps: f64,
+    #[allow(dead_code)]
+    #[serde(default)]
+    peak_pps: f64,
+    #[serde(default)]
+    done_pct: f32,
+    #[serde(default)]
+    resume_index: u64,
+    #[allow(dead_code)]
+    #[serde(default)]
+    estimated_packets: u64,
 }
 
 #[derive(Deserialize)]
@@ -371,6 +399,12 @@ pub struct ScannerHeartbeat {
     scanner_id: Uuid,
     state: String,
     active_task_id: Option<Uuid>,
+    #[serde(default)]
+    active_execution_id: Option<Uuid>,
+    #[serde(default)]
+    configured_rate: Option<i32>,
+    #[serde(default)]
+    scan_progress: Option<ScannerLiveProgress>,
     scanner_version: String,
     system: ScannerSystemInfo,
     #[serde(default)]
@@ -443,6 +477,10 @@ pub struct ScannerScanCapabilities {
     #[serde(default)]
     explicit_dns_resolvers: bool,
     #[serde(default)]
+    supports_sharding: bool,
+    #[serde(default)]
+    supports_masscan_resume: bool,
+    #[serde(default)]
     service_protocols: Vec<String>,
     #[serde(default)]
     c2_active_probes: Vec<String>,
@@ -459,6 +497,8 @@ impl Default for ScannerScanCapabilities {
             profiles: vec!["legacy".into()],
             stages: vec!["port_discovery".into()],
             explicit_dns_resolvers: false,
+            supports_sharding: false,
+            supports_masscan_resume: false,
             service_protocols: vec![],
             c2_active_probes: vec![],
             max_service_probes: 0,
@@ -577,6 +617,8 @@ pub struct ScannerNetworkFamily {
 pub struct ScannerTaskFailure {
     scanner_id: Uuid,
     task_id: Uuid,
+    #[serde(default)]
+    execution_id: Option<Uuid>,
     error: String,
     #[serde(default = "default_retryable")]
     retryable: bool,
@@ -588,6 +630,10 @@ pub struct ScannerTaskFailure {
 pub struct ScannerTaskCancelled {
     scanner_id: Uuid,
     task_id: Uuid,
+    #[serde(default)]
+    execution_id: Option<Uuid>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 fn default_retryable() -> bool {
@@ -766,17 +812,35 @@ fn should_load_vulnerabilities(task_kind: &str, scan_profile: &str, result_count
         && result_count > 0
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_execution_results_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
-    execution_id: &str,
+    filter_field: &str,
+    filter_value: &str,
+    excluded_execution_ids: &[String],
+    include_execution_tiebreaker: bool,
     after: Option<Value>,
     page_size: i64,
     allow_web: bool,
     allow_service: bool,
 ) -> Result<(Vec<TaskResultIp>, Option<Value>), String> {
     let mut results: Vec<TaskResultIp> = Vec::new();
-    let mut body = json!({"size": page_size, "query":{"term":{"execution_id":execution_id}},
-        "sort":[{"ip":"asc"},{"port":"asc"},{"protocol":"asc"}]});
+    let query = if excluded_execution_ids.is_empty() {
+        json!({"term": {filter_field: filter_value}})
+    } else {
+        json!({
+            "bool": {
+                "filter": [{"term": {filter_field: filter_value}}],
+                "must_not": [{"terms": {"execution_id": excluded_execution_ids}}]
+            }
+        })
+    };
+    let sort = if include_execution_tiebreaker {
+        json!([{"ip":"asc"},{"port":"asc"},{"protocol":"asc"},{"execution_id":"asc"}])
+    } else {
+        json!([{"ip":"asc"},{"port":"asc"},{"protocol":"asc"}])
+    };
+    let mut body = json!({"size": page_size, "query": query, "sort": sort});
     if let Some(after) = after {
         body["search_after"] = after;
     }
@@ -893,10 +957,18 @@ async fn load_execution_results_from_elasticsearch(
 
 async fn load_vulnerabilities_from_elasticsearch(
     elasticsearch: &ElasticsearchService,
-    execution_id: &str,
+    filter_field: &str,
+    filter_value: &str,
+    excluded_execution_ids: &[String],
+    include_execution_tiebreaker: bool,
     after: Option<Value>,
 ) -> Result<(Vec<Value>, i64, Option<Value>), String> {
-    let mut body = vulnerability_search_body(execution_id);
+    let mut body = vulnerability_search_body_for(
+        filter_field,
+        filter_value,
+        excluded_execution_ids,
+        include_execution_tiebreaker,
+    );
     body["size"] = json!(20);
     if let Some(after) = after {
         body["search_after"] = after;
@@ -925,18 +997,43 @@ async fn load_vulnerabilities_from_elasticsearch(
     Ok((findings, total, next))
 }
 
+#[cfg(test)]
 fn vulnerability_search_body(execution_id: &str) -> Value {
+    vulnerability_search_body_for("execution_id", execution_id, &[], false)
+}
+
+fn vulnerability_search_body_for(
+    filter_field: &str,
+    filter_value: &str,
+    excluded_execution_ids: &[String],
+    include_execution_tiebreaker: bool,
+) -> Value {
+    let mut bool_query = json!({
+        "filter": [
+            {"term": {filter_field: filter_value}},
+            {"term": {"kind": "vulnerability"}}
+        ]
+    });
+    if !excluded_execution_ids.is_empty() {
+        bool_query["must_not"] = json!([{"terms": {"execution_id": excluded_execution_ids}}]);
+    }
+    let sort = if include_execution_tiebreaker {
+        json!([
+            {"observed_at": {"order": "desc", "format": "epoch_millis"}},
+            {"observation_key": "asc"},
+            {"execution_id": "asc"}
+        ])
+    } else {
+        json!([
+            {"observed_at": {"order": "desc", "format": "epoch_millis"}},
+            {"observation_key": "asc"}
+        ])
+    };
     json!({
         "size": 500,
         "track_total_hits": true,
-        "query": {"bool": {"filter": [
-            {"term": {"execution_id": execution_id}},
-            {"term": {"kind": "vulnerability"}}
-        ]}},
-        "sort": [
-            {"observed_at": {"order": "desc", "format": "epoch_millis"}},
-            {"observation_key": "asc"}
-        ]
+        "query": {"bool": bool_query},
+        "sort": sort
     })
 }
 
@@ -997,12 +1094,14 @@ fn scanner_heartbeat_database_failure(error: &(dyn std::error::Error + 'static))
 }
 
 #[post("/api/scanner/heartbeat")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn scanner_heartbeat_handler(
     req: HttpRequest,
     pool: web::Data<Pool>,
     security: web::Data<SecurityConfig>,
     latency_history: web::Data<ScannerLatencyHistory>,
     maintenance: web::Data<SystemMaintenanceState>,
+    runtime_settings: Option<web::Data<crate::runtime_config::RuntimeSettings>>,
     heartbeat: web::Json<ScannerHeartbeat>,
     diagnostics: Option<web::Data<std::sync::Arc<crate::scanner_diagnostics::Diagnostics>>>,
 ) -> impl Responder {
@@ -1197,6 +1296,24 @@ pub(crate) async fn scanner_heartbeat_handler(
         .as_ref()
         .map(|report| json!(report));
     let reports_configuration = !heartbeat.config_state.supported_schema_versions.is_empty();
+    let cpu_usage_pct = heartbeat
+        .system
+        .cpu_usage_pct
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+    let mem_usage_pct = heartbeat
+        .system
+        .mem_usage_pct
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+    let sharding_cfg = match runtime_settings.as_ref() {
+        Some(rs) => rs.scan_sharding.get().await.value,
+        None => crate::scan_control::sharding::ShardingConfig::default(),
+    };
+    let configured_rate = heartbeat.configured_rate.filter(|&v| v > 0);
+    let active_pps = heartbeat
+        .scan_progress
+        .as_ref()
+        .map(|p| p.measured_pps)
+        .filter(|v| v.is_finite() && *v >= 0.0);
     let update = scanner_transaction
         .query_opt(
             "UPDATE scanner_info SET system_version = $1, scanner_version = $2, cpu_model = $3, \
@@ -1228,9 +1345,16 @@ pub(crate) async fn scanner_heartbeat_handler(
              applied_config_revision = CASE WHEN $29 THEN $30 ELSE applied_config_revision END, \
              config_status = CASE WHEN $29 THEN $31 ELSE config_status END, \
              config_error = CASE WHEN $29 THEN $32 ELSE config_error END, \
-             config_reported_at = CASE WHEN $29 THEN NOW() ELSE config_reported_at END \
+             config_reported_at = CASE WHEN $29 THEN NOW() ELSE config_reported_at END, \
+             cpu_usage_pct = COALESCE($33, cpu_usage_pct), \
+             mem_usage_pct = COALESCE($34, mem_usage_pct), \
+             configured_rate = COALESCE($35, configured_rate), \
+             active_pps = CASE WHEN $7 = 'scanning' THEN COALESCE($36, active_pps) ELSE NULL END, \
+             capacity_tier = CASE WHEN capacity_tier = 'throttled' AND (throttle_until IS NULL OR throttle_until <= NOW()) \
+                 THEN CASE WHEN measured_pps_ewma >= $37 THEN 'high' WHEN measured_pps_ewma IS NULL OR measured_pps_ewma >= $38 THEN 'standard' ELSE 'low' END \
+                 ELSE capacity_tier END \
              WHERE scanner_id = $22 AND runtime_token_hash = $23 AND is_enable = TRUE \
-             RETURNING id;",
+             RETURNING id, measured_pps_ewma;",
             &[
                 &system_version,
                 &heartbeat.scanner_version,
@@ -1264,11 +1388,17 @@ pub(crate) async fn scanner_heartbeat_handler(
                 &heartbeat.config_state.applied_revision,
                 &heartbeat.config_state.status,
                 &heartbeat.config_state.error,
+                &cpu_usage_pct,
+                &mem_usage_pct,
+                &configured_rate,
+                &active_pps,
+                &sharding_cfg.high_tier_min_pps,
+                &sharding_cfg.standard_tier_min_pps,
             ],
         )
         .await;
-    match update {
-        Ok(Some(_)) => {}
+    let scanner_measured_ewma: Option<f64> = match update {
+        Ok(Some(row)) => row.get("measured_pps_ewma"),
         Ok(None) => return HttpResponse::Unauthorized().body("unauthorized"),
         Err(error) => {
             error_logs_error(
@@ -1279,7 +1409,7 @@ pub(crate) async fn scanner_heartbeat_handler(
             );
             return scanner_heartbeat_database_failure(&error);
         }
-    }
+    };
     let configuration_notice = match crate::scanner_config::load_configuration_notice(
         &scanner_transaction,
         &scanner_id,
@@ -1325,7 +1455,7 @@ pub(crate) async fn scanner_heartbeat_handler(
     timings.state_tx_ms = state_tx_started.elapsed().as_millis() as u64;
     let lease_started = std::time::Instant::now();
     let mut lease = None;
-    let mut cancel_task_id = None;
+    let mut cancel_command: Option<ScannerHeartbeatCommand> = None;
     if let Some(task_id) = heartbeat.active_task_id {
         let transaction = match connection.transaction().await {
             Ok(transaction) => transaction,
@@ -1354,12 +1484,21 @@ pub(crate) async fn scanner_heartbeat_handler(
             );
             return HttpResponse::ServiceUnavailable().finish();
         }
-        let lease_expires_at =
-            crate::clock::get_unix_epoch_ms() + crate::scan_control::dispatch::TASK_LEASE_MS;
+        let now_ms = crate::clock::get_unix_epoch_ms();
+        let lease_expires_at = now_ms + crate::scan_control::dispatch::TASK_LEASE_MS;
+        let active_exec_str = heartbeat.active_execution_id.map(|id| id.to_string());
+        let reported_pct = heartbeat
+            .scan_progress
+            .as_ref()
+            .map(|p| p.done_pct.clamp(0.0, 100.0));
+        let reported_resume = heartbeat
+            .scan_progress
+            .as_ref()
+            .map(|p| i64::try_from(p.resume_index).unwrap_or(i64::MAX));
         let renewed = match transaction
             .query_opt(
                 "WITH allowed AS MATERIALIZED ( \
-                     SELECT t.id, \
+                     SELECT t.id, t.address_family, t.scan_profile, \
                             (api_scan_task_enabled(t) \
                              AND user_scan_scanner_allowed(t, $3) \
                              AND dns_scan_task_enabled(t) \
@@ -1371,12 +1510,25 @@ pub(crate) async fn scanner_heartbeat_handler(
                  WHEN e.maintenance_hold THEN NULL \
                  WHEN NOT e.cancel_requested AND allowed.task_allowed THEN $1::bigint \
                  ELSE e.lease_expires_at END, \
-                 cancel_requested = e.cancel_requested OR NOT allowed.task_allowed \
+                 cancel_requested = e.cancel_requested OR NOT allowed.task_allowed, \
+                 progress_pct = COALESCE($5, e.progress_pct), \
+                 reported_resume_index = GREATEST(e.reported_resume_index, COALESCE($6, 0)) \
                  FROM allowed \
                  WHERE e.task_id = allowed.id AND e.assigned_scanner_id = $3 \
+                 AND ($4::TEXT IS NULL OR e.execution_id = $4) \
                  AND e.execution_status = 'running' \
-                 RETURNING e.maintenance_hold, e.lease_expires_at, e.cancel_requested;",
-                &[&lease_expires_at, &task_id.to_string(), &scanner_id],
+                 RETURNING e.id, e.execution_id, e.execution_kind, e.maintenance_hold, \
+                 e.lease_expires_at, e.cancel_requested, e.cancel_reason, e.task_start_time, \
+                 e.estimated_packets, e.low_pps_strikes, e.rebalance_count, \
+                 allowed.address_family, allowed.scan_profile;",
+                &[
+                    &lease_expires_at,
+                    &task_id.to_string(),
+                    &scanner_id,
+                    &active_exec_str,
+                    &reported_pct,
+                    &reported_resume,
+                ],
             )
             .await
         {
@@ -1387,12 +1539,134 @@ pub(crate) async fn scanner_heartbeat_handler(
             Ok(row) => row,
         };
         if let Some(renewed) = renewed {
-            if renewed.get::<_, bool>("cancel_requested") {
-                cancel_task_id = Some(task_id);
+            let exec_pk: i32 = renewed.get("id");
+            let exec_public_id =
+                Uuid::parse_str(renewed.get::<_, String>("execution_id").as_str()).ok();
+            let mut is_cancel_requested: bool = renewed.get("cancel_requested");
+            let mut cancel_reason: Option<String> = renewed.get("cancel_reason");
+            let exec_kind: String = renewed.get("execution_kind");
+            let maintenance_hold: bool = renewed.get("maintenance_hold");
+
+            // Slow-node shedding / shard rebalance check for running shard executions
+            // during active masscan port discovery (never during --wait tail, zgrab2, or nuclei).
+            if !is_cancel_requested
+                && !maintenance_hold
+                && exec_kind == "shard"
+                && sharding_cfg.rebalance_enabled
+                && let Some(progress) = heartbeat.scan_progress.as_ref()
+                && progress.stage == "port_discovery"
+                && progress.done_pct < 98.0
+                && let Some(pps) = active_pps
+            {
+                let start_ms = renewed
+                    .get::<_, Option<i64>>("task_start_time")
+                    .unwrap_or(now_ms);
+                let elapsed_secs = (now_ms - start_ms).max(0) / 1000;
+                let est_packets = renewed.get::<_, i64>("estimated_packets").max(0) as f64;
+                let done_ratio = f64::from(reported_pct.unwrap_or(0.0)) / 100.0;
+                let remaining_packets = (est_packets * (1.0 - done_ratio)).max(0.0);
+                let baseline_pps = scanner_measured_ewma
+                    .or_else(|| configured_rate.map(f64::from))
+                    .unwrap_or(sharding_cfg.standard_tier_min_pps);
+                let threshold_pps = sharding_cfg
+                    .rebalance_min_pps_floor
+                    .max(baseline_pps * sharding_cfg.rebalance_low_pps_ratio);
+                let est_remaining_secs = if pps > 1.0 {
+                    remaining_packets / pps
+                } else {
+                    f64::INFINITY
+                };
+                let rebalance_count: i32 = renewed.get("rebalance_count");
+                if elapsed_secs >= 45
+                    && pps < threshold_pps
+                    && est_remaining_secs > sharding_cfg.max_shard_duration_seconds as f64
+                    && rebalance_count < 3
+                {
+                    let addr_family: String = renewed.get("address_family");
+                    let scan_profile: String = renewed.get("scan_profile");
+                    let has_faster_peer = transaction
+                        .query_one(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM scanner_info p \
+                                 WHERE p.scanner_id <> $1 AND p.is_enable AND p.deleted_at IS NULL \
+                                   AND p.accepting_tasks AND p.runtime_state <> 'stopping' \
+                                   AND p.last_seen_at >= NOW() - ({}) * INTERVAL '1 second' \
+                                   AND (p.throttle_until IS NULL OR p.throttle_until <= NOW()) \
+                                   AND COALESCE((p.scan_capabilities->>'supports_sharding')::BOOLEAN, FALSE) \
+                                   AND (($2 = 'ipv4' AND p.supports_ipv4 AND p.ipv4_ready) \
+                                     OR ($2 = 'ipv6' AND p.supports_ipv6 AND p.ipv6_ready)) \
+                                   AND p.scan_capabilities->'profiles' ? $3 \
+                                   AND COALESCE(p.measured_pps_ewma, p.configured_rate::DOUBLE PRECISION, 50000.0) > GREATEST($4::DOUBLE PRECISION * 2.0, 10000.0))",
+                                crate::scanner_health::seconds_sql()
+                            ),
+                            &[&scanner_id, &addr_family, &scan_profile, &pps],
+                        )
+                        .await
+                        .map(|r| r.get::<_, bool>(0))
+                        .unwrap_or(false);
+                    if has_faster_peer {
+                        let strikes = renewed.get::<_, i32>("low_pps_strikes").saturating_add(1);
+                        if strikes >= sharding_cfg.rebalance_strikes as i32 {
+                            let cooldown_secs = sharding_cfg.throttle_cooldown_seconds as i64;
+                            let _ = transaction
+                                .execute(
+                                    "UPDATE scan_task_execution \
+                                     SET cancel_requested = true, cancel_reason = 'rebalance', low_pps_strikes = $2 \
+                                     WHERE id = $1",
+                                    &[&exec_pk, &strikes],
+                                )
+                                .await;
+                            let _ = transaction
+                                .execute(
+                                    "UPDATE scanner_info \
+                                     SET capacity_tier = 'throttled', \
+                                         throttle_until = NOW() + ($2::BIGINT * INTERVAL '1 second') \
+                                     WHERE scanner_id = $1",
+                                    &[&scanner_id, &cooldown_secs],
+                                )
+                                .await;
+                            tracing::warn!(
+                                event = "ScannerShardRebalanceTriggered",
+                                scanner_id,
+                                %task_id,
+                                execution_id = ?exec_public_id,
+                                active_pps = pps,
+                                threshold_pps,
+                                strikes,
+                                "throttled slow scanner and requested shard rebalance"
+                            );
+                            is_cancel_requested = true;
+                            cancel_reason = Some("rebalance".into());
+                        } else {
+                            let _ = transaction
+                                .execute(
+                                    "UPDATE scan_task_execution SET low_pps_strikes = $2 WHERE id = $1",
+                                    &[&exec_pk, &strikes],
+                                )
+                                .await;
+                        }
+                    }
+                } else if pps >= threshold_pps && renewed.get::<_, i32>("low_pps_strikes") > 0 {
+                    let _ = transaction
+                        .execute(
+                            "UPDATE scan_task_execution SET low_pps_strikes = 0 WHERE id = $1",
+                            &[&exec_pk],
+                        )
+                        .await;
+                }
+            }
+
+            if is_cancel_requested {
+                cancel_command = Some(ScannerHeartbeatCommand {
+                    command_type: "cancel_task",
+                    task_id,
+                    execution_id: exec_public_id,
+                    reason: cancel_reason,
+                });
             } else {
-                let maintenance_hold: bool = renewed.get("maintenance_hold");
                 lease = Some(ScannerHeartbeatLease {
                     task_id,
+                    execution_id: exec_public_id,
                     status: "renewed",
                     expires_at_ms: renewed.get("lease_expires_at"),
                     ttl_ms: if maintenance_hold {
@@ -1410,8 +1684,10 @@ pub(crate) async fn scanner_heartbeat_handler(
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM scan_task_execution e \
                      JOIN scan_task t ON t.id = e.task_id WHERE t.task_id = $1 \
-                     AND e.assigned_scanner_id = $2 AND e.execution_status = 'succeeded');",
-                    &[&task_id.to_string(), &scanner_id],
+                     AND e.assigned_scanner_id = $2 \
+                     AND ($3::TEXT IS NULL OR e.execution_id = $3) \
+                     AND e.execution_status = 'succeeded');",
+                    &[&task_id.to_string(), &scanner_id, &active_exec_str],
                 )
                 .await
             {
@@ -1428,6 +1704,7 @@ pub(crate) async fn scanner_heartbeat_handler(
             };
             lease = Some(ScannerHeartbeatLease {
                 task_id,
+                execution_id: heartbeat.active_execution_id,
                 status: if completed { "completed" } else { "lost" },
                 expires_at_ms: None,
                 ttl_ms: if completed {
@@ -1488,10 +1765,7 @@ pub(crate) async fn scanner_heartbeat_handler(
         diagnostic_requests,
         success: true,
         lease,
-        command: cancel_task_id.map(|task_id| ScannerHeartbeatCommand {
-            command_type: "cancel_task",
-            task_id,
-        }),
+        command: cancel_command,
         maintenance: maintenance_snapshot.enabled.then_some(maintenance_snapshot),
         configuration: configuration_notice,
     })
@@ -1595,8 +1869,22 @@ pub(crate) async fn scanner_task_failure_handler(
             return HttpResponse::InternalServerError().finish();
         }
     }
-    let execution = match transaction.query_opt("SELECT e.id FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id WHERE t.task_id=$1 AND e.assigned_scanner_id=$2 AND e.execution_status='running' FOR UPDATE OF e", &[&task_id,&scanner_id]).await {
-        Ok(value)=>value, Err(error)=>{error_logs_error(&req,"TaskFailureLookupError","load_execution",&error);return HttpResponse::InternalServerError().finish();}
+    let requested_execution_id = failure.execution_id.map(|id| id.to_string());
+    let execution = match transaction
+        .query_opt(
+            "SELECT e.id FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id \
+         WHERE t.task_id=$1 AND e.assigned_scanner_id=$2 \
+         AND ($3::TEXT IS NULL OR e.execution_id=$3) \
+         AND e.execution_status='running' LIMIT 1 FOR UPDATE OF e",
+            &[&task_id, &scanner_id, &requested_execution_id],
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            error_logs_error(&req, "TaskFailureLookupError", "load_execution", &error);
+            return HttpResponse::InternalServerError().finish();
+        }
     };
     if route_failure
         && let Some(execution) = &execution
@@ -1618,8 +1906,9 @@ pub(crate) async fn scanner_task_failure_handler(
              task_end_time = CASE WHEN $1::boolean OR attempt_count >= 3 THEN $2::bigint ELSE NULL::bigint END, task_start_time = NULL, \
              assigned_scanner_id = CASE WHEN $1::boolean OR attempt_count >= 3 THEN assigned_scanner_id ELSE NULL END, \
              lease_expires_at = NULL, maintenance_hold = FALSE, maintenance_hold_until = NULL, \
-             failure_reason = $3, cancel_requested = false \
+             failure_reason = $3, cancel_requested = false, cancel_reason = NULL, low_pps_strikes = 0 \
              WHERE task_id = (SELECT id FROM scan_task WHERE task_id = $4) AND assigned_scanner_id = $5 \
+             AND ($6::TEXT IS NULL OR execution_id = $6) \
              AND execution_status = 'running' RETURNING execution_status, task_id;",
             &[
                 &force_terminal,
@@ -1627,6 +1916,7 @@ pub(crate) async fn scanner_task_failure_handler(
                 &reason,
                 &task_id,
                 &scanner_id,
+                &requested_execution_id,
             ],
         )
         .await;
@@ -1797,17 +2087,28 @@ pub(crate) async fn scanner_task_cancelled_handler(
             return HttpResponse::InternalServerError().finish();
         }
     }
+    let requested_execution_id = cancelled.execution_id.map(|id| id.to_string());
+    let is_client_rebalance = cancelled.reason.as_deref() == Some("rebalance");
     let changed = transaction
         .query(
-            "UPDATE scan_task_execution e SET execution_status = 'cancelled', task_end_time = $1, \
+            "UPDATE scan_task_execution e SET \
+             execution_status = CASE WHEN e.cancel_reason = 'rebalance' OR ($5::BOOLEAN AND e.execution_kind = 'shard') THEN 'pending' ELSE 'cancelled' END, \
+             assigned_scanner_id = CASE WHEN e.cancel_reason = 'rebalance' OR ($5::BOOLEAN AND e.execution_kind = 'shard') THEN NULL ELSE e.assigned_scanner_id END, \
+             task_start_time = CASE WHEN e.cancel_reason = 'rebalance' OR ($5::BOOLEAN AND e.execution_kind = 'shard') THEN NULL ELSE e.task_start_time END, \
+             task_end_time = CASE WHEN e.cancel_reason = 'rebalance' OR ($5::BOOLEAN AND e.execution_kind = 'shard') THEN NULL ELSE $1 END, \
              lease_expires_at = NULL, maintenance_hold = FALSE, maintenance_hold_until = NULL, \
-             cancel_requested = false, failure_reason = NULL FROM scan_task t \
+             cancel_requested = false, cancel_reason = NULL, low_pps_strikes = 0, \
+             rebalance_count = e.rebalance_count + CASE WHEN e.cancel_reason = 'rebalance' OR ($5::BOOLEAN AND e.execution_kind = 'shard') THEN 1 ELSE 0 END, \
+             failure_reason = NULL FROM scan_task t \
              WHERE e.task_id = t.id AND t.task_id = $2 AND e.assigned_scanner_id = $3 \
+             AND ($4::TEXT IS NULL OR e.execution_id = $4) \
              AND e.execution_status = 'running' AND e.cancel_requested = true RETURNING e.task_id;",
             &[
                 &crate::clock::get_unix_epoch_ms(),
                 &cancelled.task_id.to_string(),
                 &cancelled.scanner_id.to_string(),
+                &requested_execution_id,
+                &is_client_rebalance,
             ],
         )
         .await;
@@ -1880,7 +2181,8 @@ async fn get_task(
              t.task_level, t.task_create_time, t.task_start_time, t.task_end_time, \
              t.task_status, t.lease_expires_at, t.attempt_count, t.failure_reason, t.cancel_requested, \
              t.retry_of_task_id, t.remarks, t.dispatch_mode, t.task_source, t.api_client_id, t.user_access_version, \
-             t.generation_strategy, t.generation_metadata, t.task_group_id, t.address_family, t.scan_profile, t.scan_plan, t.dns_resolvers \
+             t.generation_strategy, t.generation_metadata, t.task_group_id, t.address_family, t.scan_profile, t.scan_plan, t.dns_resolvers, \
+             t.sharding_mode, t.shard_total, t.estimated_packets \
              FROM scan_task t \
              WHERE t.task_id = $1 AND ($2 = 1 OR t.user_id = $3) LIMIT 1;",
             &[&task_id, &user.role, &user.id],
@@ -1923,7 +2225,10 @@ async fn get_task(
         Vec::new()
     };
     let execution_rows = match connection.query(
-        "SELECT e.id, e.execution_id, e.requested_scanner_id, e.assigned_scanner_id, \
+        "SELECT e.id, e.execution_id, e.execution_kind, e.shard_index, \
+         e.shard_targets::text[] AS shard_targets, e.shard_ports, e.estimated_packets, \
+         e.progress_pct, e.measured_pps, e.rebalance_count, \
+         e.requested_scanner_id, e.assigned_scanner_id, \
          COALESCE(s.name, e.assigned_scanner_id, e.requested_scanner_id) AS scanner_name, s.location, \
          e.execution_status, e.attempt_count, e.task_start_time, e.task_end_time, e.lease_expires_at, \
          e.maintenance_hold, (EXTRACT(EPOCH FROM e.maintenance_hold_until) * 1000)::BIGINT AS maintenance_hold_until_ms, \
@@ -1938,10 +2243,14 @@ async fn get_task(
          LEFT JOIN scan_projection_outbox p ON p.execution_id = e.id \
          LEFT JOIN scanner_info s ON s.scanner_id = COALESCE(e.assigned_scanner_id, e.requested_scanner_id) \
          WHERE e.task_id = $1 AND e.execution_status <> 'superseded' \
-         ORDER BY e.id;", &[&task_pk]).await {
+         ORDER BY e.shard_index NULLS LAST, e.id;", &[&task_pk]).await {
         Ok(rows) => rows,
         Err(error) => { error_logs_error(&req, "GetTaskExecutionsError", "load_task_executions", &error); return HttpResponse::InternalServerError().finish(); }
     };
+    let sharding_mode: String = task.get("sharding_mode");
+    let shard_total: i32 = task.get("shard_total");
+    let task_estimated_packets: i64 = task.get("estimated_packets");
+    let merged_shard_view = sharding_mode != "none" && query.execution_id.is_none();
     let selected_execution = query
         .execution_id
         .and_then(|id| {
@@ -1958,8 +2267,67 @@ async fn get_task(
         );
         return HttpResponse::InternalServerError().finish();
     };
+    let mut completed_shards = 0i64;
+    let mut running_shards = 0i64;
+    let mut pending_shards = 0i64;
+    let mut failed_shards = 0i64;
+    let mut cancelled_shards = 0i64;
+    let mut completed_packets = 0f64;
+    for row in &execution_rows {
+        let status: &str = row.get("execution_status");
+        let packets = row.get::<_, i64>("estimated_packets").max(0) as f64;
+        let pct = f64::from(row.get::<_, f32>("progress_pct").clamp(0.0, 100.0));
+        match status {
+            "succeeded" => {
+                completed_shards += 1;
+                completed_packets += packets;
+            }
+            "running" => {
+                running_shards += 1;
+                completed_packets += packets * (pct / 100.0);
+            }
+            "pending" => pending_shards += 1,
+            "failed" => failed_shards += 1,
+            "cancelled" => cancelled_shards += 1,
+            _ => {}
+        }
+    }
+    let sharding_progress_pct = if sharding_mode == "none" {
+        if task.get::<_, String>("task_status") == "succeeded" {
+            100.0
+        } else {
+            f64::from(selected_execution.get::<_, f32>("progress_pct"))
+        }
+    } else if task_estimated_packets > 0 {
+        (completed_packets / task_estimated_packets as f64 * 100.0).clamp(0.0, 100.0)
+    } else if shard_total > 0 {
+        (completed_shards as f64 / f64::from(shard_total) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let sharding_summary = json!({
+        "mode": sharding_mode,
+        "merged_view": merged_shard_view,
+        "total_shards": shard_total,
+        "expanded_shards": execution_rows.len(),
+        "completed_shards": completed_shards,
+        "running_shards": running_shards,
+        "pending_shards": pending_shards,
+        "failed_shards": failed_shards,
+        "cancelled_shards": cancelled_shards,
+        "estimated_packets": task_estimated_packets,
+        "progress_pct": (sharding_progress_pct * 10.0).round() / 10.0,
+    });
     let executions: Vec<Value> = execution_rows.iter().map(|row| serde_json::json!({
         "execution_id": row.get::<_, String>("execution_id"),
+        "execution_kind": row.get::<_, String>("execution_kind"),
+        "shard_index": row.get::<_, Option<i32>>("shard_index"),
+        "shard_targets": row.get::<_, Option<Vec<String>>>("shard_targets"),
+        "shard_ports": row.get::<_, Option<String>>("shard_ports"),
+        "estimated_packets": row.get::<_, i64>("estimated_packets"),
+        "progress_pct": row.get::<_, f32>("progress_pct"),
+        "measured_pps": row.get::<_, Option<f64>>("measured_pps"),
+        "rebalance_count": row.get::<_, i32>("rebalance_count"),
         "requested_scanner_id": row.get::<_, Option<String>>("requested_scanner_id"),
         "scanner_id": row.get::<_, Option<String>>("assigned_scanner_id"),
         "scanner_name": row.get::<_, Option<String>>("scanner_name"),
@@ -1977,6 +2345,7 @@ async fn get_task(
         "summary": {"ip_count": row.get::<_, i64>("ip_count"), "port_count": row.get::<_, i64>("port_count"), "result_count": row.get::<_, i64>("result_count")}
     })).collect();
     let (page, page_size, _) = task_result_pagination(query.page, query.page_size);
+    let expected_endpoint_after_len = if merged_shard_view { 4 } else { 3 };
     let after = match query
         .after
         .as_deref()
@@ -1984,21 +2353,48 @@ async fn get_task(
         .transpose()
     {
         Ok(value)
-            if value
-                .as_ref()
-                .is_none_or(|v| v.as_array().is_some_and(|a| a.len() == 3)) =>
+            if value.as_ref().is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|a| a.len() == expected_endpoint_after_len)
+            }) =>
         {
             value
         }
         _ => return HttpResponse::BadRequest().finish(),
     };
-    let ip_count = selected_execution.get::<_, i64>("ip_count");
-    let port_count = selected_execution.get::<_, i64>("port_count");
-    let result_count = selected_execution.get::<_, i64>("result_count");
+    let (ip_count, port_count, result_count) = if merged_shard_view {
+        execution_rows.iter().fold((0i64, 0i64, 0i64), |acc, row| {
+            (
+                acc.0.saturating_add(row.get::<_, i64>("ip_count")),
+                acc.1.saturating_add(row.get::<_, i64>("port_count")),
+                acc.2.saturating_add(row.get::<_, i64>("result_count")),
+            )
+        })
+    } else {
+        (
+            selected_execution.get::<_, i64>("ip_count"),
+            selected_execution.get::<_, i64>("port_count"),
+            selected_execution.get::<_, i64>("result_count"),
+        )
+    };
     let selected_execution_pk: i32 = selected_execution.get("id");
     let task_kind = task.get::<_, String>("task_kind");
     let generation_metadata = task.get::<_, Option<Value>>("generation_metadata");
     let stored_scan_profile = task.get::<_, String>("scan_profile");
+
+    let superseded_execution_ids: Vec<String> = if merged_shard_view {
+        connection
+            .query(
+                "SELECT execution_id FROM scan_task_execution \
+                 WHERE task_id = $1 AND execution_status = 'superseded';",
+                &[&task_pk],
+            )
+            .await
+            .map(|rows| rows.into_iter().map(|r| r.get("execution_id")).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // Load detailed execution lifecycle timestamps for the task detail timeline.
     // All lookups use primary/foreign key indexes and degrade gracefully on error.
@@ -2013,106 +2409,211 @@ async fn get_task(
         .flatten()
         .and_then(|row| row.get("ts"));
 
-    let upload_timeline = connection
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS batch_count, \
-             COALESCE(SUM(observation_count), 0)::BIGINT AS observation_count, \
-             (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::BIGINT AS first_batch_at, \
-             (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::BIGINT AS last_batch_at, \
-             COALESCE(BOOL_OR(is_final), FALSE) AS has_final_batch, \
-             MAX(protocol_version)::INT AS protocol_version, \
-             COUNT(*) FILTER (WHERE last_write_error IS NOT NULL)::BIGINT AS failed_batches \
-             FROM scan_result_batch WHERE execution_id = $1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .map(|row| {
-            json!({
-                "batch_count": row.get::<_, i64>("batch_count"),
-                "observation_count": row.get::<_, i64>("observation_count"),
-                "first_batch_at": row.get::<_, Option<i64>>("first_batch_at"),
-                "last_batch_at": row.get::<_, Option<i64>>("last_batch_at"),
-                "has_final_batch": row.get::<_, bool>("has_final_batch"),
-                "protocol_version": row.get::<_, Option<i32>>("protocol_version"),
-                "failed_batches": row.get::<_, i64>("failed_batches"),
-            })
-        });
+    let upload_timeline = if merged_shard_view {
+        connection
+            .query_one(
+                "SELECT COUNT(*)::BIGINT AS batch_count, \
+                 COALESCE(SUM(b.observation_count), 0)::BIGINT AS observation_count, \
+                 (EXTRACT(EPOCH FROM MIN(b.created_at)) * 1000)::BIGINT AS first_batch_at, \
+                 (EXTRACT(EPOCH FROM MAX(b.created_at)) * 1000)::BIGINT AS last_batch_at, \
+                 COALESCE(BOOL_OR(b.is_final), FALSE) AS has_final_batch, \
+                 MAX(b.protocol_version)::INT AS protocol_version, \
+                 COUNT(*) FILTER (WHERE b.last_write_error IS NOT NULL)::BIGINT AS failed_batches \
+                 FROM scan_result_batch b \
+                 JOIN scan_task_execution e ON e.id = b.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded';",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_one(
+                "SELECT COUNT(*)::BIGINT AS batch_count, \
+                 COALESCE(SUM(observation_count), 0)::BIGINT AS observation_count, \
+                 (EXTRACT(EPOCH FROM MIN(created_at)) * 1000)::BIGINT AS first_batch_at, \
+                 (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::BIGINT AS last_batch_at, \
+                 COALESCE(BOOL_OR(is_final), FALSE) AS has_final_batch, \
+                 MAX(protocol_version)::INT AS protocol_version, \
+                 COUNT(*) FILTER (WHERE last_write_error IS NOT NULL)::BIGINT AS failed_batches \
+                 FROM scan_result_batch WHERE execution_id = $1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .map(|row| {
+        json!({
+            "batch_count": row.get::<_, i64>("batch_count"),
+            "observation_count": row.get::<_, i64>("observation_count"),
+            "first_batch_at": row.get::<_, Option<i64>>("first_batch_at"),
+            "last_batch_at": row.get::<_, Option<i64>>("last_batch_at"),
+            "has_final_batch": row.get::<_, bool>("has_final_batch"),
+            "protocol_version": row.get::<_, Option<i32>>("protocol_version"),
+            "failed_batches": row.get::<_, i64>("failed_batches"),
+        })
+    });
 
-    let projection_timeline = connection
-        .query_opt(
-            "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS created_at, \
-             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
-             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
-             phase, processed_endpoints, attempts, last_error \
-             FROM scan_projection_outbox WHERE execution_id = $1 LIMIT 1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|row| {
-            json!({
-                "created_at": row.get::<_, Option<i64>>("created_at"),
-                "processed_at": row.get::<_, Option<i64>>("processed_at"),
-                "updated_at": row.get::<_, Option<i64>>("updated_at"),
-                "phase": row.get::<_, String>("phase"),
-                "processed_endpoints": row.get::<_, i64>("processed_endpoints"),
-                "attempts": row.get::<_, i32>("attempts"),
-                "last_error": row.get::<_, Option<String>>("last_error"),
-            })
-        });
+    let projection_timeline = if merged_shard_view {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM MIN(p.created_at)) * 1000)::BIGINT AS created_at, \
+                 CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(p.processed_at) THEN (EXTRACT(EPOCH FROM MAX(p.processed_at)) * 1000)::BIGINT ELSE NULL END AS processed_at, \
+                 (EXTRACT(EPOCH FROM MAX(p.updated_at)) * 1000)::BIGINT AS updated_at, \
+                 CASE WHEN COUNT(*) = 0 THEN NULL WHEN COUNT(*) = COUNT(p.processed_at) THEN 'completed' ELSE 'running' END AS phase, \
+                 COALESCE(SUM(p.processed_endpoints), 0)::BIGINT AS processed_endpoints, \
+                 COALESCE(MAX(p.attempts), 0)::INT AS attempts, \
+                 MAX(p.last_error) AS last_error \
+                 FROM scan_projection_outbox p \
+                 JOIN scan_task_execution e ON e.id = p.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded' \
+                 HAVING COUNT(*) > 0;",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS created_at, \
+                 (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+                 (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+                 phase, processed_endpoints, attempts, last_error \
+                 FROM scan_projection_outbox WHERE execution_id = $1 LIMIT 1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .flatten()
+    .map(|row| {
+        json!({
+            "created_at": row.get::<_, Option<i64>>("created_at"),
+            "processed_at": row.get::<_, Option<i64>>("processed_at"),
+            "updated_at": row.get::<_, Option<i64>>("updated_at"),
+            "phase": row.get::<_, Option<String>>("phase").unwrap_or_default(),
+            "processed_endpoints": row.get::<_, i64>("processed_endpoints"),
+            "attempts": row.get::<_, i32>("attempts"),
+            "last_error": row.get::<_, Option<String>>("last_error"),
+        })
+    });
 
-    let os_detection_timeline = connection
-        .query_opt(
-            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
-             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
-             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
-             attempts, last_error \
-             FROM os_detection_outbox WHERE execution_id = $1 \
-             ORDER BY ruleset_revision DESC LIMIT 1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|row| {
-            json!({
-                "available_at": row.get::<_, Option<i64>>("available_at"),
-                "processed_at": row.get::<_, Option<i64>>("processed_at"),
-                "updated_at": row.get::<_, Option<i64>>("updated_at"),
-                "attempts": row.get::<_, i32>("attempts"),
-                "last_error": row.get::<_, Option<String>>("last_error"),
-            })
-        });
+    let os_detection_timeline = if merged_shard_view {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM MIN(o.available_at)) * 1000)::BIGINT AS available_at, \
+                 CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(o.processed_at) THEN (EXTRACT(EPOCH FROM MAX(o.processed_at)) * 1000)::BIGINT ELSE NULL END AS processed_at, \
+                 (EXTRACT(EPOCH FROM MAX(o.updated_at)) * 1000)::BIGINT AS updated_at, \
+                 COALESCE(MAX(o.attempts), 0)::INT AS attempts, \
+                 MAX(o.last_error) AS last_error \
+                 FROM os_detection_outbox o \
+                 JOIN scan_task_execution e ON e.id = o.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded' \
+                 HAVING COUNT(*) > 0;",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+                 (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+                 (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+                 attempts, last_error \
+                 FROM os_detection_outbox WHERE execution_id = $1 \
+                 ORDER BY ruleset_revision DESC LIMIT 1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .flatten()
+    .map(|row| {
+        json!({
+            "available_at": row.get::<_, Option<i64>>("available_at"),
+            "processed_at": row.get::<_, Option<i64>>("processed_at"),
+            "updated_at": row.get::<_, Option<i64>>("updated_at"),
+            "attempts": row.get::<_, i32>("attempts"),
+            "last_error": row.get::<_, Option<String>>("last_error"),
+        })
+    });
 
-    let web_detection_timeline = connection
-        .query_opt(
-            "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
-             (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
-             (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
-             attempts, last_error \
-             FROM web_detection_outbox WHERE execution_id = $1 \
-             ORDER BY ruleset_revision DESC LIMIT 1;",
-            &[&selected_execution_pk],
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|row| {
-            json!({
-                "available_at": row.get::<_, Option<i64>>("available_at"),
-                "processed_at": row.get::<_, Option<i64>>("processed_at"),
-                "updated_at": row.get::<_, Option<i64>>("updated_at"),
-                "attempts": row.get::<_, i32>("attempts"),
-                "last_error": row.get::<_, Option<String>>("last_error"),
-            })
-        });
+    let web_detection_timeline = if merged_shard_view {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM MIN(w.available_at)) * 1000)::BIGINT AS available_at, \
+                 CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(w.processed_at) THEN (EXTRACT(EPOCH FROM MAX(w.processed_at)) * 1000)::BIGINT ELSE NULL END AS processed_at, \
+                 (EXTRACT(EPOCH FROM MAX(w.updated_at)) * 1000)::BIGINT AS updated_at, \
+                 COALESCE(MAX(w.attempts), 0)::INT AS attempts, \
+                 MAX(w.last_error) AS last_error \
+                 FROM web_detection_outbox w \
+                 JOIN scan_task_execution e ON e.id = w.execution_id \
+                 WHERE e.task_id = $1 AND e.execution_status <> 'superseded' \
+                 HAVING COUNT(*) > 0;",
+                &[&task_pk],
+            )
+            .await
+    } else {
+        connection
+            .query_opt(
+                "SELECT (EXTRACT(EPOCH FROM available_at) * 1000)::BIGINT AS available_at, \
+                 (EXTRACT(EPOCH FROM processed_at) * 1000)::BIGINT AS processed_at, \
+                 (EXTRACT(EPOCH FROM updated_at) * 1000)::BIGINT AS updated_at, \
+                 attempts, last_error \
+                 FROM web_detection_outbox WHERE execution_id = $1 \
+                 ORDER BY ruleset_revision DESC LIMIT 1;",
+                &[&selected_execution_pk],
+            )
+            .await
+    }
+    .ok()
+    .flatten()
+    .map(|row| {
+        json!({
+            "available_at": row.get::<_, Option<i64>>("available_at"),
+            "processed_at": row.get::<_, Option<i64>>("processed_at"),
+            "updated_at": row.get::<_, Option<i64>>("updated_at"),
+            "attempts": row.get::<_, i32>("attempts"),
+            "last_error": row.get::<_, Option<String>>("last_error"),
+        })
+    });
+
+    let aggregated_projection_status = if merged_shard_view {
+        let statuses: Vec<&str> = execution_rows
+            .iter()
+            .map(|row| row.get::<_, &str>("projection_status"))
+            .collect();
+        if statuses.iter().all(|&s| s == "not_applicable") {
+            "not_applicable".to_owned()
+        } else if statuses.contains(&"retrying") {
+            "retrying".to_owned()
+        } else if statuses.contains(&"running") {
+            "running".to_owned()
+        } else if statuses.contains(&"pending") {
+            "pending".to_owned()
+        } else if !statuses.is_empty()
+            && statuses.iter().all(|&s| s == "ready")
+            && completed_shards >= i64::from(shard_total)
+        {
+            "ready".to_owned()
+        } else if statuses.contains(&"ready") {
+            "running".to_owned()
+        } else {
+            "not_started".to_owned()
+        }
+    } else {
+        selected_execution.get::<_, String>("projection_status")
+    };
+    let merged_maintenance_hold = execution_rows
+        .iter()
+        .any(|row| row.get::<_, bool>("maintenance_hold"));
+    let merged_maintenance_hold_until = execution_rows
+        .iter()
+        .filter_map(|row| row.get::<_, Option<i64>>("maintenance_hold_until_ms"))
+        .max();
 
     let execution_timeline = json!({
         "routing_updated_at": routing_updated_at,
-        "maintenance_hold": selected_execution.get::<_, bool>("maintenance_hold"),
-        "maintenance_hold_until": selected_execution.get::<_, Option<i64>>("maintenance_hold_until_ms"),
+        "maintenance_hold": if merged_shard_view { merged_maintenance_hold } else { selected_execution.get::<_, bool>("maintenance_hold") },
+        "maintenance_hold_until": if merged_shard_view { merged_maintenance_hold_until } else { selected_execution.get::<_, Option<i64>>("maintenance_hold_until_ms") },
         "upload": upload_timeline,
         "projection": projection_timeline,
         "os_detection": os_detection_timeline,
@@ -2123,11 +2624,25 @@ async fn get_task(
     drop(connection);
     let allow_web = crate::access::allows_web_detection(&req, &user);
     let allow_service = crate::access::allows_service_identification(&req, &user);
+    let es_filter_field = if merged_shard_view {
+        "task_id"
+    } else {
+        "execution_id"
+    };
+    let selected_exec_id_str: String = selected_execution.get("execution_id");
+    let es_filter_value = if merged_shard_view {
+        task_id.as_str()
+    } else {
+        selected_exec_id_str.as_str()
+    };
     let (results, next_after, endpoint_results_available) =
         if should_load_endpoint_results(&task_kind, result_count) {
             match load_execution_results_from_elasticsearch(
                 elasticsearch.get_ref(),
-                selected_execution.get::<_, String>("execution_id").as_str(),
+                es_filter_field,
+                es_filter_value,
+                &superseded_execution_ids,
+                merged_shard_view,
                 after,
                 page_size,
                 allow_web,
@@ -2144,6 +2659,7 @@ async fn get_task(
         } else {
             (Vec::new(), None, true)
         };
+    let expected_vuln_after_len = if merged_shard_view { 3 } else { 2 };
     let vulnerability_after = match query
         .vulnerability_after
         .as_deref()
@@ -2151,9 +2667,10 @@ async fn get_task(
         .transpose()
     {
         Ok(value)
-            if value
-                .as_ref()
-                .is_none_or(|v| v.as_array().is_some_and(|a| a.len() == 2)) =>
+            if value.as_ref().is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|a| a.len() == expected_vuln_after_len)
+            }) =>
         {
             value
         }
@@ -2163,7 +2680,10 @@ async fn get_task(
         if should_load_vulnerabilities(&task_kind, &stored_scan_profile, result_count) {
             match load_vulnerabilities_from_elasticsearch(
                 elasticsearch.get_ref(),
-                selected_execution.get::<_, String>("execution_id").as_str(),
+                es_filter_field,
+                es_filter_value,
+                &superseded_execution_ids,
+                merged_shard_view,
                 vulnerability_after,
             )
             .await
@@ -2193,6 +2713,46 @@ async fn get_task(
                     || access.legacy_user()
                     || task.get::<_, Option<i64>>("user_access_version") == Some(access.version))
         });
+    let response_start_time = if merged_shard_view {
+        task.get::<_, Option<i64>>("task_start_time")
+    } else {
+        selected_execution.get::<_, Option<i64>>("task_start_time")
+    };
+    let response_end_time = if merged_shard_view {
+        task.get::<_, Option<i64>>("task_end_time")
+    } else {
+        selected_execution.get::<_, Option<i64>>("task_end_time")
+    };
+    let response_scanner_id = if merged_shard_view {
+        None
+    } else {
+        selected_execution.get::<_, Option<String>>("assigned_scanner_id")
+    };
+    let response_scanner_name = if merged_shard_view {
+        None
+    } else {
+        selected_execution.get::<_, Option<String>>("scanner_name")
+    };
+    let response_lease_expires_at = if merged_shard_view {
+        None
+    } else {
+        selected_execution.get::<_, Option<i64>>("lease_expires_at")
+    };
+    let response_attempt_count = if merged_shard_view {
+        task.get::<_, i32>("attempt_count")
+    } else {
+        selected_execution.get::<_, i32>("attempt_count")
+    };
+    let response_failure_reason = if merged_shard_view {
+        task.get::<_, Option<String>>("failure_reason")
+    } else {
+        selected_execution.get::<_, Option<String>>("failure_reason")
+    };
+    let response_cancel_requested = if merged_shard_view {
+        task.get::<_, bool>("cancel_requested")
+    } else {
+        selected_execution.get::<_, bool>("cancel_requested")
+    };
     HttpResponse::Ok().json(serde_json::json!({
         "success": true,
         "data": {
@@ -2204,8 +2764,8 @@ async fn get_task(
             "task_initiator": task.get::<_, String>("task_initiator"),
             "task_level": task.get::<_, i32>("task_level"),
             "task_create_time": task.get::<_, i64>("task_create_time"),
-            "task_start_time": selected_execution.get::<_, Option<i64>>("task_start_time"),
-            "task_end_time": selected_execution.get::<_, Option<i64>>("task_end_time"),
+            "task_start_time": response_start_time,
+            "task_end_time": response_end_time,
             "task_status": task.get::<_, String>("task_status"),
             "dispatch_mode": task.get::<_, String>("dispatch_mode"),
             "routing": routing,
@@ -2219,16 +2779,17 @@ async fn get_task(
             "task_scan_profile": stored_scan_profile,
             "scan_plan": task.get::<_, Value>("scan_plan"),
             "dns_resolvers": task.get::<_, Value>("dns_resolvers"),
-            "selected_execution_id": selected_execution.get::<_, String>("execution_id"),
-            "projection_status": selected_execution.get::<_, String>("projection_status"),
+            "selected_execution_id": if merged_shard_view { Value::Null } else { json!(selected_execution.get::<_, String>("execution_id")) },
+            "sharding": sharding_summary,
+            "projection_status": aggregated_projection_status,
             "execution_timeline": execution_timeline,
             "executions": executions,
-            "scanner_id": selected_execution.get::<_, Option<String>>("assigned_scanner_id"),
-            "scanner_name": selected_execution.get::<_, Option<String>>("scanner_name"),
-            "lease_expires_at": selected_execution.get::<_, Option<i64>>("lease_expires_at"),
-            "attempt_count": selected_execution.get::<_, i32>("attempt_count"),
-            "failure_reason": selected_execution.get::<_, Option<String>>("failure_reason"),
-            "cancel_requested": selected_execution.get::<_, bool>("cancel_requested"),
+            "scanner_id": response_scanner_id,
+            "scanner_name": response_scanner_name,
+            "lease_expires_at": response_lease_expires_at,
+            "attempt_count": response_attempt_count,
+            "failure_reason": response_failure_reason,
+            "cancel_requested": response_cancel_requested,
             "retry_of_task_id": task.get::<_, Option<String>>("retry_of_task_id"),
             "remarks": task.get::<_, Option<String>>("remarks"),
             "summary": {
@@ -2251,6 +2812,252 @@ async fn get_task(
                 "total_items": port_count,
                 "total_pages": if port_count == 0 { 1 } else { (port_count + page_size - 1) / page_size },
             }
+        }
+    }))
+}
+
+/// Requeue only failed or cancelled shard executions of a sharded task without
+/// re-running already succeeded shards (prefix/shard-level resume).
+#[post("/api/task/{task_id}/retry-failed-shards")]
+pub(crate) async fn retry_failed_shards(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    task_id: web::Path<Uuid>,
+    user: UserBaseI,
+) -> impl Responder {
+    let public_task_id = task_id.into_inner().to_string();
+    let mut connection = match pool.get().await {
+        Ok(connection) => connection,
+        Err(error) => {
+            error_logs_error(
+                &req,
+                "RetryFailedShardsPoolError",
+                "acquire_connection",
+                &error,
+            );
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+    let tx = match connection.transaction().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            error_logs_error(
+                &req,
+                "RetryFailedShardsTxError",
+                "begin_transaction",
+                &error,
+            );
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+    let task_row = match tx
+        .query_opt(
+            "SELECT id, user_id, sharding_mode, user_access_version, api_client_id, generation_metadata \
+             FROM scan_task WHERE task_id = $1 AND ($2 = 1 OR user_id = $3) FOR UPDATE",
+            &[&public_task_id, &user.role, &user.id],
+        )
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return HttpResponse::NotFound()
+                .json(json!({"success": false, "message": "任务不存在或无权操作"}));
+        }
+        Err(error) => {
+            error_logs_error(&req, "RetryFailedShardsLoadError", "load_task", &error);
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+    if task_row.get::<_, Option<i32>>("api_client_id").is_some() {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "开放平台任务须通过原应用重试"}));
+    }
+    let owner_id: i32 = task_row.get("user_id");
+    let user_access_version: Option<i64> = task_row.get("user_access_version");
+    let current_access = crate::access::Access::from_request(&req);
+    if current_access.as_ref().is_some_and(|access| {
+        access.role != 1
+            && (access.legacy_user()
+                || !access.allows(crate::access::Permission::RetryScan)
+                || user_access_version != Some(access.version))
+    }) {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "任务与当前授权不一致，请重新创建"}));
+    }
+    if let Err(error) =
+        crate::access::ensure_scan_authorized(&tx, owner_id, user_access_version).await
+    {
+        return crate::handlers::access::update_error(error);
+    }
+    let owner_is_legacy: bool = match tx
+        .query_one(
+            "SELECT role=2 AND access_policy IS NULL FROM users WHERE id=$1",
+            &[&owner_id],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(error) => {
+            error_logs_error(
+                &req,
+                "RetryFailedShardsOwnerCheckError",
+                "check_task_owner",
+                &error,
+            );
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+    if owner_is_legacy {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "任务属主必须配置显式扫描授权"}));
+    }
+    let generation_metadata: Option<Value> = task_row.get("generation_metadata");
+    if generation_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.get("automatic_domain").is_some())
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "旧版自动域名发现任务已下线"}));
+    }
+    if generation_metadata
+        .as_ref()
+        .and_then(|m| m.get("target_monitor"))
+        .is_some()
+    {
+        return HttpResponse::Forbidden()
+            .json(json!({"success": false, "message": "请从原监控规则重新运行此任务"}));
+    }
+    let sharding_mode: String = task_row.get("sharding_mode");
+    if sharding_mode == "none" {
+        return HttpResponse::BadRequest()
+            .json(json!({"success": false, "message": "当前任务不是分片任务，请使用普通重试"}));
+    }
+    let task_pk: i32 = task_row.get("id");
+    let failed_rows = match tx
+        .query(
+            "SELECT e.id, e.shard_index, e.shard_targets::text[] AS shard_targets, \
+             e.shard_ports, e.estimated_packets, e.masscan_seed, \
+             EXISTS(SELECT 1 FROM scan_result_batch b WHERE b.execution_id = e.id) AS has_receipts \
+             FROM scan_task_execution e \
+             WHERE e.task_id = $1 AND e.execution_kind = 'shard' \
+               AND e.execution_status IN ('failed', 'cancelled') \
+             ORDER BY e.shard_index NULLS LAST, e.id FOR UPDATE",
+            &[&task_pk],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            error_logs_error(
+                &req,
+                "RetryFailedShardsQueryError",
+                "load_failed_shards",
+                &error,
+            );
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+    if failed_rows.is_empty() {
+        return HttpResponse::BadRequest()
+            .json(json!({"success": false, "message": "没有需要重跑的失败或已取消分片"}));
+    }
+    let now_ms = crate::clock::get_unix_epoch_ms();
+    let mut retried_count = 0usize;
+    for row in failed_rows {
+        let exec_pk: i32 = row.get("id");
+        let has_receipts: bool = row.get("has_receipts");
+        let result = if has_receipts {
+            let shard_index: Option<i32> = row.get("shard_index");
+            let shard_targets: Option<Vec<String>> = row.get("shard_targets");
+            let shard_ports: Option<String> = row.get("shard_ports");
+            let estimated_packets: i64 = row.get("estimated_packets");
+            let masscan_seed: Option<i64> = row.get("masscan_seed");
+            let supersede = tx
+                .execute(
+                    "UPDATE scan_task_execution SET execution_status = 'superseded', \
+                     lease_expires_at = NULL, task_end_time = COALESCE(task_end_time, $2), \
+                     cancel_requested = false, cancel_reason = NULL \
+                     WHERE id = $1",
+                    &[&exec_pk, &now_ms],
+                )
+                .await;
+            if let Err(error) = supersede {
+                Err(error)
+            } else {
+                tx.execute(
+                    "INSERT INTO scan_task_execution \
+                     (execution_id, task_id, execution_kind, shard_index, shard_targets, shard_ports, estimated_packets, masscan_seed) \
+                     VALUES ($1, $2, 'shard', $3, \
+                       CASE WHEN $4::text[] IS NULL THEN NULL ELSE ARRAY(SELECT inet(unnest($4::text[]))) END, \
+                       $5, $6, $7)",
+                    &[
+                        &Uuid::now_v7().to_string(),
+                        &task_pk,
+                        &shard_index,
+                        &shard_targets,
+                        &shard_ports,
+                        &estimated_packets,
+                        &masscan_seed,
+                    ],
+                )
+                .await
+            }
+        } else {
+            tx.execute(
+                "UPDATE scan_task_execution SET execution_status = 'pending', \
+                 assigned_scanner_id = NULL, task_start_time = NULL, task_end_time = NULL, \
+                 lease_expires_at = NULL, cancel_requested = false, cancel_reason = NULL, \
+                 failure_reason = NULL, attempt_count = 0, recovery_failure_count = 0, \
+                 low_pps_strikes = 0, progress_pct = 0 \
+                 WHERE id = $1",
+                &[&exec_pk],
+            )
+            .await
+        };
+        if let Err(error) = result {
+            error_logs_error(
+                &req,
+                "RetryFailedShardsUpdateError",
+                "requeue_shard",
+                &error,
+            );
+            return HttpResponse::InternalServerError().finish();
+        }
+        retried_count += 1;
+    }
+    if let Err(error) = crate::scan_control::dispatch::refresh_task_aggregate(&tx, task_pk).await {
+        error_logs_error(
+            &req,
+            "RetryFailedShardsAggregateError",
+            "refresh_task_aggregate",
+            &error,
+        );
+        return HttpResponse::InternalServerError().finish();
+    }
+    let mut audit_event =
+        crate::audit::AuditEvent::user("task", "task.retry_failed_shards", "success", &user)
+            .resource("task", &public_task_id);
+    audit_event.changes = Some(json!({"retried_shards": retried_count}));
+    audit_event.response_status = Some(200);
+    if let Err(error) = crate::audit::write(
+        &tx,
+        &crate::audit::AuditContext::from_request(&req),
+        &audit_event,
+    )
+    .await
+    {
+        error_logs_error(&req, "RetryFailedShardsAuditError", "write_audit", &error);
+        return HttpResponse::InternalServerError().finish();
+    }
+    if let Err(error) = tx.commit().await {
+        error_logs_error(&req, "RetryFailedShardsCommitError", "commit", &error);
+        return HttpResponse::InternalServerError().finish();
+    }
+    HttpResponse::Ok().json(json!({
+        "success": true,
+        "data": {
+            "task_id": public_task_id,
+            "retried_shards": retried_count,
         }
     }))
 }
@@ -3362,6 +4169,7 @@ async fn current_task_handler(
         pool.get_ref(),
         query.scannerid,
         query.taskid,
+        query.executionid,
         query.uploadid,
         recovery_failure,
         token,
@@ -3396,6 +4204,7 @@ async fn apply_task_handler(
     pool: web::Data<Pool>,
     security: web::Data<SecurityConfig>,
     maintenance: web::Data<SystemMaintenanceState>,
+    runtime_settings: Option<web::Data<crate::runtime_config::RuntimeSettings>>,
 ) -> impl Responder {
     let database_conn = pool.get_ref();
     let token = req
@@ -3476,11 +4285,16 @@ async fn apply_task_handler(
             ),
         }
     }
-    match apply_task(
+    let sharding_cfg = match runtime_settings.as_ref() {
+        Some(rs) => Some(rs.scan_sharding.get().await.value),
+        None => None,
+    };
+    match crate::scan_control::dispatch::apply_task_with_sharding_config(
         database_conn,
         scanner_id.scannerid,
         token,
         &security.scanner_token_pepper,
+        sharding_cfg.as_ref(),
     )
     .await
     {
@@ -3844,6 +4658,26 @@ mod tests {
             ])
         );
         assert!(!body.to_string().contains("\"_id\""));
+
+        let excluded = vec!["exec-superseded-1".to_owned()];
+        let merged = super::vulnerability_search_body_for(
+            "task_id",
+            "019c0000-0000-7000-8000-000000000001",
+            &excluded,
+            true,
+        );
+        assert_eq!(
+            merged["query"]["bool"]["must_not"],
+            json!([{"terms": {"execution_id": ["exec-superseded-1"]}}])
+        );
+        assert_eq!(
+            merged["sort"],
+            json!([
+                {"observed_at": {"order": "desc", "format": "epoch_millis"}},
+                {"observation_key": "asc"},
+                {"execution_id": "asc"}
+            ])
+        );
     }
 
     #[test]
@@ -3992,6 +4826,8 @@ mod tests {
                 "domain_probe".into(),
             ],
             explicit_dns_resolvers: true,
+            supports_sharding: true,
+            supports_masscan_resume: true,
             service_protocols: [
                 "dns_udp",
                 "enip_udp",
@@ -4032,6 +4868,8 @@ mod tests {
             profiles: vec!["run_arbitrary_command".into()],
             stages: vec!["port_discovery".into()],
             explicit_dns_resolvers: false,
+            supports_sharding: false,
+            supports_masscan_resume: false,
             service_protocols: vec![],
             c2_active_probes: vec![],
             max_service_probes: 0,
@@ -4189,6 +5027,7 @@ mod tests {
             success: true,
             lease: Some(ScannerHeartbeatLease {
                 task_id,
+                execution_id: None,
                 status: "lost",
                 expires_at_ms: None,
                 ttl_ms: crate::scan_control::dispatch::TASK_LEASE_MS,

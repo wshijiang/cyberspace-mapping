@@ -21,7 +21,7 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
-    fn column(self) -> &'static str {
+    pub(crate) fn column(self) -> &'static str {
         match self {
             Self::TotpBinding => "account_binding_verified_until",
             Self::ProfileUpdate => "account_profile_verified_until",
@@ -30,12 +30,22 @@ impl Purpose {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::TotpBinding => "totp_binding",
             Self::ProfileUpdate => "profile_update",
             Self::SsoConfiguration => "sso_configuration",
             Self::OidcLink => "oidc_link",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "totp_binding" => Some(Self::TotpBinding),
+            "profile_update" => Some(Self::ProfileUpdate),
+            "sso_configuration" => Some(Self::SsoConfiguration),
+            "oidc_link" => Some(Self::OidcLink),
+            _ => None,
         }
     }
 }
@@ -82,6 +92,14 @@ fn session_ineligible() -> ApiError {
         StatusCode::FORBIDDEN,
         "session_ineligible",
         "当前会话不可用于此操作",
+    )
+}
+
+fn totp_code_reused() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "totp_code_reused",
+        "该 2FA 验证码刚已使用，请等待认证器刷新下一组 6 位验证码",
     )
 }
 
@@ -133,30 +151,75 @@ pub(crate) struct VerificationMethods {
     password: bool,
     totp: bool,
     email: bool,
+    sso: bool,
     default_method: Option<&'static str>,
     password_change_allowed: bool,
 }
 
 impl VerificationMethods {
-    fn for_session(account: &Row, sso_session: bool, purpose: Option<Purpose>) -> Self {
-        let sso_only = account.get::<_, bool>("sso_only");
-        let password = sso_session && !sso_only;
-        let totp = !(sso_only && purpose == Some(Purpose::TotpBinding))
-            && account.get::<_, Option<bool>>("enable_2fa") == Some(true)
-            && account
-                .get::<_, Option<&str>>("totp_secret")
-                .is_some_and(|secret| !secret.is_empty());
-        let email = email::address(account).is_some();
-        let default_method = [(password, "password"), (totp, "totp"), (email, "email")]
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        sso_only: bool,
+        sso_session: bool,
+        purpose: Option<Purpose>,
+        enable_2fa: bool,
+        has_totp_secret: bool,
+        has_email: bool,
+        smtp_ready: bool,
+        sso_reauth_ready: bool,
+    ) -> Self {
+        let totp =
+            !(sso_only && purpose == Some(Purpose::TotpBinding)) && enable_2fa && has_totp_secret;
+        let email = smtp_ready && has_email;
+        let password = !sso_only && (sso_session || (!totp && !email));
+        let sso = sso_session && sso_reauth_ready;
+        let ordered = if sso_session {
+            [
+                (password, "password"),
+                (totp, "totp"),
+                (email, "email"),
+                (sso, "sso"),
+            ]
+        } else {
+            [
+                (totp, "totp"),
+                (email, "email"),
+                (password, "password"),
+                (sso, "sso"),
+            ]
+        };
+        let default_method = ordered
             .into_iter()
             .find_map(|(allowed, method)| allowed.then_some(method));
         Self {
             password,
             totp,
             email,
+            sso,
             default_method,
             password_change_allowed: !sso_only,
         }
+    }
+
+    fn for_session(
+        account: &Row,
+        sso_session: bool,
+        purpose: Option<Purpose>,
+        smtp_ready: bool,
+        sso_reauth_ready: bool,
+    ) -> Self {
+        Self::compute(
+            account.get::<_, bool>("sso_only"),
+            sso_session,
+            purpose,
+            account.get::<_, Option<bool>>("enable_2fa") == Some(true),
+            account
+                .get::<_, Option<&str>>("totp_secret")
+                .is_some_and(|secret| !secret.is_empty()),
+            email::address(account).is_some(),
+            smtp_ready,
+            sso_reauth_ready,
+        )
     }
 }
 
@@ -175,17 +238,29 @@ pub(crate) async fn session_is_oidc(pool: &Pool, user_id: i32, token: &str) -> R
     Ok(row.get("sso_session"))
 }
 
+#[cfg(test)]
 pub(crate) async fn verification_methods(
     pool: &Pool,
     user_id: i32,
     token: &str,
     purpose: Option<Purpose>,
 ) -> Result<VerificationMethods> {
-    let row = pool
-        .get()
-        .await?
+    verification_methods_with_sso(pool, user_id, token, purpose, None).await
+}
+
+pub(crate) async fn verification_methods_with_sso(
+    pool: &Pool,
+    user_id: i32,
+    token: &str,
+    purpose: Option<Purpose>,
+    sso_provider: Option<&crate::sso::provider::Provider>,
+) -> Result<VerificationMethods> {
+    let client = pool.get().await?;
+    let row = client
         .query_opt(
-            "SELECT u.enable_2fa,u.totp_secret,u.email,u.sso_only,s.oidc_identity_id IS NOT NULL AS sso_session
+            "SELECT u.enable_2fa,u.totp_secret,u.email,u.sso_only,
+                    s.oidc_identity_id,
+                    s.oidc_identity_id IS NOT NULL AS sso_session
              FROM session s JOIN users u ON u.id=s.user_id
              WHERE s.user_id=$1 AND s.token=$2 AND s.is_enable AND s.deleted_at IS NULL AND s.totp_verify_successful
                AND s.create_time+s.ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000
@@ -194,11 +269,71 @@ pub(crate) async fn verification_methods(
         )
         .await?
         .ok_or_else(session_ineligible)?;
+    let sso_session: bool = row.get("sso_session");
+    let smtp_ready = email::smtp_ready(&client).await?;
+    let sso_reauth_ready = if sso_session {
+        if let Some(provider) = sso_provider {
+            let identity_id: Option<i64> = row.get("oidc_identity_id");
+            crate::sso::browser::reauth_available(&client, provider, user_id, identity_id).await?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     Ok(VerificationMethods::for_session(
         &row,
-        row.get("sso_session"),
+        sso_session,
         purpose,
+        smtp_ready,
+        sso_reauth_ready,
     ))
+}
+
+pub(crate) async fn is_verified(
+    pool: &Pool,
+    user_id: i32,
+    token: &str,
+    purpose: Option<Purpose>,
+) -> Result<bool> {
+    let client = pool.get().await?;
+    if let Some(purpose) = purpose {
+        let verified = client
+            .query_opt(
+                &format!(
+                    "SELECT id FROM session WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
+                     AND totp_verify_successful AND {}>clock_timestamp()
+                     AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000",
+                    purpose.column()
+                ),
+                &[&token, &user_id],
+            )
+            .await?
+            .is_some();
+        return Ok(verified);
+    }
+    let session_active = client
+        .query_opt(
+            "SELECT id FROM session WHERE token=$1 AND user_id=$2 AND is_enable AND deleted_at IS NULL
+             AND totp_verify_successful
+             AND create_time+ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000",
+            &[&token, &user_id],
+        )
+        .await?
+        .is_some();
+    if !session_active {
+        return Ok(false);
+    }
+    let hash = crate::open_api::fingerprint(token.as_bytes());
+    let verified = client
+        .query_opt(
+            "SELECT user_id FROM api_console_verification
+             WHERE session_hash=$1 AND user_id=$2 AND expires_at>NOW()",
+            &[&hash, &user_id],
+        )
+        .await?
+        .is_some();
+    Ok(verified)
 }
 
 pub(crate) async fn require_recent(
@@ -254,6 +389,33 @@ pub(crate) enum Verification {
     Denied(ApiError),
 }
 
+async fn verification_rate_limited(tx: &Transaction<'_>, user_id: i32) -> Result<bool> {
+    let limited = tx
+        .query_opt(
+            "SELECT attempts FROM api_console_verification_attempt
+             WHERE user_id=$1 AND bucket_start=date_trunc('minute',NOW()) AND attempts>=5
+             FOR UPDATE",
+            &[&user_id],
+        )
+        .await?
+        .is_some();
+    Ok(limited)
+}
+
+async fn consume_verification_attempt(tx: &Transaction<'_>, user_id: i32) -> Result<bool> {
+    let allowed = tx
+        .query_opt(
+            "INSERT INTO api_console_verification_attempt(user_id,bucket_start,attempts)
+             VALUES($1,date_trunc('minute',NOW()),1)
+             ON CONFLICT(user_id,bucket_start) DO UPDATE SET attempts=api_console_verification_attempt.attempts+1
+             WHERE api_console_verification_attempt.attempts<5 RETURNING attempts",
+            &[&user_id],
+        )
+        .await?
+        .is_some();
+    Ok(allowed)
+}
+
 /// All credential checks take the account lock before the session lock.
 pub(crate) async fn verify_credentials(
     tx: &Transaction<'_>,
@@ -265,17 +427,41 @@ pub(crate) async fn verify_credentials(
 ) -> Result<Verification> {
     let account = lock_account(tx, user_id).await?;
     let session = lock_session(tx, user_id, session_token, true).await?;
-    if tx.query_opt(
-        "INSERT INTO api_console_verification_attempt(user_id,bucket_start,attempts)
-         VALUES($1,date_trunc('minute',NOW()),1)
-         ON CONFLICT(user_id,bucket_start) DO UPDATE SET attempts=api_console_verification_attempt.attempts+1
-         WHERE api_console_verification_attempt.attempts<5 RETURNING attempts",
-        &[&user_id],
-    ).await?.is_none() {
+    if verification_rate_limited(tx, user_id).await? {
         return Ok(Verification::Denied(rate_limited()));
     }
     let session_id = session.get("id");
-    let methods = VerificationMethods::for_session(&account, session.get("sso_session"), purpose);
+    let smtp_ready = email::smtp_ready(tx).await?;
+    let methods = VerificationMethods::for_session(
+        &account,
+        session.get("sso_session"),
+        purpose,
+        smtp_ready,
+        false,
+    );
+    if let Credential::Totp(totp) = credential
+        && methods.totp
+    {
+        return match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
+            TotpCheck::Reused => Ok(Verification::Denied(totp_code_reused())),
+            TotpCheck::RateLimited => Ok(Verification::Denied(rate_limited())),
+            TotpCheck::Accepted => {
+                if !consume_verification_attempt(tx, user_id).await? {
+                    return Ok(Verification::Denied(rate_limited()));
+                }
+                Ok(Verification::Accepted(session_id))
+            }
+            TotpCheck::Rejected => {
+                if !consume_verification_attempt(tx, user_id).await? {
+                    return Ok(Verification::Denied(rate_limited()));
+                }
+                Ok(Verification::Denied(invalid_verification()))
+            }
+        };
+    }
+    if !consume_verification_attempt(tx, user_id).await? {
+        return Ok(Verification::Denied(rate_limited()));
+    }
     let valid = match credential {
         Credential::Password(password) if methods.password => {
             crate::identity::verify_password(password, account.get::<_, &str>("password"))
@@ -291,13 +477,6 @@ pub(crate) async fn verify_credentials(
                 encryption_key,
             )
             .await?
-        }
-        Credential::Totp(totp) if methods.totp => {
-            match check_active_totp(tx, user_id, &account, totp, encryption_key).await? {
-                TotpCheck::Accepted => true,
-                TotpCheck::Rejected => false,
-                TotpCheck::RateLimited => return Ok(Verification::Denied(rate_limited())),
-            }
         }
         _ => false,
     };
@@ -361,6 +540,7 @@ pub(crate) async fn verify_for_purpose(
 pub(crate) enum TotpCheck {
     Accepted,
     Rejected,
+    Reused,
     RateLimited,
 }
 
@@ -408,19 +588,20 @@ async fn check_active_totp(
     token: &str,
     encryption_key: &str,
 ) -> Result<TotpCheck> {
-    let reservation = tx.query_opt(
-        "WITH t AS (SELECT clock_timestamp() AS now)
-         UPDATE users SET
-           totp_attempt_count=CASE WHEN totp_attempt_window > t.now-INTERVAL '60 seconds' THEN totp_attempt_count+1 ELSE 1 END,
-           totp_attempt_window=CASE WHEN totp_attempt_window > t.now-INTERVAL '60 seconds' THEN totp_attempt_window ELSE t.now END
-         FROM t WHERE id=$1 AND (totp_attempt_window IS NULL OR totp_attempt_window <= t.now-INTERVAL '60 seconds'
-                                OR totp_attempt_count<5)
-         RETURNING floor(EXTRACT(EPOCH FROM t.now))::BIGINT",
-        &[&user_id],
-    ).await?;
-    let Some(reservation) = reservation else {
+    let state = tx
+        .query_one(
+            "WITH t AS (SELECT clock_timestamp() AS now)
+             SELECT floor(EXTRACT(EPOCH FROM t.now))::BIGINT AS now_epoch,
+                    (u.totp_attempt_window IS NOT NULL
+                     AND u.totp_attempt_window > t.now - INTERVAL '60 seconds'
+                     AND u.totp_attempt_count >= 5) AS rate_limited
+             FROM users u, t WHERE u.id=$1",
+            &[&user_id],
+        )
+        .await?;
+    if state.get::<_, bool>("rate_limited") {
         return Ok(TotpCheck::RateLimited);
-    };
+    }
     let Some(encrypted_secret) = account.get::<_, Option<&str>>("totp_secret") else {
         return Ok(TotpCheck::Rejected);
     };
@@ -434,16 +615,32 @@ async fn check_active_totp(
         Ok::<_, Box<dyn std::error::Error>>(build_totp(&clear, None)?)
     })()
     .map_err(|_| ApiError::unavailable())?;
-    let now = u64::try_from(reservation.get::<_, i64>(0)).map_err(|_| ApiError::unavailable())?;
-    let Some(step) = matching_step(&totp, token, now) else {
+    let now =
+        u64::try_from(state.get::<_, i64>("now_epoch")).map_err(|_| ApiError::unavailable())?;
+    let matched_step = matching_step(&totp, token, now);
+    if let Some(step) = matched_step
+        && account
+            .get::<_, Option<i64>>("totp_last_step")
+            .is_some_and(|last| step <= last)
+    {
+        return Ok(TotpCheck::Reused);
+    }
+    let reservation = tx.query_opt(
+        "WITH t AS (SELECT clock_timestamp() AS now)
+         UPDATE users SET
+           totp_attempt_count=CASE WHEN totp_attempt_window > t.now-INTERVAL '60 seconds' THEN totp_attempt_count+1 ELSE 1 END,
+           totp_attempt_window=CASE WHEN totp_attempt_window > t.now-INTERVAL '60 seconds' THEN totp_attempt_window ELSE t.now END
+         FROM t WHERE id=$1 AND (totp_attempt_window IS NULL OR totp_attempt_window <= t.now-INTERVAL '60 seconds'
+                                OR totp_attempt_count<5)
+         RETURNING id",
+        &[&user_id],
+    ).await?;
+    if reservation.is_none() {
+        return Ok(TotpCheck::RateLimited);
+    }
+    let Some(step) = matched_step else {
         return Ok(TotpCheck::Rejected);
     };
-    if account
-        .get::<_, Option<i64>>("totp_last_step")
-        .is_some_and(|last| step <= last)
-    {
-        return Ok(TotpCheck::Rejected);
-    }
     tx.execute(
         "UPDATE users SET totp_last_step=$2 WHERE id=$1",
         &[&user_id, &step],
@@ -876,7 +1073,14 @@ mod tests {
         }
         let client = pool.get().await.unwrap();
         client
-            .batch_execute("UPDATE session SET oidc_identity_id=NULL")
+            .batch_execute(
+                "UPDATE session SET oidc_identity_id=NULL;
+                 INSERT INTO setting(item_type,key,value) VALUES
+                   ('smtp','host','smtp.example.invalid'),
+                   ('smtp','sender','noreply@example.invalid'),
+                   ('smtp','sender_key','encrypted-fixture')
+                 ON CONFLICT DO NOTHING",
+            )
             .await
             .unwrap();
         client
@@ -967,22 +1171,31 @@ mod tests {
         }
         let client = pool.get().await.unwrap();
         client
-            .batch_execute("UPDATE session SET oidc_identity_id=NULL WHERE token='local-session'")
+            .batch_execute(
+                "UPDATE session SET oidc_identity_id=NULL WHERE token='local-session';
+                 INSERT INTO setting(item_type,key,value) VALUES
+                   ('smtp','host','smtp.example.invalid'),
+                   ('smtp','sender','noreply@example.invalid'),
+                   ('smtp','sender_key','encrypted-fixture')
+                 ON CONFLICT DO NOTHING",
+            )
             .await
             .unwrap();
         let local = verification_methods(&pool, user.id, "local-session", None)
             .await
             .unwrap();
-        assert!(!local.password && !local.totp && local.email && local.password_change_allowed);
+        assert!(
+            local.password
+                && !local.totp
+                && local.email
+                && !local.sso
+                && local.password_change_allowed
+        );
         assert_eq!(local.default_method, Some("email"));
         let proof = input(Purpose::ProfileUpdate, "");
-        assert_eq!(
-            verify_for_purpose(&pool, &user, "local-session", &proof, &key, &audit)
-                .await
-                .unwrap_err()
-                .code,
-            "verification_failed"
-        );
+        verify_for_purpose(&pool, &user, "local-session", &proof, &key, &audit)
+            .await
+            .unwrap();
         verify_for_purpose(&pool, &user, "oidc-session", &proof, &key, &audit)
             .await
             .unwrap();
@@ -1065,7 +1278,7 @@ mod tests {
         let second = second.unwrap();
         assert!(matches!(
             (first, second),
-            (TotpCheck::Accepted, TotpCheck::Rejected) | (TotpCheck::Rejected, TotpCheck::Accepted)
+            (TotpCheck::Accepted, TotpCheck::Reused) | (TotpCheck::Reused, TotpCheck::Accepted)
         ));
         let verified = client
             .query_one(
@@ -1074,12 +1287,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
+        assert!(
             verification_methods(&pool, user.id, verified.get(0), None)
                 .await
                 .unwrap()
-                .totp,
-            true
+                .totp
         );
         verify_for_purpose(
             &pool,
@@ -1103,18 +1315,19 @@ mod tests {
             .await
             .unwrap_err()
             .code,
-            "verification_failed"
+            "totp_code_reused"
         );
-        for _ in 0..2 {
+        let wrong_code = if code == "000000" { "111111" } else { "000000" };
+        for _ in 0..4 {
             assert_eq!(
-                verify_login_totp(&pool, user.id, "pending-three", &code, &key)
+                verify_login_totp(&pool, user.id, "pending-three", wrong_code, &key)
                     .await
                     .unwrap(),
                 TotpCheck::Rejected
             );
         }
         assert_eq!(
-            verify_login_totp(&pool, user.id, "pending-three", &code, &key)
+            verify_login_totp(&pool, user.id, "pending-three", wrong_code, &key)
                 .await
                 .unwrap(),
             TotpCheck::RateLimited
@@ -1127,7 +1340,7 @@ mod tests {
             verify_login_totp(&pool, user.id, "pending-three", &code, &key)
                 .await
                 .unwrap(),
-            TotpCheck::Rejected
+            TotpCheck::Reused
         );
         drop(client);
         cleanup(pool, &schema).await;
@@ -1145,5 +1358,71 @@ mod tests {
             );
         }
         assert_eq!(matching_step(&totp, "not a code", now as u64), None);
+    }
+
+    #[test]
+    fn verification_methods_resolve_local_deadlock_smtp_and_sso_reauth() {
+        // Local password login without 2FA and without email/SMTP falls back to password (no deadlock).
+        let local_bare =
+            VerificationMethods::compute(false, false, None, false, false, false, false, false);
+        assert!(local_bare.password && !local_bare.totp && !local_bare.email && !local_bare.sso);
+        assert_eq!(local_bare.default_method, Some("password"));
+
+        // Local password login with email but SMTP unconfigured hides email and falls back to password.
+        let local_no_smtp =
+            VerificationMethods::compute(false, false, None, false, false, true, false, false);
+        assert!(local_no_smtp.password && !local_no_smtp.email);
+        assert_eq!(local_no_smtp.default_method, Some("password"));
+
+        // Local password + 2FA enforces TOTP/email step-up without password downgrade.
+        let local_2fa =
+            VerificationMethods::compute(false, false, None, true, true, true, true, false);
+        assert!(!local_2fa.password && local_2fa.totp && local_2fa.email && !local_2fa.sso);
+        assert_eq!(local_2fa.default_method, Some("totp"));
+
+        // Local password + verified email (with SMTP) without 2FA uses email without password downgrade.
+        let local_email_only =
+            VerificationMethods::compute(false, false, None, false, false, true, true, false);
+        assert!(
+            !local_email_only.password
+                && !local_email_only.totp
+                && local_email_only.email
+                && !local_email_only.sso
+        );
+        assert_eq!(local_email_only.default_method, Some("email"));
+
+        // SSO-only account without 2FA and without email uses SSO re-authentication.
+        let sso_bare = VerificationMethods::compute(
+            true,
+            true,
+            Some(Purpose::TotpBinding),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(!sso_bare.password && !sso_bare.totp && !sso_bare.email && sso_bare.sso);
+        assert_eq!(sso_bare.default_method, Some("sso"));
+
+        // SSO-only account with 2FA binding TOTP suppresses TOTP and allows SSO re-auth / email.
+        let sso_bind = VerificationMethods::compute(
+            true,
+            true,
+            Some(Purpose::TotpBinding),
+            true,
+            true,
+            true,
+            false,
+            true,
+        );
+        assert!(!sso_bind.password && !sso_bind.totp && !sso_bind.email && sso_bind.sso);
+        assert_eq!(sso_bind.default_method, Some("sso"));
+
+        // Local account logged in via SSO keeps password default and enables SSO re-auth.
+        let linked_sso =
+            VerificationMethods::compute(false, true, None, true, true, true, true, true);
+        assert!(linked_sso.password && linked_sso.totp && linked_sso.email && linked_sso.sso);
+        assert_eq!(linked_sso.default_method, Some("password"));
     }
 }

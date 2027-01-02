@@ -197,6 +197,13 @@ pub struct ScannerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployment: Option<serde_json::Value>,
     pub latency: Option<ScannerLatencyInfo>,
+    pub measured_pps_ewma: Option<f64>,
+    pub configured_rate: Option<i32>,
+    pub capacity_tier: String,
+    pub throttle_until: Option<DateTime<Utc>>,
+    pub cpu_usage_pct: Option<f32>,
+    pub mem_usage_pct: Option<f32>,
+    pub active_pps: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -2146,7 +2153,9 @@ const SCANNER_INFO_SELECT: &str = "\
            (s.latency_measured_at IS NULL OR s.latency_measured_at < NOW() - (@latency_stale_seconds@) * INTERVAL '1 second') \
               AS latency_stale, \
            CASE WHEN s.latency_network_rtt_us >= (@latency_critical_ms@) * 1000 THEN 'critical' \
-                WHEN s.latency_network_rtt_us >= (@latency_warning_ms@) * 1000 THEN 'warning' ELSE 'normal' END AS latency_severity \
+                WHEN s.latency_network_rtt_us >= (@latency_warning_ms@) * 1000 THEN 'warning' ELSE 'normal' END AS latency_severity, \
+           s.measured_pps_ewma, s.configured_rate, s.capacity_tier, s.throttle_until, \
+           s.cpu_usage_pct, s.mem_usage_pct, s.active_pps \
     FROM scanner_info s \
     LEFT JOIN users u ON u.id = s.create_user";
 
@@ -2228,6 +2237,13 @@ fn scanner_info_from_row(row: &Row) -> ScannerInfo {
         scan_capabilities_updated_at: row.get("scan_capabilities_updated_at"),
         deployment: row.get("deployment"),
         latency,
+        measured_pps_ewma: row.get("measured_pps_ewma"),
+        configured_rate: row.get("configured_rate"),
+        capacity_tier: row.get("capacity_tier"),
+        throttle_until: row.get("throttle_until"),
+        cpu_usage_pct: row.get("cpu_usage_pct"),
+        mem_usage_pct: row.get("mem_usage_pct"),
+        active_pps: row.get("active_pps"),
     }
 }
 

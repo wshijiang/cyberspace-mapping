@@ -145,6 +145,9 @@ fn account_action_error<'a>(
     let message = match (status, code) {
         (StatusCode::FORBIDDEN, "step_up_required") => "请重新验证身份",
         (StatusCode::FORBIDDEN, "verification_failed") => "密码或验证码无效",
+        (StatusCode::CONFLICT, "totp_code_reused") => {
+            "该 2FA 验证码刚已使用，请等待认证器刷新下一组 6 位验证码"
+        }
         (StatusCode::FORBIDDEN, "session_ineligible") => "当前会话不可用于此操作",
         (StatusCode::TOO_MANY_REQUESTS, "verification_rate_limited") => {
             "验证次数过多，请一分钟后重试"
@@ -152,6 +155,13 @@ fn account_action_error<'a>(
         (StatusCode::TOO_MANY_REQUESTS, "email_verification_rate_limited")
         | (StatusCode::BAD_GATEWAY, "email_delivery_failed")
             if path == "/api/user/security/verification-email" =>
+        {
+            error.get("message")?.as_str()?
+        }
+        (StatusCode::CONFLICT, "oidc_reauth_unavailable")
+        | (StatusCode::FORBIDDEN, "oidc_reauth_unavailable")
+        | (StatusCode::TOO_MANY_REQUESTS, "oidc_rate_limited")
+            if path == "/api/user/security/oidc-reauth" =>
         {
             error.get("message")?.as_str()?
         }

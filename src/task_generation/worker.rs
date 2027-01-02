@@ -411,8 +411,14 @@ async fn refill(
                 let task_id = Uuid::now_v7().to_string();
                 let metadata = json!({"task_generation":{"policy_id":policy_id,"policy_revision":revision,"scanner_id":scanner,"snapshot":catalogue.snapshot,"run_id":run_id,"strategy":policy.strategy,"refresh_policy":{"repeat_after_seconds":policy.repeat_after_seconds,"failure_backoff_seconds":policy.failure_backoff_seconds,"change_refresh_seconds":policy.change_refresh_seconds}},"data_versions":catalogue.data_versions,"cdn_policy_applied":{"downgraded":cdn_downgraded,"skipped":0}});
                 let key = format!("inventory:{owner}:{plan_key}:{target}");
-                let task:i32=tx.query_one("INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,task_port,task_level,remarks,dispatch_mode,task_source,generation_strategy,generation_key,generation_metadata,address_family,scan_profile,scan_plan,generation_policy_id,generation_policy_revision,generation_binding_id,generation_binding_revision,generation_snapshot,generation_run_id,generation_plan_key) VALUES($1,$2,'system',ARRAY[$3::TEXT::INET],$4,$5,'扫描器策略自动生成','selected','automatic','scanner_policy',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id", &[&owner,&task_id,&target,&effective_ports,&policy.priority,&key,&metadata,&family,&policy.scan_profile,&plan,&policy_id,&revision,&scanner,&task_revision,&catalogue.snapshot,&run_id,&plan_key]).await?.get(0);
-                tx.execute("INSERT INTO scan_task_execution(execution_id,task_id,requested_scanner_id) VALUES($1,$2,$3)", &[&Uuid::now_v7().to_string(),&task,&scanner]).await?;
+                let dispatch_mode = if policy.shared_pool {
+                    "automatic"
+                } else {
+                    "selected"
+                };
+                let requested_scanner: Option<&str> = (!policy.shared_pool).then_some(scanner);
+                let task:i32=tx.query_one("INSERT INTO scan_task(user_id,task_id,task_initiator,task_target,task_port,task_level,remarks,dispatch_mode,task_source,generation_strategy,generation_key,generation_metadata,address_family,scan_profile,scan_plan,generation_policy_id,generation_policy_revision,generation_binding_id,generation_binding_revision,generation_snapshot,generation_run_id,generation_plan_key) VALUES($1,$2,'system',ARRAY[$3::TEXT::INET],$4,$5,'扫描器策略自动生成',$18,'automatic','scanner_policy',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id", &[&owner,&task_id,&target,&effective_ports,&policy.priority,&key,&metadata,&family,&policy.scan_profile,&plan,&policy_id,&revision,&scanner,&task_revision,&catalogue.snapshot,&run_id,&plan_key,&dispatch_mode]).await?.get(0);
+                tx.execute("INSERT INTO scan_task_execution(execution_id,task_id,requested_scanner_id) VALUES($1,$2,$3)", &[&Uuid::now_v7().to_string(),&task,&requested_scanner]).await?;
                 generated += 1;
                 addresses += count;
                 tasks_today += 1;

@@ -673,7 +673,25 @@ impl<'a> STask<'a> {
             .ok_or("task_id 为 None")?;
 
         let address_family = self.address_family()?;
-        let groups = if dispatch_mode == "automatic"
+        let sharding_cfg = super::sharding::load_config(&client)
+            .await
+            .map_err(std::io::Error::other)?;
+        let effective_ports = self.port.unwrap_or(DEFAULT_SCAN_PORTS);
+        let automatic_single_unassigned = dispatch_mode == "automatic"
+            && requested_scanners.len() == 1
+            && requested_scanners[0].is_none();
+        let whole_plan = if automatic_single_unassigned
+            && super::sharding::profile_supports_sharding(scan_profile)
+        {
+            super::sharding::plan_shards(&self.ip, effective_ports, &sharding_cfg)
+        } else {
+            super::sharding::ShardPlanOutcome::Single {
+                estimated_packets: 0,
+            }
+        };
+        let is_sharded = !matches!(whole_plan, super::sharding::ShardPlanOutcome::Single { .. });
+        let groups = if !is_sharded
+            && dispatch_mode == "automatic"
             && super::routing::config(&client)
                 .await
                 .map_err(std::io::Error::other)?
@@ -702,18 +720,74 @@ impl<'a> STask<'a> {
             };
             task_ids.push(public_id.clone());
             let targets: Vec<String> = group.iter().map(ToString::to_string).collect();
+            let (sharding_mode, shard_total, estimated_packets, shard_plan_json, initial_shards) =
+                if is_sharded && index == 0 {
+                    match &whole_plan {
+                        super::sharding::ShardPlanOutcome::Eager {
+                            shards,
+                            estimated_packets,
+                        } => (
+                            "eager",
+                            shards.len() as i32,
+                            *estimated_packets,
+                            None,
+                            Some(shards.clone()),
+                        ),
+                        super::sharding::ShardPlanOutcome::Lazy {
+                            plan,
+                            initial_shards,
+                            estimated_packets,
+                        } => (
+                            "lazy",
+                            plan.total_shards,
+                            *estimated_packets,
+                            Some(serde_json::to_value(plan)?),
+                            Some(initial_shards.clone()),
+                        ),
+                        super::sharding::ShardPlanOutcome::Single { estimated_packets } => {
+                            ("none", 1, *estimated_packets, None, None)
+                        }
+                    }
+                } else {
+                    let est = match &whole_plan {
+                        super::sharding::ShardPlanOutcome::Single { estimated_packets } => {
+                            *estimated_packets
+                        }
+                        _ => 0,
+                    };
+                    ("none", 1, est, None, None)
+                };
             let task_db_id:i32 = client.query_one(
-                "INSERT INTO scan_task (user_id, task_id, task_initiator, task_target, task_port, task_level, remarks, dispatch_mode, address_family, scan_profile, scan_plan, task_group_id, user_access_version) \
-                 VALUES ($1,$2,$3,ARRAY(SELECT inet(unnest($4::text[]))),$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id",
-                &[&user_id,&public_id,&self.task_initiator,&targets,&self.port,&level,&self.remark,&dispatch_mode,&address_family,&scan_profile,&scan_plan,&group_id,&user_access_version]
+                "INSERT INTO scan_task (user_id, task_id, task_initiator, task_target, task_port, task_level, remarks, dispatch_mode, address_family, scan_profile, scan_plan, task_group_id, user_access_version, sharding_mode, shard_total, estimated_packets, shard_plan) \
+                 VALUES ($1,$2,$3,ARRAY(SELECT inet(unnest($4::text[]))),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id",
+                &[&user_id,&public_id,&self.task_initiator,&targets,&self.port,&level,&self.remark,&dispatch_mode,&address_family,&scan_profile,&scan_plan,&group_id,&user_access_version,&sharding_mode,&shard_total,&estimated_packets,&shard_plan_json]
             ).await?.get("id");
-            for requested_scanner in requested_scanners {
-                client.execute("INSERT INTO scan_task_execution(execution_id,task_id,requested_scanner_id) VALUES($1,$2,$3)", &[&Uuid::now_v7().to_string(),&task_db_id,requested_scanner]).await?;
+            if let Some(shards) = initial_shards {
+                for shard in shards {
+                    let seed = super::sharding::deterministic_seed(&public_id, shard.index);
+                    client.execute(
+                        "INSERT INTO scan_task_execution(execution_id,task_id,execution_kind,shard_index,shard_targets,shard_ports,estimated_packets,masscan_seed) \
+                         VALUES($1,$2,'shard',$3,ARRAY(SELECT inet(unnest($4::text[]))),$5,$6,$7)",
+                        &[
+                            &Uuid::now_v7().to_string(),
+                            &task_db_id,
+                            &shard.index,
+                            &shard.targets,
+                            &shard.ports,
+                            &shard.estimated_packets,
+                            &seed,
+                        ],
+                    ).await?;
+                }
+            } else {
+                for requested_scanner in requested_scanners {
+                    client.execute("INSERT INTO scan_task_execution(execution_id,task_id,requested_scanner_id,estimated_packets) VALUES($1,$2,$3,$4)", &[&Uuid::now_v7().to_string(),&task_db_id,requested_scanner,&estimated_packets]).await?;
+                }
             }
             let mut event = audit::AuditEvent::user("task", "task.create", "success", actor)
                 .resource("task", public_id);
             event.response_status = Some(200);
-            event.metadata = serde_json::json!({"dispatch_mode":dispatch_mode,"scanner_count":requested_scanners.len(),"target_count":group.len(),"scan_profile":scan_profile,"task_group_id":group_id,"group_task_count":groups.len()});
+            event.metadata = serde_json::json!({"dispatch_mode":dispatch_mode,"scanner_count":requested_scanners.len(),"target_count":group.len(),"scan_profile":scan_profile,"task_group_id":group_id,"group_task_count":groups.len(),"sharding_mode":sharding_mode,"shard_total":shard_total,"estimated_packets":estimated_packets});
             audit::write(&client, audit_context, &event).await?;
         }
 

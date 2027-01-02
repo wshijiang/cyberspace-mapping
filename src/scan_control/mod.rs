@@ -4,6 +4,7 @@ pub mod dispatch;
 pub mod profiles;
 pub mod query;
 pub mod routing;
+pub mod sharding;
 pub(crate) mod target;
 pub use creation::{CreateTask, STask, build_scan_plan, display_scan_profile};
 pub use dispatch::{

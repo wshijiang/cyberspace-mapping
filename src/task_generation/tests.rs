@@ -548,6 +548,11 @@ async fn policies_bindings_generation_claims_revision_and_budget_are_isolated() 
     ))
     .await
     .unwrap();
+    c.batch_execute(include_str!(
+        "../../source/database/migrate_distributed_sharding.sql"
+    ))
+    .await
+    .unwrap();
     c.batch_execute(include_str!("../../source/database/migrate_open_api.sql"))
         .await
         .unwrap();

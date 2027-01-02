@@ -19,7 +19,7 @@ use deadpool_postgres::Pool;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-pub(crate) use model::{Policy, Principal};
+pub(crate) use model::{Policy, Principal, fingerprint};
 pub(crate) use tasks::follow_up_scope;
 pub(crate) use tasks::reserve_follow_up;
 pub(crate) type Result<T> = std::result::Result<T, ApiError>;

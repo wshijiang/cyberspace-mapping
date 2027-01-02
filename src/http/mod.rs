@@ -93,6 +93,7 @@ fn identity(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::user::bind_twofa_h);
     cfg.service(handlers::user::verify_account_action);
     cfg.service(handlers::user::verification_methods);
+    cfg.service(handlers::user::verification_status);
     cfg.service(handlers::user::send_verification_email);
     cfg.service(handlers::user::get_user_info_h);
     cfg.service(handlers::user::update_user_info_h);
@@ -272,6 +273,7 @@ fn scanning(cfg: &mut web::ServiceConfig) {
     cfg.service(handlers::task::upload_scanner_result_handler);
     cfg.service(handlers::task::get_all_task_handler);
     cfg.service(handlers::task::get_task);
+    cfg.service(handlers::task::retry_failed_shards);
     cfg.service(handlers::task::get_dns_comparison);
     cfg.service(handlers::operations::cancel_task);
     cfg.service(handlers::operations::retry_task);

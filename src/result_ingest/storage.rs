@@ -494,19 +494,24 @@ async fn save_scanner_results_inner(
     let stage = WriteStage::new("authenticate_execution");
     scanner_ingest_permission(&transaction, &scanner_id, &token_hash, origin).await?;
 
+    let requested_execution_id = upload.execution_id.map(|id| id.to_string());
     let task_row = transaction
         .query_opt(
             "SELECT t.id AS task_id, t.user_id, e.id AS execution_id, e.execution_id AS public_execution_id, \
              e.execution_status, e.task_start_time, t.task_source, t.task_kind, t.scan_profile, t.scan_plan, \
-             COALESCE(t.task_target::TEXT[],ARRAY[]::TEXT[]) AS targets, t.dns_targets, t.task_port, \
+             COALESCE(e.shard_targets::TEXT[], t.task_target::TEXT[], ARRAY[]::TEXT[]) AS targets, t.dns_targets, \
+             COALESCE(e.shard_ports, t.task_port) AS task_port, \
              COALESCE(s.name, e.assigned_scanner_id) AS scanner_name, \
              NOT e.cancel_requested AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) \
                  AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$2) AND user_scan_scanner_allowed(t,$2) AS authorized \
              FROM scan_task t JOIN scan_task_execution e ON e.task_id = t.id \
              LEFT JOIN scanner_info s ON s.scanner_id = e.assigned_scanner_id \
              WHERE t.task_id = $1 AND e.assigned_scanner_id = $2 \
-             AND e.execution_status IN ('running', 'succeeded') LIMIT 1 FOR UPDATE OF e;",
-            &[&upload.task_id.to_string(), &scanner_id],
+             AND ($3::TEXT IS NULL OR e.execution_id = $3) \
+             AND e.execution_status IN ('running', 'succeeded') \
+             ORDER BY CASE WHEN e.execution_status = 'running' THEN 0 ELSE 1 END, e.id DESC \
+             LIMIT 1 FOR UPDATE OF e;",
+            &[&upload.task_id.to_string(), &scanner_id, &requested_execution_id],
         )
         .await
         .map_err(scanner_result_database_error)?;

@@ -597,6 +597,16 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
         )
         .await
         .unwrap();
+    client
+        .batch_execute(
+            "INSERT INTO setting(item_type,key,value) VALUES
+             ('smtp','host','smtp.example.invalid'),
+             ('smtp','sender','noreply@example.invalid'),
+             ('smtp','sender_key','encrypted-fixture')
+             ON CONFLICT DO NOTHING",
+        )
+        .await
+        .unwrap();
     let methods = crate::account_security::verification_methods(
         &pool,
         account.id,
@@ -607,7 +617,7 @@ async fn web_and_cli_share_revision_guards_secret_versions_and_audit() {
     .unwrap();
     assert_eq!(
         json!(methods),
-        json!({"password":false,"totp":false,"email":true,"default_method":"email","password_change_allowed":false})
+        json!({"password":false,"totp":false,"email":true,"sso":false,"default_method":"email","password_change_allowed":false})
     );
     let secret = [41; 20];
     let (nonce, tag, ciphertext_totp) =

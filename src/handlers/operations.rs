@@ -77,7 +77,7 @@ pub(crate) async fn cancel_task(
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![&id];
     push_task_owner_scope(&mut conditions, &mut params, &user, "user_id");
     let sql = format!(
-        "SELECT id, task_status FROM scan_task WHERE {} FOR UPDATE;",
+        "SELECT id, task_status, sharding_mode FROM scan_task WHERE {} FOR UPDATE;",
         conditions.join(" AND ")
     );
     let row = match transaction.query_opt(&sql, &params).await {
@@ -93,6 +93,7 @@ pub(crate) async fn cancel_task(
     };
     let task_pk: i32 = row.get("id");
     let status: String = row.get("task_status");
+    let sharding_mode: String = row.get("sharding_mode");
     match status.as_str() {
         "pending" | "running" => {}
         _ => {
@@ -103,9 +104,23 @@ pub(crate) async fn cancel_task(
     let now = crate::clock::get_unix_epoch_ms();
     if let Err(error) = transaction.execute(
         "UPDATE scan_task_execution SET execution_status = CASE WHEN execution_status = 'pending' THEN 'cancelled' ELSE execution_status END, \
-         cancel_requested = (execution_status = 'running'), task_end_time = CASE WHEN execution_status = 'pending' THEN $1::BIGINT ELSE task_end_time END, \
+         cancel_requested = (execution_status = 'running'), cancel_reason = NULL, \
+         task_end_time = CASE WHEN execution_status = 'pending' THEN $1::BIGINT ELSE task_end_time END, \
          lease_expires_at = CASE WHEN execution_status = 'pending' THEN NULL ELSE lease_expires_at END \
          WHERE task_id = $2 AND execution_status IN ('pending', 'running');", &[&now, &task_pk]).await {
+        log_database_error(&req, "CancelTaskDatabaseError", &error);
+        return HttpResponse::InternalServerError().finish();
+    }
+    if sharding_mode == "lazy"
+        && let Err(error) = transaction
+            .execute(
+                "UPDATE scan_task SET shard_plan = NULL, cancel_requested = TRUE, \
+                 shard_total = GREATEST(1, (SELECT COUNT(*)::INT FROM scan_task_execution WHERE task_id = $1 AND execution_status <> 'superseded')) \
+                 WHERE id = $1;",
+                &[&task_pk],
+            )
+            .await
+    {
         log_database_error(&req, "CancelTaskDatabaseError", &error);
         return HttpResponse::InternalServerError().finish();
     }
@@ -157,6 +172,7 @@ pub(crate) async fn cancel_task(
 pub(crate) async fn retry_task(
     req: HttpRequest,
     pool: web::Data<Pool>,
+    runtime_settings: Option<web::Data<crate::runtime_config::RuntimeSettings>>,
     task_id: web::Path<Uuid>,
     user: UserBaseI,
 ) -> impl Responder {
@@ -181,7 +197,7 @@ pub(crate) async fn retry_task(
     let sql = format!(
         "SELECT id, user_id, task_target, dns_targets, dns_resolvers, task_kind, task_port, task_level, remarks, task_status, \
                 api_client_id, user_access_version, generation_metadata, \
-                dispatch_mode, address_family, scan_profile, scan_plan FROM scan_task \
+                dispatch_mode, address_family, scan_profile, scan_plan, sharding_mode FROM scan_task \
          WHERE {} FOR UPDATE;",
         conditions.join(" AND ")
     );
@@ -271,39 +287,135 @@ pub(crate) async fn retry_task(
     let address_family: String = source.get("address_family");
     let scan_profile: String = source.get("scan_profile");
     let scan_plan: serde_json::Value = source.get("scan_plan");
+    let source_sharding_mode: String = source.get("sharding_mode");
+
+    let sharding_plan = if task_kind == "ip"
+        && dispatch_mode == "automatic"
+        && crate::scan_control::sharding::profile_supports_sharding(&scan_profile)
+    {
+        let ip_nets: Vec<ipnet::IpNet> = targets
+            .iter()
+            .filter_map(|inet| ipnet::IpNet::new(inet.address(), inet.network_length()).ok())
+            .collect();
+        let sharding_cfg = match runtime_settings.as_ref() {
+            Some(rs) => rs.scan_sharding.get().await.value,
+            None => crate::scan_control::sharding::load_config_tx(&transaction)
+                .await
+                .unwrap_or_default(),
+        };
+        crate::scan_control::sharding::plan_shards(&ip_nets, &port, &sharding_cfg)
+    } else {
+        crate::scan_control::sharding::ShardPlanOutcome::Single {
+            estimated_packets: 0,
+        }
+    };
+
+    let (sharding_mode, shard_total, estimated_packets, shard_plan_json, initial_shards) =
+        match sharding_plan {
+            crate::scan_control::sharding::ShardPlanOutcome::Eager {
+                shards,
+                estimated_packets,
+            } => (
+                "eager",
+                shards.len() as i32,
+                estimated_packets,
+                None,
+                Some(shards),
+            ),
+            crate::scan_control::sharding::ShardPlanOutcome::Lazy {
+                plan,
+                initial_shards,
+                estimated_packets,
+            } => match serde_json::to_value(&plan) {
+                Ok(value) => (
+                    "lazy",
+                    plan.total_shards,
+                    estimated_packets,
+                    Some(value),
+                    Some(initial_shards),
+                ),
+                Err(error) => {
+                    log_database_error(&req, "RetryTaskPlanSerializeError", &error);
+                    return HttpResponse::InternalServerError().finish();
+                }
+            },
+            crate::scan_control::sharding::ShardPlanOutcome::Single { estimated_packets } => {
+                ("none", 1, estimated_packets, None, None)
+            }
+        };
+
     let new_task_pk: i32 = match transaction.query_one(
-        "INSERT INTO scan_task (user_id, task_id, task_initiator, task_target, dns_targets, dns_resolvers, task_kind, task_port, task_level, remarks, retry_of_task_id, dispatch_mode, address_family, scan_profile, scan_plan, user_access_version, generation_metadata) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING id;",
-        &[&owner_id, &new_id, &user.username, &targets, &dns_targets, &dns_resolvers, &task_kind, &port, &level, &remarks, &source_id, &dispatch_mode, &address_family, &scan_profile, &scan_plan, &user_access_version, &generation_metadata]).await {
+        "INSERT INTO scan_task (user_id, task_id, task_initiator, task_target, dns_targets, dns_resolvers, task_kind, task_port, task_level, remarks, retry_of_task_id, dispatch_mode, address_family, scan_profile, scan_plan, user_access_version, generation_metadata, sharding_mode, shard_total, estimated_packets, shard_plan) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id;",
+        &[&owner_id, &new_id, &user.username, &targets, &dns_targets, &dns_resolvers, &task_kind, &port, &level, &remarks, &source_id, &dispatch_mode, &address_family, &scan_profile, &scan_plan, &user_access_version, &generation_metadata, &sharding_mode, &shard_total, &estimated_packets, &shard_plan_json]).await {
         Ok(row) => row.get("id"),
         Err(error) => { log_database_error(&req, "RetryTaskDatabaseError", &error); return HttpResponse::InternalServerError().finish(); }
     };
-    let source_executions = match transaction
-        .query(
-            "SELECT requested_scanner_id FROM scan_task_execution WHERE task_id = $1 \
-             AND execution_status <> 'superseded' ORDER BY id;",
-            &[&source_pk],
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            log_database_error(&req, "RetryTaskDatabaseError", &error);
-            return HttpResponse::InternalServerError().finish();
+    if let Some(shards) = initial_shards {
+        for shard in &shards {
+            let execution_id = Uuid::now_v7().to_string();
+            let seed = crate::scan_control::sharding::deterministic_seed(&new_id, shard.index);
+            if let Err(error) = transaction
+                .execute(
+                    "INSERT INTO scan_task_execution \
+                     (execution_id, task_id, execution_kind, shard_index, shard_targets, shard_ports, estimated_packets, masscan_seed) \
+                     VALUES ($1, $2, 'shard', $3, ARRAY(SELECT inet(unnest($4::text[]))), $5, $6, $7);",
+                    &[
+                        &execution_id,
+                        &new_task_pk,
+                        &shard.index,
+                        &shard.targets,
+                        &shard.ports,
+                        &shard.estimated_packets,
+                        &seed,
+                    ],
+                )
+                .await
+            {
+                log_database_error(&req, "RetryTaskDatabaseError", &error);
+                return HttpResponse::InternalServerError().finish();
+            }
         }
-    };
-    for execution in source_executions {
+    } else if source_sharding_mode != "none" {
         let execution_id = Uuid::now_v7().to_string();
-        let requested_scanner_id: Option<String> = execution.get("requested_scanner_id");
         if let Err(error) = transaction
             .execute(
-                "INSERT INTO scan_task_execution (execution_id, task_id, requested_scanner_id) VALUES ($1, $2, $3);",
-                &[&execution_id, &new_task_pk, &requested_scanner_id],
+                "INSERT INTO scan_task_execution (execution_id, task_id, requested_scanner_id, estimated_packets) VALUES ($1, $2, NULL, $3);",
+                &[&execution_id, &new_task_pk, &estimated_packets],
             )
             .await
         {
             log_database_error(&req, "RetryTaskDatabaseError", &error);
             return HttpResponse::InternalServerError().finish();
+        }
+    } else {
+        let source_executions = match transaction
+            .query(
+                "SELECT requested_scanner_id FROM scan_task_execution WHERE task_id = $1 \
+                 AND execution_status <> 'superseded' ORDER BY id;",
+                &[&source_pk],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                log_database_error(&req, "RetryTaskDatabaseError", &error);
+                return HttpResponse::InternalServerError().finish();
+            }
+        };
+        for execution in source_executions {
+            let execution_id = Uuid::now_v7().to_string();
+            let requested_scanner_id: Option<String> = execution.get("requested_scanner_id");
+            if let Err(error) = transaction
+                .execute(
+                    "INSERT INTO scan_task_execution (execution_id, task_id, requested_scanner_id, estimated_packets) VALUES ($1, $2, $3, $4);",
+                    &[&execution_id, &new_task_pk, &requested_scanner_id, &estimated_packets],
+                )
+                .await
+            {
+                log_database_error(&req, "RetryTaskDatabaseError", &error);
+                return HttpResponse::InternalServerError().finish();
+            }
         }
     }
     if let Err(error) = audit(

@@ -13,10 +13,22 @@ use crate::result_ingest::storage::dns_sidecar_upload_id;
 
 pub const TASK_LEASE_MS: i64 = 90_000;
 
+#[derive(Serialize, Debug, Clone)]
+pub struct ApplyTaskShard {
+    pub index: u32,
+    pub total: u32,
+    pub estimated_packets: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub masscan_seed: Option<u64>,
+}
+
 #[derive(Serialize, Debug)]
 pub struct ApplyTask {
     pub user_id: i32,
     pub task_id: Uuid,
+    pub execution_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shard: Option<ApplyTaskShard>,
     pub task_target: Vec<String>,
     pub task_port: String,
     pub address_family: String,
@@ -97,7 +109,7 @@ pub async fn refresh_task_aggregate(
     task_db_id: i32,
 ) -> Result<(), tokio_postgres::Error> {
     let rows = transaction.query(
-        "WITH previous AS (SELECT task_status FROM scan_task WHERE id=$1), \
+        "WITH previous AS (SELECT task_status, sharding_mode, shard_total, shard_plan, cancel_requested AS task_cancelled FROM scan_task WHERE id=$1), \
          aggregate AS (SELECT \
             COUNT(*)::INT AS total, \
             COUNT(*) FILTER (WHERE execution_status = 'pending')::INT AS pending, \
@@ -112,14 +124,24 @@ pub async fn refresh_task_aggregate(
                 COALESCE(assigned_scanner_id, requested_scanner_id, 'unassigned') || ': ' || failure_reason END, E'\\n') AS failures \
           FROM scan_task_execution WHERE task_id = $1 AND execution_status <> 'superseded'), \
          updated AS (UPDATE scan_task t SET \
-           task_status = CASE WHEN a.running > 0 THEN 'running' WHEN a.pending > 0 THEN 'pending' \
-             WHEN a.succeeded = a.total THEN 'succeeded' WHEN a.failed = a.total THEN 'failed' \
-             WHEN a.cancelled = a.total THEN 'cancelled' ELSE 'partial' END, \
+           task_status = CASE \
+             WHEN a.running > 0 THEN 'running' \
+             WHEN a.pending > 0 THEN 'pending' \
+             WHEN p.sharding_mode = 'lazy' AND p.shard_plan IS NOT NULL AND NOT p.task_cancelled AND a.total < p.shard_total AND a.cancelled = 0 THEN \
+               CASE WHEN a.started_at IS NOT NULL THEN 'running' ELSE 'pending' END \
+             WHEN a.succeeded = a.total AND a.total > 0 THEN 'succeeded' \
+             WHEN a.failed = a.total AND a.total > 0 THEN 'failed' \
+             WHEN a.cancelled = a.total AND a.total > 0 THEN 'cancelled' \
+             ELSE 'partial' END, \
            task_start_time = a.started_at, \
-           task_end_time = CASE WHEN a.pending = 0 AND a.running = 0 THEN a.ended_at ELSE NULL END, \
-           attempt_count = a.attempts, assigned_scanner_id = a.scanner_id, \
-           lease_expires_at = NULL, failure_reason = a.failures, cancel_requested = a.cancelling \
-         FROM aggregate a WHERE t.id = $1 \
+           task_end_time = CASE \
+             WHEN a.pending = 0 AND a.running = 0 \
+               AND NOT (p.sharding_mode = 'lazy' AND p.shard_plan IS NOT NULL AND NOT p.task_cancelled AND a.total < p.shard_total AND a.cancelled = 0) \
+             THEN a.ended_at ELSE NULL END, \
+           attempt_count = COALESCE(a.attempts, 0), assigned_scanner_id = a.scanner_id, \
+           lease_expires_at = NULL, failure_reason = a.failures, \
+           cancel_requested = COALESCE(a.cancelling, false) \
+         FROM aggregate a CROSS JOIN previous p WHERE t.id = $1 \
          RETURNING t.task_status, t.user_id, t.task_id, t.task_initiator, t.task_target::TEXT[] AS targets, \
            t.dns_targets, t.task_port, t.scan_profile, t.task_kind, t.task_source, \
            t.task_start_time, t.task_end_time, t.attempt_count, t.failure_reason) \
@@ -166,11 +188,15 @@ pub(crate) async fn sweep_expired_leases_tx(
 ) -> Result<(), tokio_postgres::Error> {
     let expired = transaction
         .query(
-            "UPDATE scan_task_execution SET execution_status = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'pending' END, \
-             assigned_scanner_id = CASE WHEN cancel_requested THEN assigned_scanner_id ELSE NULL END, lease_expires_at = NULL, \
-             task_start_time = CASE WHEN cancel_requested THEN task_start_time ELSE NULL END, \
-             task_end_time = CASE WHEN cancel_requested THEN (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT ELSE NULL END, \
-             cancel_requested = false, failure_reason = CASE WHEN cancel_requested THEN NULL ELSE 'task lease expired' END \
+            "UPDATE scan_task_execution SET \
+             execution_status = CASE WHEN cancel_requested AND cancel_reason IS DISTINCT FROM 'rebalance' THEN 'cancelled' ELSE 'pending' END, \
+             assigned_scanner_id = CASE WHEN cancel_requested AND cancel_reason IS DISTINCT FROM 'rebalance' THEN assigned_scanner_id ELSE NULL END, \
+             lease_expires_at = NULL, \
+             task_start_time = CASE WHEN cancel_requested AND cancel_reason IS DISTINCT FROM 'rebalance' THEN task_start_time ELSE NULL END, \
+             task_end_time = CASE WHEN cancel_requested AND cancel_reason IS DISTINCT FROM 'rebalance' THEN (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT ELSE NULL END, \
+             cancel_requested = false, cancel_reason = NULL, low_pps_strikes = 0, \
+             rebalance_count = rebalance_count + CASE WHEN cancel_reason = 'rebalance' THEN 1 ELSE 0 END, \
+             failure_reason = CASE WHEN cancel_requested THEN NULL ELSE 'task lease expired' END \
              WHERE execution_status = 'running' AND lease_expires_at IS NOT NULL \
                AND lease_expires_at < (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT RETURNING task_id;",
             &[],
@@ -197,13 +223,32 @@ pub(crate) async fn sweep_expired_leases(
 
 fn assigned_task_from_row(
     row: &tokio_postgres::Row,
+    public_execution_id: &str,
     lease_expires_at_ms: i64,
 ) -> Result<ApplyTask, ApplyTaskError> {
     let task_id = Uuid::parse_str(row.get::<_, String>("task_id").as_str())
         .map_err(apply_task_database_error)?;
+    let execution_id = Uuid::parse_str(public_execution_id).map_err(apply_task_database_error)?;
+    let execution_kind: String = row.get("execution_kind");
+    let shard = if execution_kind == "shard" {
+        let index = row.get::<_, Option<i32>>("shard_index").unwrap_or(0).max(0) as u32;
+        let total = row.get::<_, i32>("shard_total").max(1) as u32;
+        let estimated_packets = row.get::<_, i64>("estimated_packets").max(0) as u64;
+        let masscan_seed = row.get::<_, Option<i64>>("masscan_seed").map(|v| v as u64);
+        Some(ApplyTaskShard {
+            index,
+            total,
+            estimated_packets,
+            masscan_seed,
+        })
+    } else {
+        None
+    };
     Ok(ApplyTask {
         user_id: row.get("user_id"),
         task_id,
+        execution_id,
+        shard,
         task_target: row.get("task_target"),
         task_port: row.get("task_port"),
         address_family: row.get("address_family"),
@@ -223,11 +268,12 @@ fn assigned_task_from_row(
 async fn execution_for_upload_attempt(
     transaction: &tokio_postgres::Transaction<'_>,
     execution_id: i32,
+    current_public_execution_id: String,
     expected_upload_id: Option<Uuid>,
     now: i64,
     scanner_id: &str,
     public_task_id: &str,
-) -> Result<i32, ApplyTaskError> {
+) -> Result<(i32, String), ApplyTaskError> {
     let conflict = if let Some(upload_id) = expected_upload_id {
         let allowed_upload_ids = vec![
             upload_id.to_string(),
@@ -253,13 +299,16 @@ async fn execution_for_upload_attempt(
             .map_err(apply_task_database_error)?
     };
     let Some(conflict) = conflict else {
-        return Ok(execution_id);
+        return Ok((execution_id, current_public_execution_id));
     };
 
     let conflicting_upload_id: String = conflict.get("upload_id");
     let execution = transaction
         .query_one(
-            "SELECT task_id, requested_scanner_id, recovery_failure_count FROM scan_task_execution WHERE id = $1;",
+            "SELECT task_id, requested_scanner_id, recovery_failure_count, \
+             execution_kind, shard_index, shard_targets::text[] AS shard_targets, \
+             shard_ports, estimated_packets, masscan_seed \
+             FROM scan_task_execution WHERE id = $1;",
             &[&execution_id],
         )
         .await
@@ -267,6 +316,12 @@ async fn execution_for_upload_attempt(
     let task_db_id: i32 = execution.get("task_id");
     let requested_scanner_id: Option<String> = execution.get("requested_scanner_id");
     let recovery_failure_count: i32 = execution.get("recovery_failure_count");
+    let execution_kind: String = execution.get("execution_kind");
+    let shard_index: Option<i32> = execution.get("shard_index");
+    let shard_targets: Option<Vec<String>> = execution.get("shard_targets");
+    let shard_ports: Option<String> = execution.get("shard_ports");
+    let estimated_packets: i64 = execution.get("estimated_packets");
+    let masscan_seed: Option<i64> = execution.get("masscan_seed");
     let reason = if expected_upload_id.is_some() {
         "superseded after durable upload identity changed"
     } else {
@@ -276,7 +331,7 @@ async fn execution_for_upload_attempt(
         .execute(
             "UPDATE scan_task_execution SET execution_status = 'superseded', \
              requested_scanner_id = NULL, lease_expires_at = NULL, task_end_time = $2, \
-             cancel_requested = false, maintenance_hold = FALSE, maintenance_hold_until = NULL, \
+             cancel_requested = false, cancel_reason = NULL, maintenance_hold = FALSE, maintenance_hold_until = NULL, \
              failure_reason = $3 WHERE id = $1;",
             &[&execution_id, &now, &reason],
         )
@@ -285,9 +340,24 @@ async fn execution_for_upload_attempt(
     let replacement_public_id = Uuid::now_v7().to_string();
     let replacement = transaction
         .query_one(
-            "INSERT INTO scan_task_execution (execution_id, task_id, requested_scanner_id, recovery_failure_count) \
-             VALUES ($1, $2, $3, $4) RETURNING id;",
-            &[&replacement_public_id, &task_db_id, &requested_scanner_id, &recovery_failure_count],
+            "INSERT INTO scan_task_execution \
+             (execution_id, task_id, requested_scanner_id, recovery_failure_count, \
+              execution_kind, shard_index, shard_targets, shard_ports, estimated_packets, masscan_seed) \
+             VALUES ($1, $2, $3, $4, $5, $6, \
+               CASE WHEN $7::text[] IS NULL THEN NULL ELSE ARRAY(SELECT inet(unnest($7::text[]))) END, \
+               $8, $9, $10) RETURNING id;",
+            &[
+                &replacement_public_id,
+                &task_db_id,
+                &requested_scanner_id,
+                &recovery_failure_count,
+                &execution_kind,
+                &shard_index,
+                &shard_targets,
+                &shard_ports,
+                &estimated_packets,
+                &masscan_seed,
+            ],
         )
         .await
         .map_err(apply_task_database_error)?;
@@ -304,7 +374,7 @@ async fn execution_for_upload_attempt(
         reason,
         "retired an execution that cannot accept the scanner's next upload"
     );
-    Ok(replacement_id)
+    Ok((replacement_id, replacement_public_id))
 }
 
 /// Return and renew a running task already owned by this scanner.
@@ -330,6 +400,7 @@ pub async fn recover_scanner_task(
         pool,
         scanner_id,
         task_id,
+        None,
         upload_id,
         None,
         token,
@@ -344,10 +415,12 @@ pub struct RecoveryFailureReport {
     pub count: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn recover_scanner_task_with_failure(
     pool: &deadpool_postgres::Pool,
     scanner_id: Uuid,
     task_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
     upload_id: Option<Uuid>,
     failure: Option<RecoveryFailureReport>,
     token: &str,
@@ -372,9 +445,11 @@ pub async fn recover_scanner_task_with_failure(
         .await
         .map_err(apply_task_database_error)?;
 
+    let requested_execution_id = execution_id.map(|value| value.to_string());
     if let Some(failure) = failure {
         // The client reports a durable cumulative count; repeated recovery requests
         // (including a lost HTTP response) must never count the same failure twice.
+        // `failure.task_id` may be either an execution_id (shard-scoped) or a task_id (legacy).
         let now = get_unix_epoch_ms();
         let count = i32::try_from(failure.count.min(3)).unwrap_or(3);
         let changed = transaction.query(
@@ -383,9 +458,11 @@ pub async fn recover_scanner_task_with_failure(
              task_end_time=CASE WHEN GREATEST(recovery_failure_count,$1)>=3 THEN $2 ELSE task_end_time END, \
              lease_expires_at=CASE WHEN GREATEST(recovery_failure_count,$1)>=3 THEN NULL ELSE lease_expires_at END, \
              failure_reason=CASE WHEN GREATEST(recovery_failure_count,$1)>=3 THEN 'scanner recovery limit exceeded' ELSE failure_reason END \
-             WHERE task_id=(SELECT id FROM scan_task WHERE task_id=$3) AND assigned_scanner_id=$4 \
+             WHERE (execution_id=$3 OR task_id=(SELECT id FROM scan_task WHERE task_id=$3)) \
+             AND ($5::TEXT IS NULL OR execution_id=$5) \
+             AND assigned_scanner_id=$4 \
              AND execution_status='running' RETURNING task_id;",
-            &[&count,&now,&failure.task_id.to_string(),&scanner_id]).await.map_err(apply_task_database_error)?;
+            &[&count,&now,&failure.task_id.to_string(),&scanner_id,&requested_execution_id]).await.map_err(apply_task_database_error)?;
         for row in changed {
             refresh_task_aggregate(&transaction, row.get("task_id"))
                 .await
@@ -399,12 +476,19 @@ pub async fn recover_scanner_task_with_failure(
     let now = get_unix_epoch_ms();
     let cancelled = transaction
         .query(
-            "UPDATE scan_task_execution e SET execution_status = 'cancelled', task_end_time = $1, \
-             lease_expires_at = NULL, cancel_requested = false FROM scan_task t \
+            "UPDATE scan_task_execution e SET \
+             execution_status = CASE WHEN e.cancel_reason = 'rebalance' THEN 'pending' ELSE 'cancelled' END, \
+             assigned_scanner_id = CASE WHEN e.cancel_reason = 'rebalance' THEN NULL ELSE e.assigned_scanner_id END, \
+             task_start_time = CASE WHEN e.cancel_reason = 'rebalance' THEN NULL ELSE e.task_start_time END, \
+             task_end_time = CASE WHEN e.cancel_reason = 'rebalance' THEN NULL ELSE $1 END, \
+             lease_expires_at = NULL, cancel_requested = false, cancel_reason = NULL, low_pps_strikes = 0, \
+             rebalance_count = e.rebalance_count + CASE WHEN e.cancel_reason = 'rebalance' THEN 1 ELSE 0 END \
+             FROM scan_task t \
              WHERE e.task_id = t.id AND e.execution_status = 'running' \
                AND e.assigned_scanner_id = $2 AND e.cancel_requested = true \
-               AND ($3::TEXT IS NULL OR t.task_id = $3) RETURNING e.task_id;",
-            &[&now, &scanner_id, &requested_task_id],
+               AND ($3::TEXT IS NULL OR t.task_id = $3) \
+               AND ($4::TEXT IS NULL OR e.execution_id = $4) RETURNING e.task_id;",
+            &[&now, &scanner_id, &requested_task_id, &requested_execution_id],
         )
         .await
         .map_err(apply_task_database_error)?;
@@ -420,18 +504,23 @@ pub async fn recover_scanner_task_with_failure(
 
     let row = transaction
         .query_opt(
-            &"SELECT t.id AS task_pk, e.id AS execution_pk, e.execution_status, t.user_id, t.task_id, \
-             CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::text[] END AS task_target, \
-             t.task_port, t.address_family, t.scan_plan, t.dns_resolvers \
+            &"SELECT t.id AS task_pk, e.id AS execution_pk, e.execution_id AS public_execution_id, \
+             e.execution_kind, e.shard_index, t.shard_total, e.estimated_packets, e.masscan_seed, \
+             e.execution_status, t.user_id, t.task_id, \
+             CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE COALESCE(e.shard_targets, t.task_target)::text[] END AS task_target, \
+             COALESCE(e.shard_ports, t.task_port) AS task_port, t.address_family, t.scan_plan, t.dns_resolvers \
              FROM scan_task_execution e JOIN scan_task t ON t.id = e.task_id \
              JOIN scanner_info s ON s.scanner_id = $1 \
              WHERE COALESCE(s.scan_capabilities->'service_protocols','[]'::jsonb) @> COALESCE(t.scan_plan->'required_services','[]'::jsonb) AND COALESCE((s.scan_capabilities->>'max_service_probes')::INT,0) >= jsonb_array_length(COALESCE(t.scan_plan->'required_services','[]'::jsonb)) \
-             AND e.cancel_requested = false AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$1) AND user_scan_scanner_allowed(t, $1) AND ( \
+             AND e.cancel_requested = false AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$1) AND user_scan_scanner_allowed(t, $1) \
+             AND (e.execution_kind <> 'shard' OR COALESCE((s.scan_capabilities->>'supports_sharding')::BOOLEAN, FALSE)) \
+             AND ( \
                  (e.execution_status = 'running' AND e.assigned_scanner_id = $1 \
                   AND ($2::TEXT IS NULL OR t.task_id = $2) \
+                  AND ($3::TEXT IS NULL OR e.execution_id = $3) \
                   @engine_gate@) \
-                 OR ($2::TEXT IS NOT NULL AND t.task_id = $2 AND e.execution_status = 'pending' \
-                     AND e.assigned_scanner_id IS NULL AND s.accepting_tasks AND @routing_guard@ \
+                 OR ($2::TEXT IS NOT NULL AND t.task_id = $2 AND ($3::TEXT IS NULL OR e.execution_id = $3) AND e.execution_status = 'pending' \
+                     AND e.assigned_scanner_id IS NULL AND s.accepting_tasks AND (t.sharding_mode <> 'none' OR @routing_guard@) \
                      AND (e.requested_scanner_id IS NULL OR e.requested_scanner_id = $1) \
                      AND ((t.address_family = 'ipv4' AND s.supports_ipv4 AND s.ipv4_ready) \
                        OR (t.address_family = 'ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) \
@@ -444,7 +533,7 @@ pub async fn recover_scanner_task_with_failure(
              ORDER BY CASE WHEN e.execution_status = 'running' THEN 0 ELSE 1 END, \
                  e.task_start_time NULLS FIRST, e.id \
              FOR UPDATE OF e SKIP LOCKED LIMIT 1;".replace("@routing_guard@", &super::routing::claim_guard("$1")).replace("@engine_gate@", &crate::scanner_config::required_stage_engine_gate("s", "t.scan_plan")),
-            &[&scanner_id, &requested_task_id],
+            &[&scanner_id, &requested_task_id, &requested_execution_id],
         )
         .await
         .map_err(apply_task_database_error)?;
@@ -457,9 +546,10 @@ pub async fn recover_scanner_task_with_failure(
         return Err(ApplyTaskError::NoTask);
     };
 
-    let execution_pk = execution_for_upload_attempt(
+    let (execution_pk, public_execution_id) = execution_for_upload_attempt(
         &transaction,
         row.get("execution_pk"),
+        row.get("public_execution_id"),
         upload_id,
         now,
         &scanner_id,
@@ -488,7 +578,7 @@ pub async fn recover_scanner_task_with_failure(
     refresh_task_aggregate(&transaction, row.get("task_pk"))
         .await
         .map_err(apply_task_database_error)?;
-    let task = assigned_task_from_row(&row, lease_expires_at)?;
+    let task = assigned_task_from_row(&row, &public_execution_id, lease_expires_at)?;
     transaction
         .commit()
         .await
@@ -510,6 +600,16 @@ pub async fn apply_task(
     token: &str,
     token_pepper: &str,
 ) -> Result<ApplyTask, ApplyTaskError> {
+    apply_task_with_sharding_config(pool, scanner_id, token, token_pepper, None).await
+}
+
+pub async fn apply_task_with_sharding_config(
+    pool: &deadpool_postgres::Pool,
+    scanner_id: Uuid,
+    token: &str,
+    token_pepper: &str,
+    sharding_cfg_override: Option<&super::sharding::ShardingConfig>,
+) -> Result<ApplyTask, ApplyTaskError> {
     let mut p = pool.get().await.map_err(apply_task_database_error)?;
     let transaction = p.transaction().await.map_err(apply_task_database_error)?;
     let token_hash = hash_scanner_token(token, token_pepper).map_err(apply_task_database_error)?;
@@ -527,8 +627,12 @@ pub async fn apply_task(
                  FOR UPDATE SKIP LOCKED LIMIT 32 \
              ) \
              UPDATE scan_task_execution e \
-             SET execution_status = 'cancelled', task_end_time = $1, \
-                 lease_expires_at = NULL, cancel_requested = false \
+             SET execution_status = CASE WHEN e.cancel_reason = 'rebalance' THEN 'pending' ELSE 'cancelled' END, \
+                 assigned_scanner_id = CASE WHEN e.cancel_reason = 'rebalance' THEN NULL ELSE e.assigned_scanner_id END, \
+                 task_start_time = CASE WHEN e.cancel_reason = 'rebalance' THEN NULL ELSE e.task_start_time END, \
+                 task_end_time = CASE WHEN e.cancel_reason = 'rebalance' THEN NULL ELSE $1 END, \
+                 lease_expires_at = NULL, cancel_requested = false, cancel_reason = NULL, low_pps_strikes = 0, \
+                 rebalance_count = e.rebalance_count + CASE WHEN e.cancel_reason = 'rebalance' THEN 1 ELSE 0 END \
              FROM candidates c WHERE e.id = c.id RETURNING e.task_id;",
             &[&get_unix_epoch_ms()],
         )
@@ -565,18 +669,32 @@ pub async fn apply_task(
         return Err(ApplyTaskError::UnfinishedTask(task_id));
     }
 
+    let max_shard_duration_secs = match sharding_cfg_override {
+        Some(cfg) => cfg.max_shard_duration_seconds as f64,
+        None => {
+            super::sharding::load_config(&transaction)
+                .await
+                .unwrap_or_default()
+                .max_shard_duration_seconds as f64
+        }
+    };
+    let offline_seconds_sql = crate::scanner_health::seconds_sql();
+
     let row = transaction
         .query_opt(
             &format!(
                 "/* nm:claim_selected_pending */ \
-             SELECT t.id AS task_pk, e.id AS execution_pk, t.user_id, t.task_id, \
-             CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::text[] END AS task_target, \
-             t.task_port, t.address_family, t.scan_plan, t.dns_resolvers \
+             SELECT t.id AS task_pk, e.id AS execution_pk, e.execution_id AS public_execution_id, \
+             e.execution_kind, e.shard_index, t.shard_total, e.estimated_packets, e.masscan_seed, \
+             t.user_id, t.task_id, \
+             CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE COALESCE(e.shard_targets, t.task_target)::text[] END AS task_target, \
+             COALESCE(e.shard_ports, t.task_port) AS task_port, t.address_family, t.scan_plan, t.dns_resolvers \
          FROM scan_task_execution e \
          JOIN scan_task t ON t.id = e.task_id \
          JOIN scanner_info s ON s.scanner_id = $1 \
          WHERE s.accepting_tasks AND e.execution_status = 'pending' AND e.requested_scanner_id = $1 \
            AND t.task_status IN ('pending', 'running') \
+           AND (e.execution_kind <> 'shard' OR COALESCE((s.scan_capabilities->>'supports_sharding')::BOOLEAN, FALSE)) \
            AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$1) AND user_scan_scanner_allowed(t, $1) \
            AND ((t.address_family = 'ipv4' AND s.supports_ipv4 AND s.ipv4_ready) \
              OR (t.address_family = 'ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) \
@@ -617,38 +735,67 @@ pub async fn apply_task(
     } else {
         transaction
             .query_opt(
-                &"/* nm:claim_general */ \
-                 SELECT t.id AS task_pk, e.execution_pk, t.user_id, t.task_id, \
-                     CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE t.task_target::text[] END AS task_target, \
-                     t.task_port, t.address_family, t.scan_plan, t.dns_resolvers \
+                &format!(
+                    "/* nm:claim_general */ \
+                 SELECT t.id AS task_pk, e.execution_pk, e.public_execution_id, \
+                     e.execution_kind, e.shard_index, t.shard_total, e.estimated_packets, e.masscan_seed, \
+                     t.user_id, t.task_id, \
+                     CASE WHEN t.task_kind = 'dns' THEN t.dns_targets ELSE COALESCE(e.shard_targets, t.task_target)::text[] END AS task_target, \
+                     COALESCE(e.shard_ports, t.task_port) AS task_port, t.address_family, t.scan_plan, t.dns_resolvers \
                  FROM scan_task t \
                  JOIN scanner_info s ON s.scanner_id = $2 \
                  JOIN LATERAL ( \
-                     SELECT candidate.id AS execution_pk \
+                     SELECT candidate.id AS execution_pk, candidate.execution_id AS public_execution_id, \
+                         candidate.execution_kind, candidate.shard_index, candidate.shard_targets, \
+                         candidate.shard_ports, candidate.estimated_packets, candidate.masscan_seed \
                      FROM scan_task_execution candidate \
-                     WHERE candidate.task_id = t.id AND ( \
+                     WHERE candidate.task_id = t.id \
+                       AND (candidate.execution_kind <> 'shard' OR COALESCE((s.scan_capabilities->>'supports_sharding')::BOOLEAN, FALSE)) \
+                       AND ( \
+                         candidate.execution_kind <> 'shard' \
+                         OR ( \
+                             (s.throttle_until IS NULL OR s.throttle_until <= NOW()) \
+                             AND (s.measured_pps_ewma IS NULL OR candidate.estimated_packets <= GREATEST(2000000.0, s.measured_pps_ewma * $3::DOUBLE PRECISION)) \
+                         ) \
+                         OR NOT EXISTS ( \
+                             SELECT 1 FROM scanner_info fast \
+                             WHERE fast.scanner_id <> s.scanner_id AND fast.is_enable AND fast.deleted_at IS NULL \
+                               AND fast.accepting_tasks AND fast.runtime_state <> 'stopping' \
+                               AND fast.last_seen_at >= NOW() - ({offline_seconds_sql}) * INTERVAL '1 second' \
+                               AND (fast.throttle_until IS NULL OR fast.throttle_until <= NOW()) \
+                               AND COALESCE((fast.scan_capabilities->>'supports_sharding')::BOOLEAN, FALSE) \
+                               AND ((t.address_family = 'ipv4' AND fast.supports_ipv4 AND fast.ipv4_ready) \
+                                 OR (t.address_family = 'ipv6' AND fast.supports_ipv6 AND fast.ipv6_ready)) \
+                               AND fast.scan_capabilities->'profiles' ? t.scan_profile \
+                               AND (fast.measured_pps_ewma IS NULL OR fast.measured_pps_ewma > COALESCE(s.measured_pps_ewma, 0.0) * 1.5) \
+                         ) \
+                       ) \
+                       AND ( \
                          (candidate.execution_status = 'pending' AND candidate.requested_scanner_id IS NULL) \
                          OR (candidate.execution_status = 'running' \
                              AND candidate.maintenance_hold = FALSE \
                              AND candidate.cancel_requested = FALSE \
                              AND (candidate.lease_expires_at IS NULL OR candidate.lease_expires_at < $1) \
                              AND (candidate.requested_scanner_id IS NULL OR candidate.requested_scanner_id = $2)) \
-                     ) \
-                     ORDER BY candidate.id FOR UPDATE SKIP LOCKED LIMIT 1 \
+                       ) \
+                     ORDER BY candidate.shard_index NULLS LAST, candidate.id FOR UPDATE SKIP LOCKED LIMIT 1 \
                  ) e ON TRUE \
-                 WHERE s.accepting_tasks AND @routing_guard@ AND t.task_status IN ('pending', 'running') \
+                 WHERE s.accepting_tasks AND (t.sharding_mode <> 'none' OR {routing_guard}) AND t.task_status IN ('pending', 'running') \
                    AND api_scan_task_enabled(t) AND dns_scan_task_enabled(t) AND monitor_scan_task_enabled(t) AND generation_scan_task_enabled(t,$2) AND user_scan_scanner_allowed(t, $2) \
                    AND ((t.address_family = 'ipv4' AND s.supports_ipv4 AND s.ipv4_ready) \
                      OR (t.address_family = 'ipv6' AND s.supports_ipv6 AND s.ipv6_ready)) \
                    AND s.scan_capabilities->'profiles' ? t.scan_profile \
            AND COALESCE(s.scan_capabilities->'service_protocols','[]'::jsonb) @> COALESCE(t.scan_plan->'required_services','[]'::jsonb) AND COALESCE((s.scan_capabilities->>'max_service_probes')::INT,0) >= jsonb_array_length(COALESCE(t.scan_plan->'required_services','[]'::jsonb)) \
-                   @engine_gate@ \
+                   {engine_gate} \
                    AND (jsonb_array_length(t.dns_resolvers) = 0 \
                      OR COALESCE((s.scan_capabilities->>'explicit_dns_resolvers')::BOOLEAN, FALSE)) \
            AND (NOT EXISTS(SELECT 1 FROM jsonb_array_elements(t.dns_resolvers) d WHERE d->>'ip' LIKE '%:%') OR (s.supports_ipv6 AND s.ipv6_ready)) \
                  ORDER BY t.task_level DESC, t.task_create_time, t.id, e.execution_pk \
-                 LIMIT 1;".replace("@routing_guard@", &super::routing::claim_guard("$2")).replace("@engine_gate@", &crate::scanner_config::required_stage_engine_gate("s", "t.scan_plan")),
-                &[&get_unix_epoch_ms(), &scanner_id],
+                 LIMIT 1;",
+                    routing_guard = super::routing::claim_guard("$2"),
+                    engine_gate = crate::scanner_config::required_stage_engine_gate("s", "t.scan_plan"),
+                ),
+                &[&get_unix_epoch_ms(), &scanner_id, &max_shard_duration_secs],
             )
             .await
             .map_err(apply_task_database_error)?
@@ -668,9 +815,10 @@ pub async fn apply_task(
     };
 
     let task_pk: i32 = row.get("task_pk");
-    let execution_pk = execution_for_upload_attempt(
+    let (execution_pk, public_execution_id) = execution_for_upload_attempt(
         &transaction,
         row.get("execution_pk"),
+        row.get("public_execution_id"),
         None,
         get_unix_epoch_ms(),
         &scanner_id,
@@ -683,6 +831,7 @@ pub async fn apply_task(
             &"UPDATE scan_task_execution SET task_start_time = COALESCE(task_start_time, $1::BIGINT), task_end_time = NULL, \
              execution_status = 'running', assigned_scanner_id = $2::TEXT, lease_expires_at = $3::BIGINT, \
              maintenance_hold = FALSE, maintenance_hold_until = NULL, \
+             cancel_reason = NULL, low_pps_strikes = 0, progress_pct = 0, \
              performance = NULL, routing_decision = @assignment_decision@, \
              attempt_count = attempt_count + 1, failure_reason = NULL WHERE id = $4;".replace("@assignment_decision@", &super::routing::assignment_decision("$2")),
             &[
@@ -698,7 +847,7 @@ pub async fn apply_task(
         .await
         .map_err(apply_task_database_error)?;
 
-    let apply_task = assigned_task_from_row(&row, lease_expires_at)?;
+    let apply_task = assigned_task_from_row(&row, &public_execution_id, lease_expires_at)?;
 
     transaction
         .commit()
@@ -722,6 +871,7 @@ pub struct ApplyTaskQuery {
 pub struct CurrentTaskQuery {
     pub scannerid: Uuid,
     pub taskid: Option<Uuid>,
+    pub executionid: Option<Uuid>,
     pub uploadid: Option<Uuid>,
     pub failure_taskid: Option<Uuid>,
     pub failure_count: Option<u32>,

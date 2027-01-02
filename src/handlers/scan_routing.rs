@@ -221,6 +221,8 @@ pub async fn placement_preview(
 pub struct PerformanceRequest {
     scanner_id: Uuid,
     task_id: Uuid,
+    #[serde(default)]
+    execution_id: Option<Uuid>,
     performance: Performance,
 }
 
@@ -252,12 +254,17 @@ pub async fn report_performance(
         }
         let snapshot = maintenance.snapshot().await;
         if snapshot.blocks_all_scanner_requests() { return Ok(crate::system_maintenance::maintenance_response(&snapshot)); }
+        let requested_execution_id = input.execution_id.map(|id| id.to_string());
         let row = tx.query_opt(
-            "SELECT e.id,e.performance,t.task_target::TEXT[] AS targets,t.task_port,t.task_kind,t.dns_targets,t.scan_profile \
-             FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id WHERE t.task_id=$1 AND e.assigned_scanner_id=$2 \
+            "SELECT e.id,e.performance,COALESCE(e.shard_targets, t.task_target)::TEXT[] AS targets, \
+             COALESCE(e.shard_ports, t.task_port) AS task_port,t.task_kind,t.dns_targets,t.scan_profile \
+             FROM scan_task_execution e JOIN scan_task t ON t.id=e.task_id \
+             WHERE t.task_id=$1 AND e.assigned_scanner_id=$2 \
+             AND ($3::TEXT IS NULL OR e.execution_id=$3) \
              AND e.execution_status='running' AND NOT e.cancel_requested \
-             AND (e.lease_expires_at>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT OR e.maintenance_hold) FOR UPDATE OF e",
-            &[&input.task_id.to_string(), &input.scanner_id.to_string()],
+             AND (e.lease_expires_at>(EXTRACT(EPOCH FROM clock_timestamp())*1000)::BIGINT OR e.maintenance_hold) \
+             ORDER BY e.id DESC LIMIT 1 FOR UPDATE OF e",
+            &[&input.task_id.to_string(), &input.scanner_id.to_string(), &requested_execution_id],
         ).await?;
         let Some(row) = row else {
             return Ok(HttpResponse::Conflict().json(json!({"success":false,"message":"扫描执行归属或租约已变更"})));

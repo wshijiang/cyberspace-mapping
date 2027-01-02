@@ -26,8 +26,11 @@ use crate::open_api::{ApiError, Result};
 const STATUS: &str = "/api/auth/oidc/status";
 const START: &str = "/api/auth/oidc/start";
 pub(crate) const INVITATION_START: &str = "/api/user/security/oidc";
+pub(crate) const REAUTH_START: &str = "/api/user/security/oidc-reauth";
 pub(crate) const LOGOUT: &str = "/api/auth/logout";
 const COOKIE_PREFIX: &str = "oidc_tx_";
+const REAUTH_COMPLETE_PATH: &str = "/oidc/reauth-complete";
+const REAUTH_AUTH_TIME_SKEW_SECONDS: i64 = 30;
 
 pub(crate) fn public_request(method: &Method, path: &str) -> bool {
     (*method == Method::GET && matches!(path, STATUS | START | CALLBACK_PATH))
@@ -41,6 +44,7 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
         .route(CALLBACK_PATH, web::get().to(callback))
         .route(INVITATION_START, web::get().to(binding_status))
         .route(INVITATION_START, web::post().to(invited_start))
+        .route(REAUTH_START, web::post().to(reauth_start))
         .route(LOGOUT, web::post().to(crate::handlers::user::oidc_logout));
 }
 
@@ -69,12 +73,24 @@ fn valid_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+const REAUTH_CTX_COOKIE: &str = "oidc_reauth_ctx";
+
 fn cookie_name(state: &str) -> String {
     format!("{COOKIE_PREFIX}{}", &state[..16])
 }
 
 fn transaction_cookie(state: &str, proof: String, age: i64) -> Cookie<'static> {
     Cookie::build(cookie_name(state), proof)
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .path(CALLBACK_PATH)
+        .max_age(Duration::seconds(age))
+        .finish()
+}
+
+fn reauth_ctx_cookie(reauth_id: String, age: i64) -> Cookie<'static> {
+    Cookie::build(REAUTH_CTX_COOKIE, reauth_id)
         .secure(true)
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -171,6 +187,9 @@ async fn start(
             invitation: None,
             local_session: None,
             registration_invitation: query.invitation,
+            reauth_purpose: None,
+            reauth_nonce: None,
+            login_hint: None,
         };
         begin(&pool, &provider, &config.encrypt_key, tx).await
     }
@@ -270,6 +289,9 @@ async fn invited_start(
                 invitation: Some(id),
                 local_session: Some(local_session),
                 registration_invitation: None,
+                reauth_purpose: None,
+                reauth_nonce: None,
+                login_hint: None,
             },
         )
         .await
@@ -349,12 +371,134 @@ pub(super) async fn pilot_start(
                 invitation: Some(id),
                 local_session: Some(local_session),
                 registration_invitation: None,
+                reauth_purpose: None,
+                reauth_nonce: None,
+                login_hint: None,
             },
         )
         .await
     }
     .await;
     local_start_response(&req, result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReauthStart {
+    purpose: Option<Purpose>,
+}
+
+pub(crate) async fn reauth_available(
+    client: &impl deadpool_postgres::GenericClient,
+    provider: &Provider,
+    user_id: i32,
+    identity_id: Option<i64>,
+) -> Result<bool> {
+    let Some(identity_id) = identity_id else {
+        return Ok(false);
+    };
+    let Some(active) = lifecycle::active(client)
+        .await?
+        .filter(|active| provider.check(&active.candidate.settings).is_ok())
+    else {
+        return Ok(false);
+    };
+    let matched: bool = client
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM oidc_identity
+                WHERE id=$1 AND user_id=$2 AND issuer=$3 AND revoked_at IS NULL
+            )",
+            &[&identity_id, &user_id, &active.candidate.settings.issuer],
+        )
+        .await?
+        .get(0);
+    Ok(matched)
+}
+
+async fn reauth_start(
+    req: HttpRequest,
+    pool: web::Data<Pool>,
+    provider: web::Data<Provider>,
+    config: web::Data<ServerConfig>,
+    user: UserBaseI,
+    session: UserSession,
+    input: web::Json<ReauthStart>,
+) -> HttpResponse {
+    let result = async {
+        limited(&pool, &req).await?;
+        let client = pool.get().await?;
+        let active = lifecycle::active(&client)
+            .await?
+            .filter(|active| provider.check(&active.candidate.settings).is_ok())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "oidc_reauth_unavailable",
+                    "企业单点登录当前未启用或不可用",
+                )
+            })?;
+        let row = client
+            .query_opt(
+                "SELECT s.id, u.email
+                 FROM session s
+                 JOIN users u ON u.id=s.user_id
+                 JOIN oidc_identity i ON i.id=s.oidc_identity_id AND i.user_id=s.user_id
+                 WHERE s.user_id=$1 AND s.token=$2 AND s.is_enable AND s.deleted_at IS NULL
+                   AND s.totp_verify_successful
+                   AND s.create_time+s.ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000
+                   AND u.disabled_at IS NULL AND u.deleted_at IS NULL AND NOT u.limit_login
+                   AND i.revoked_at IS NULL AND i.issuer=$3",
+                &[
+                    &user.id,
+                    &session.session,
+                    &active.candidate.settings.issuer,
+                ],
+            )
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "oidc_reauth_unavailable",
+                    "当前会话无法使用企业单点登录重新验证",
+                )
+            })?;
+        let session_id: i32 = row.get("id");
+        let email: Option<String> = row
+            .get::<_, Option<String>>("email")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        drop(client);
+        let purpose_key = input.purpose.map_or("console", Purpose::name);
+        let reauth_nonce = random()?;
+        let (url, cookie) = begin(
+            &pool,
+            &provider,
+            &config.encrypt_key,
+            StartTransaction {
+                candidate: &active.candidate,
+                generation: Some(active.generation),
+                return_path: REAUTH_COMPLETE_PATH,
+                invitation: None,
+                local_session: Some(session_id),
+                registration_invitation: None,
+                reauth_purpose: Some(purpose_key),
+                reauth_nonce: Some(&reauth_nonce),
+                login_hint: email.as_deref(),
+            },
+        )
+        .await?;
+        Ok::<_, ApiError>((url, reauth_nonce, cookie))
+    }
+    .await;
+    match result {
+        Ok((url, reauth_id, cookie)) => HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .cookie(cookie)
+            .cookie(reauth_ctx_cookie(reauth_id.clone(), 300))
+            .json(json!({"data":{"url":url,"reauth_id":reauth_id}})),
+        Err(error) => crate::open_api::response(&req, Err(error)),
+    }
 }
 
 fn local_start_response(
@@ -377,6 +521,9 @@ struct StartTransaction<'a> {
     invitation: Option<Uuid>,
     local_session: Option<i32>,
     registration_invitation: Option<Uuid>,
+    reauth_purpose: Option<&'a str>,
+    reauth_nonce: Option<&'a str>,
+    login_hint: Option<&'a str>,
 }
 
 async fn begin(
@@ -397,10 +544,10 @@ async fn begin(
     let challenge = URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()));
     let client = pool.get().await?;
     client.execute(
-        "INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id,registration_invitation_id)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        "INSERT INTO oidc_login_transaction(state_hash,browser_hash,revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id,registration_invitation_id,reauth_purpose,reauth_nonce)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
         &[&digest(&state),&digest(&browser),&transaction.candidate.revision,&transaction.generation,
-          &nonce,&encrypted_verifier,&transaction.return_path,&transaction.invitation,&transaction.local_session,&transaction.registration_invitation],
+          &nonce,&encrypted_verifier,&transaction.return_path,&transaction.invitation,&transaction.local_session,&transaction.registration_invitation,&transaction.reauth_purpose,&transaction.reauth_nonce],
     ).await?;
     let mut url = metadata.authorization.clone();
     url.query_pairs_mut().extend_pairs([
@@ -416,6 +563,12 @@ async fn begin(
     ]);
     if transaction.local_session.is_some() {
         url.query_pairs_mut().append_pair("prompt", "login");
+    }
+    if transaction.reauth_purpose.is_some() {
+        url.query_pairs_mut().append_pair("max_age", "0");
+        if let Some(hint) = transaction.login_hint {
+            url.query_pairs_mut().append_pair("login_hint", hint);
+        }
     }
     Ok((url.into(), transaction_cookie(&state, browser, 300)))
 }
@@ -437,13 +590,18 @@ pub(super) struct Pending {
     invitation: Option<Uuid>,
     local_session: Option<i32>,
     registration_invitation: Option<Uuid>,
+    reauth_purpose: Option<String>,
+    reauth_nonce: Option<String>,
+    created_at_epoch: i64,
 }
 
 pub(super) async fn consume(pool: &Pool, key: &str, state: &str, proof: &str) -> Result<Pending> {
     let client = pool.get().await?;
     let row = client.query_opt(
         "DELETE FROM oidc_login_transaction WHERE state_hash=$1 AND browser_hash=$2 AND expires_at>NOW()
-         RETURNING revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id,registration_invitation_id",
+         RETURNING revision,generation,nonce,encrypted_verifier,return_path,invitation_id,local_session_id,
+                   registration_invitation_id,reauth_purpose,reauth_nonce,
+                   floor(EXTRACT(EPOCH FROM created_at))::BIGINT AS created_at_epoch",
         &[&digest(state), &digest(proof)],
     ).await?.ok_or_else(denied)?;
     let revision = row.get("revision");
@@ -463,6 +621,9 @@ pub(super) async fn consume(pool: &Pool, key: &str, state: &str, proof: &str) ->
         invitation: row.get("invitation_id"),
         local_session: row.get("local_session_id"),
         registration_invitation: row.get("registration_invitation_id"),
+        reauth_purpose: row.get("reauth_purpose"),
+        reauth_nonce: row.get("reauth_nonce"),
+        created_at_epoch: row.get("created_at_epoch"),
     })
 }
 
@@ -475,8 +636,15 @@ async fn callback(
 ) -> HttpResponse {
     let state = query.state.as_deref().filter(|value| valid_token(value));
     let expired = state.map(|state| transaction_cookie(state, String::new(), 0));
+    let reauth_ctx = req
+        .cookie(REAUTH_CTX_COOKIE)
+        .map(|cookie| cookie.value().to_owned());
+    let expired_reauth_ctx = reauth_ctx
+        .as_ref()
+        .map(|_| reauth_ctx_cookie(String::new(), 0));
     let context = AuditContext::from_request(&req);
     let mut local_return = None;
+    let mut reauth_error_prefix: Option<(String, String)> = None;
     let result = async {
         limited(&pool, &req).await?;
         let state = state.ok_or_else(denied)?;
@@ -485,7 +653,12 @@ async fn callback(
             .filter(|value| valid_token(value.value()))
             .ok_or_else(denied)?;
         let pending = consume(&pool, &config.encrypt_key, state, cookie.value()).await?;
-        if pending.local_session.is_some() {
+        if let Some(ref nonce) = pending.reauth_nonce
+            && pending.reauth_purpose.is_some()
+        {
+            reauth_error_prefix =
+                Some((pending.candidate.settings.web_origin.clone(), nonce.clone()));
+        } else if pending.local_session.is_some() {
             local_return = Some(if pending.return_path == "/setting/sso" {
                 "/setting/sso?oidc=local_failed"
             } else {
@@ -524,7 +697,14 @@ async fn callback(
             )
             .await?;
         let web_origin = &pending.candidate.settings.web_origin;
-        if let Some(invitation) = pending.invitation {
+        if let Some(ref purpose_key) = pending.reauth_purpose {
+            complete_reauth(&pool, &pending, purpose_key, identity, &context).await?;
+            let id = pending.reauth_nonce.as_deref().unwrap_or("");
+            Ok((
+                format!("{web_origin}{REAUTH_COMPLETE_PATH}?status=ok&id={id}"),
+                None,
+            ))
+        } else if let Some(invitation) = pending.invitation {
             let purpose =
                 complete_invitation(&pool, &pending, invitation, identity, &context).await?;
             let next = match (purpose.as_str(), pending.return_path.as_str()) {
@@ -558,6 +738,9 @@ async fn callback(
             if let Some(cookie) = expired {
                 response.cookie(cookie);
             }
+            if let Some(cookie) = expired_reauth_ctx {
+                response.cookie(cookie);
+            }
             if let Some(session) = session {
                 let (session, csrf) = crate::handlers::user::session_cookies(
                     &req,
@@ -573,6 +756,33 @@ async fn callback(
             let mut event = AuditEvent::anonymous("authentication", "auth.oidc", "denied");
             event.reason_code = Some(error.code.to_owned());
             audit::write_standalone(&pool, &context, &event).await;
+            let finish_redirect = |location: &str| {
+                let mut response = redirect_builder(location);
+                if let Some(cookie) = expired {
+                    response.cookie(cookie);
+                }
+                if let Some(cookie) = expired_reauth_ctx {
+                    response.cookie(cookie);
+                }
+                response.finish()
+            };
+            if let Some((origin, id)) = reauth_error_prefix {
+                return finish_redirect(&format!(
+                    "{origin}{REAUTH_COMPLETE_PATH}?status=error&code={}&id={id}",
+                    error.code
+                ));
+            }
+            if let Some(ctx_id) = reauth_ctx {
+                let id_param = if valid_token(&ctx_id) {
+                    format!("&id={ctx_id}")
+                } else {
+                    String::new()
+                };
+                return finish_redirect(&provider.completion_url(&format!(
+                    "{REAUTH_COMPLETE_PATH}?status=error&code={}{id_param}",
+                    error.code
+                )));
+            }
             let path = local_return.unwrap_or(match error.code {
                 "oidc_invitation_invalid" => "/login?oidc=invitation_invalid",
                 "oidc_profile_required" => "/login?oidc=profile_required",
@@ -580,9 +790,145 @@ async fn callback(
                 "oidc_account_conflict" => "/login?oidc=account_conflict",
                 _ => "/login?oidc=failed",
             });
-            redirect(&provider.completion_url(path), expired)
+            finish_redirect(&provider.completion_url(path))
         }
     }
+}
+
+pub(super) async fn complete_reauth(
+    pool: &Pool,
+    pending: &Pending,
+    purpose_key: &str,
+    identity: Identity,
+    context: &AuditContext,
+) -> Result<()> {
+    let Some(local_session_id) = pending.local_session else {
+        return Err(denied());
+    };
+    let Some(generation) = pending.generation else {
+        return Err(denied());
+    };
+    let mut client = pool.get().await?;
+    let tx = client.transaction().await?;
+    let active_ok = tx
+        .query_opt(
+            "SELECT 1 FROM sso_activation WHERE singleton AND active_revision=$1 AND generation=$2",
+            &[&pending.candidate.revision, &generation],
+        )
+        .await?
+        .is_some();
+    if !active_ok {
+        return Err(denied());
+    }
+    let row = tx
+        .query_opt(
+            "SELECT s.id, s.token, s.oidc_auth_time,
+                    u.id AS user_id, u.username, u.role, u.email, u.limit_login, COALESCE(u.enable_2fa, FALSE) AS enable_2fa,
+                    i.issuer, i.subject
+             FROM session s
+             JOIN users u ON u.id=s.user_id
+             JOIN oidc_identity i ON i.id=s.oidc_identity_id AND i.user_id=s.user_id
+             WHERE s.id=$1 AND s.is_enable AND s.deleted_at IS NULL AND s.totp_verify_successful
+               AND s.create_time+s.ttl::BIGINT*1000>EXTRACT(EPOCH FROM clock_timestamp())*1000
+               AND u.disabled_at IS NULL AND u.deleted_at IS NULL AND NOT u.limit_login
+               AND u.role BETWEEN 1 AND 4 AND i.revoked_at IS NULL
+             FOR UPDATE OF s",
+            &[&local_session_id],
+        )
+        .await?
+        .ok_or_else(denied)?;
+    let expected_issuer: &str = row.get("issuer");
+    let expected_subject: &str = row.get("subject");
+    if expected_issuer != pending.candidate.settings.issuer || expected_subject != identity.subject
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "oidc_identity_mismatch",
+            "企业单点登录账号与当前登录会话不一致",
+        ));
+    }
+    let auth_time = validate_reauth_auth_time(
+        identity.auth_time,
+        pending.created_at_epoch,
+        row.get("oidc_auth_time"),
+    )?;
+    let user_id: i32 = row.get("user_id");
+    let session_token: &str = row.get("token");
+    if purpose_key == "console" {
+        let session_hash = crate::open_api::fingerprint(session_token.as_bytes());
+        tx.execute(
+            "INSERT INTO api_console_verification(session_hash,user_id,expires_at)
+             VALUES($1,$2,clock_timestamp()+INTERVAL '5 minutes')
+             ON CONFLICT(session_hash) DO UPDATE SET expires_at=EXCLUDED.expires_at",
+            &[&session_hash, &user_id],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE session SET oidc_auth_time=GREATEST(COALESCE(oidc_auth_time,0),$2) WHERE id=$1",
+            &[&local_session_id, &auth_time],
+        )
+        .await?;
+    } else if let Some(purpose) = Purpose::from_name(purpose_key) {
+        tx.execute(
+            &format!(
+                "UPDATE session SET {}=clock_timestamp()+INTERVAL '5 minutes',
+                    oidc_auth_time=GREATEST(COALESCE(oidc_auth_time,0),$2)
+                 WHERE id=$1",
+                purpose.column()
+            ),
+            &[&local_session_id, &auth_time],
+        )
+        .await?;
+    } else {
+        return Err(denied());
+    }
+    let user = UserBaseI {
+        id: user_id,
+        username: row.get("username"),
+        role: row.get("role"),
+        email: row.get("email"),
+        limit_login: row.get("limit_login"),
+        enable_2fa: row.get("enable_2fa"),
+    };
+    let mut event = AuditEvent::user(
+        "user_security",
+        "user.account_verification",
+        "success",
+        &user,
+    );
+    event.response_status = Some(200);
+    event.metadata = json!({"purpose": purpose_key, "method": "oidc_reauth"});
+    audit::write(&tx, context, &event)
+        .await
+        .map_err(|_| ApiError::unavailable())?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn validate_reauth_auth_time(
+    auth_time: Option<i64>,
+    tx_created_at_epoch: i64,
+    previous_auth_time: Option<i64>,
+) -> Result<i64> {
+    let auth_time = auth_time.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "oidc_auth_time_missing",
+            "身份提供方未返回认证时间（auth_time），无法用于敏感操作重新验证",
+        )
+    })?;
+    if auth_time < tx_created_at_epoch - REAUTH_AUTH_TIME_SKEW_SECONDS
+        || previous_auth_time.is_some_and(|prev| {
+            tx_created_at_epoch > prev + REAUTH_AUTH_TIME_SKEW_SECONDS && auth_time <= prev
+        })
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "oidc_auth_time_stale",
+            "身份提供方未执行新的身份认证，请重试",
+        ));
+    }
+    Ok(auth_time)
 }
 
 pub(super) async fn complete_invitation(
@@ -860,4 +1206,33 @@ pub(crate) async fn prune(pool: &Pool) -> Result<()> {
              ORDER BY i.expires_at LIMIT 1000);",
     ).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod reauth_tests {
+    use super::validate_reauth_auth_time;
+
+    #[test]
+    fn reauth_auth_time_requires_present_and_fresh_authentication() {
+        assert_eq!(
+            validate_reauth_auth_time(None, 1_000, None)
+                .unwrap_err()
+                .code,
+            "oidc_auth_time_missing"
+        );
+        assert_eq!(
+            validate_reauth_auth_time(Some(900), 1_000, Some(900))
+                .unwrap_err()
+                .code,
+            "oidc_auth_time_stale"
+        );
+        assert_eq!(
+            validate_reauth_auth_time(Some(980), 1_000, Some(980)).unwrap(),
+            980
+        );
+        assert_eq!(
+            validate_reauth_auth_time(Some(1_005), 1_000, Some(900)).unwrap(),
+            1_005
+        );
+    }
 }

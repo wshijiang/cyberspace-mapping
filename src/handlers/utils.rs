@@ -24,11 +24,11 @@ use crate::runtime_config::{
     DNS_RESOLVERS_NAMESPACE, DOMAIN_DISCOVERY_NAMESPACE, DOMAIN_PROBE_NAMESPACE,
     FEDERATION_NAMESPACE, GENERAL_NAMESPACE, MONITOR_NAMESPACE, PersistError,
     REPORT_MAIL_NAMESPACE, REQUESTS_NAMESPACE, RuntimeConfigResponse, RuntimeSettings,
-    SCAN_ROUTING_NAMESPACE, SCANNER_HEALTH_NAMESPACE, SYSLOG_NAMESPACE, UpdateRuntimeConfigRequest,
-    parse_analytics_snapshot, parse_automatic_target, parse_dns_follow_up, parse_dns_resolvers,
-    parse_domain_discovery, parse_domain_probe, parse_federation, parse_general, parse_monitor,
-    parse_report_mail, parse_requests, parse_scan_routing, parse_scanner_health, parse_syslog,
-    persist,
+    SCAN_ROUTING_NAMESPACE, SCAN_SHARDING_NAMESPACE, SCANNER_HEALTH_NAMESPACE, SYSLOG_NAMESPACE,
+    UpdateRuntimeConfigRequest, parse_analytics_snapshot, parse_automatic_target,
+    parse_dns_follow_up, parse_dns_resolvers, parse_domain_discovery, parse_domain_probe,
+    parse_federation, parse_general, parse_monitor, parse_report_mail, parse_requests,
+    parse_scan_routing, parse_scan_sharding, parse_scanner_health, parse_syslog, persist,
 };
 use crate::statistics::{
     NAMESPACE as STATISTICS_CACHE_NAMESPACE, parse_config as parse_statistics_cache,
@@ -211,6 +211,10 @@ async fn get_runtime_config_h(
         SCAN_ROUTING_NAMESPACE => {
             let value = settings.scan_routing.get().await;
             HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: SCAN_ROUTING_NAMESPACE, revision: value.revision, document: value.value }}))
+        }
+        SCAN_SHARDING_NAMESPACE => {
+            let value = settings.scan_sharding.get().await;
+            HttpResponse::Ok().json(json!({"success": true, "data": RuntimeConfigResponse { namespace: SCAN_SHARDING_NAMESPACE, revision: value.revision, document: value.value }}))
         }
         AUTOMATIC_TARGET_NAMESPACE => {
             let value = settings.automatic_target.get().await;
@@ -427,6 +431,12 @@ async fn save_runtime_config_h(
             SCAN_ROUTING_NAMESPACE,
             parse_scan_routing,
             scan_routing,
+            |_| {}
+        ),
+        SCAN_SHARDING_NAMESPACE => publish!(
+            SCAN_SHARDING_NAMESPACE,
+            parse_scan_sharding,
+            scan_sharding,
             |_| {}
         ),
         AUTOMATIC_TARGET_NAMESPACE => publish!(

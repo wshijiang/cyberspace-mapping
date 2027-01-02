@@ -739,6 +739,12 @@ pub(super) async fn isolated_pool_with_size(max_size: usize) -> (Pool, String) {
         ))
         .await
         .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../source/database/migrate_distributed_sharding.sql"
+        ))
+        .await
+        .unwrap();
     (pool, schema)
 }
 
@@ -3586,6 +3592,7 @@ async fn recovery_failure_reports_are_idempotent_and_stop_after_three_failures()
             scanner,
             None,
             None,
+            None,
             Some(crate::scan_control::dispatch::RecoveryFailureReport {
                 task_id: task,
                 count,
@@ -3603,6 +3610,7 @@ async fn recovery_failure_reports_are_idempotent_and_stop_after_three_failures()
     let outcome = crate::scan_control::dispatch::recover_scanner_task_with_failure(
         &pool,
         scanner,
+        None,
         None,
         None,
         Some(crate::scan_control::dispatch::RecoveryFailureReport {

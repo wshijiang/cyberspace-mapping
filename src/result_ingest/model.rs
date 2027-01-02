@@ -14,6 +14,8 @@ pub struct ScannerResultUpload {
     pub protocol_version: u16,
     pub scanner_id: Uuid,
     pub task_id: Uuid,
+    #[serde(default)]
+    pub execution_id: Option<Uuid>,
     pub upload_id: Option<Uuid>,
     pub batch_index: Option<u32>,
     pub is_final: Option<bool>,

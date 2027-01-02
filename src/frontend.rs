@@ -59,6 +59,7 @@ const SPA_ROUTES: &[&str] = &[
     "/user/info",
     "/user/security",
     "/user/groups",
+    "/oidc/reauth-complete",
     "/open-platform",
     "/open-platform/apps",
     "/open-platform/approvals",

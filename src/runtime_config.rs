@@ -23,6 +23,7 @@ pub const REQUESTS_NAMESPACE: &str = "requests";
 pub const SCANNER_HEALTH_NAMESPACE: &str = "scanner_health";
 pub const MONITOR_NAMESPACE: &str = "monitor";
 pub const SCAN_ROUTING_NAMESPACE: &str = "scan_routing";
+pub const SCAN_SHARDING_NAMESPACE: &str = crate::scan_control::sharding::NAMESPACE;
 
 pub const AUTOMATIC_TARGET_NAMESPACE: &str = "automatic_target";
 pub const DNS_FOLLOW_UP_NAMESPACE: &str = "dns_follow_up";
@@ -88,6 +89,7 @@ pub struct RuntimeSettings {
     pub monitor: RuntimeConfig<MonitorConfig>,
     pub scanner_health: RuntimeConfig<crate::scanner_health::ScannerHealthConfig>,
     pub scan_routing: RuntimeConfig<crate::scan_control::routing::RoutingConfig>,
+    pub scan_sharding: RuntimeConfig<crate::scan_control::sharding::ShardingConfig>,
     pub automatic_target: RuntimeConfig<AutomaticTargetConfig>,
     pub dns_follow_up: RuntimeConfig<DnsFollowUpConfig>,
     pub dns_resolvers: RuntimeConfig<DnsResolverSettings>,
@@ -136,7 +138,7 @@ impl RuntimeSettings {
         pool: &Pool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = pool.get().await?;
-        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'automatic_target', 'federation', 'domain_discovery', 'domain_probe', 'dns_follow_up', 'do_not_scan');", &[]).await?;
+        let rows = client.query("SELECT namespace, document, revision FROM runtime_configuration WHERE namespace IN ('monitor', 'scanner_health', 'scan_routing', 'scan_sharding', 'automatic_target', 'federation', 'domain_discovery', 'domain_probe', 'dns_follow_up', 'do_not_scan');", &[]).await?;
         for row in rows {
             let namespace: String = row.get("namespace");
             let document: Value = row.get("document");
@@ -162,6 +164,14 @@ impl RuntimeSettings {
                     self.scan_routing
                         .replace(
                             parse_scan_routing(document).map_err(std::io::Error::other)?,
+                            revision,
+                        )
+                        .await
+                }
+                SCAN_SHARDING_NAMESPACE => {
+                    self.scan_sharding
+                        .replace(
+                            parse_scan_sharding(document).map_err(std::io::Error::other)?,
                             revision,
                         )
                         .await
@@ -281,6 +291,14 @@ impl RuntimeSettings {
                 Default::default(),
                 Default::default(),
                 crate::scan_control::routing::RoutingConfig::validate,
+            )
+            .await?,
+            scan_sharding: load_namespace(
+                pool,
+                SCAN_SHARDING_NAMESPACE,
+                Default::default(),
+                Default::default(),
+                crate::scan_control::sharding::ShardingConfig::validate,
             )
             .await?,
             automatic_target: load_namespace(
@@ -645,6 +663,15 @@ pub fn parse_scan_routing(
     value: Value,
 ) -> Result<crate::scan_control::routing::RoutingConfig, String> {
     parse(value, crate::scan_control::routing::RoutingConfig::validate)
+}
+
+pub fn parse_scan_sharding(
+    value: Value,
+) -> Result<crate::scan_control::sharding::ShardingConfig, String> {
+    parse(
+        value,
+        crate::scan_control::sharding::ShardingConfig::validate,
+    )
 }
 
 pub fn parse_automatic_target(value: Value) -> Result<AutomaticTargetConfig, String> {
